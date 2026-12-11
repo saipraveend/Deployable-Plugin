@@ -527,6 +527,9 @@ export function runText(run: SignalRun): string {
   const out: string[] = [`Simulated run of ${run.seconds} s on Zephyr's native_sim board (pretend pins; times are the simulation's, exact to 1 ms; nothing electrical is modelled).`, ""];
   const names = [...new Set(run.pins.map((p) => p.name))];
   if (!names.length) out.push("No output pin changed.");
+  // A program that neither printed nor drove a pin (nor a PWM output) gave the run nothing to judge. That is a fact about this run; where it
+  // stopped is found by printing, since the run shows every printed line with its time.
+  if (!names.length && !run.lines.length && !(run.pwm ?? []).length) out.push("The program printed nothing and drove no output in this run: it returned early, or a call it repeats fails each time without a word. Print the result code of each set-up call and of each read, and run again: the printed lines show where it stops.");
   for (const n of names) {
     const m = measurePin(run, n);
     const part = (k: Measure, label: string) => (m[k] ? `${label} ${fmt(m[k]!.mean)}${m[k]!.min !== m[k]!.max ? ` (${fmt(m[k]!.min)} to ${fmt(m[k]!.max)})` : ""}` : "");

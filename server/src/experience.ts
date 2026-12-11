@@ -106,7 +106,7 @@ async function apply(root: string, run: RunRecord) {
     }
   }
   for (const { signature, text } of run.learned) {
-    const clean = text.replace(/\s+/g, " ").trim().slice(0, 280);
+    const clean = text.replace(/\s+/g, " ").trim().slice(0, 900);
     if (!signature || clean.length < 12) continue;
     const same = all.find((x) => x.scope === run.scope && x.signature === signature);
     if (same) {

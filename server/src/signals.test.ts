@@ -274,3 +274,11 @@ describe("an interval a person's hand cut short", () => {
     expect(measurePin(r, "led0").toggle_ms!.mean).toBe(500);
   });
 });
+
+describe("a run in which the program did nothing", () => {
+  // From a real run: a read that failed every time and was skipped without a word, so nothing printed or changed.
+  it("says so, and how to find where it stops", () => {
+    expect(runText({ seconds: 5, pins: [], inputs: [], lines: [], analog: [{ name: "ain0", ms: 0, mv: 150 }] })).toContain("printed nothing and drove no output");
+    expect(runText({ seconds: 5, pins: [], inputs: [], lines: [{ ms: 3, text: "hello" }] })).not.toContain("printed nothing");
+  });
+});
