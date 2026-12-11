@@ -48,7 +48,7 @@ export async function analyze(dir: string, analyzer: Analyzer, opts: Pick<RunOpt
       ...VENDOR_HEADERS.map((glob) => `--suppress=*:${glob}`),
       ...predefined,
       "--template={file}:{line}: {severity}: {message} [{id}]",
-      ...(db ? [`--project=${db}`] : ["-i", "build", "-i", ".pio", "-i", "target", "-i", "managed_components", "."]),
+      ...(db ? [`--project=${db}`] : ["-i", ".deployable", "-i", "build", "-i", ".pio", "-i", "target", "-i", "managed_components", "."]),
     ];
   }
   const r = await run(cmd, args, { cwd: dir, timeoutMs: 10 * 60_000, ...opts });

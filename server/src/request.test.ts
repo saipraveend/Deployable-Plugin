@@ -46,3 +46,19 @@ describe("a requirement drawn only from context words", () => {
     expect(onlyContext("S2, A1")).toBe(false);
   });
 });
+
+describe("a verdict worked out from a run's figures", () => {
+  it("stands even where the requirement also has an output pattern", async () => {
+    // From a real run: 'held' was printed, a check counted it, and the pattern ^held$ then failed the requirement
+    // because the run's record shows each line with its time before it.
+    const dir = await mkdtemp(path.join(os.tmpdir(), "request-"));
+    await addRequirement(dir, { title: "Prints held", statement: "held is printed when the button goes down.", method: "simulate", expect: "^held$", from: "S1" });
+    const { recordEvidence, linkEvidence } = await import("./canvas.js");
+    const ev = await recordEvidence(dir, { kind: "simulate", level: "simulated", ok: true, summary: "run", command: "sim", actor: "agent", detail: {} }, "    1000 ms  held\n");
+    const byRule = await linkEvidence(dir, { requirement: "R1", evidence: ev.id, verdict: "pass", note: "PASS lines matching /^held$/ count: measured 1, required 1", actor: "agent", byCheck: true });
+    expect(byRule.link).toMatchObject({ verdict: "pass", by: "check" });
+    // Without a computed verdict the pattern still decides, and here it does not match the timed line.
+    const byPattern = await linkEvidence(dir, { requirement: "R1", evidence: ev.id, actor: "agent" });
+    expect(byPattern.link.verdict).toBe("fail");
+  });
+});

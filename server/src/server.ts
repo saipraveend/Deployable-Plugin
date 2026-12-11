@@ -221,6 +221,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const lines = findings.map((f) => `- ${f.problem.replace(/\bR\d+\b/g, idOf)}${f.fix ? ` ${f.fix}` : ""}`);
         // A requirement drawn only from words that ask for nothing to be built (the platform, "no board yet") says
         // nothing the device does: it is not a requirement.
+        // That the project builds is checked for every project and is nothing the device does.
+        for (const r of reqs.filter((x) => x.method === "build" || x.method === "analyze")) lines.push(`- ${r.id} (${r.title}) is checked by the ${r.method === "build" ? "build" : "analysis"}, which every project gets anyway. Remove it: requirements say what the device does, and are shown by a run (simulate) or by the person at the board (manual).`);
         const contextOnly = reqs.filter((r) => { const f = refsOf(r.from); return f.a.length === 0 && f.s.length > 0 && f.s.every((n) => stated.find((x) => x.n === n)?.context); });
         for (const r of contextOnly) lines.push(`- ${r.id} (${r.title}) comes only from words listed as context, which ask for nothing to be built. If those words do ask for something, list them with what they ask and not as context; otherwise remove the requirement.`);
         const notAsked = reqs.filter((r) => !r.from?.trim() || !asked(readSource(withQuotes(r.from, stated, record.request), record.request, record.answers.length)));
@@ -1042,7 +1044,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const list = await replaceRequirements(dir, requirements);
         const c = await requestCheck(dir, values);
         // The page exists from the first step, so the person can follow the work in it.
-        const shown = c.ok ? `\n\n${await resultPage(resolve(undefined), false)}\nShow it to the person now, before writing code: it is their view of the work, and the same file is written again by verify.` : "";
+        const shown = c.ok ? `\n\n${await resultPage(resolve(undefined), false)}\nShow it to the person now, before writing code: publish that file as it is with your tool for publishing pages (an artifact), not as an attachment and not rewritten. Publish the same file again after each verify, so one page fills in.\n\nFor the code (Zephyr): CMakeLists.txt, prj.conf, src/main.c in this folder. Pins by the board's names only: DT_ALIAS(led0) to led3, DT_ALIAS(sw0), sw1; analogue inputs ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0) and 1 (ain0, ain1, 0 to 3300 mV); PWM outputs PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0)) to pwm_led3. Print with printk. Keep time with absolute deadlines (K_TIMEOUT_ABS_MS) or a periodic timer. Then call verify with one or more checks for every requirement.` : "";
         return text(`${opened}${list.map((r) => `${r.id}: ${r.title} (from ${r.from ?? "nothing"})`).join("\n")}\n\n${c.message}${shown}`, !c.ok);
       }),
   );
@@ -1066,13 +1068,20 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const zephyr = await ensureZephyr(safeArg("board", board), progressOf(extra as Extra), extra.signal);
         if (zephyr) return text(zephyr, true);
         // The simulated run and the build for the board use separate build folders, so they run side by side.
-        const [sim, built] = await Promise.all([
+        const [sim, built, analysed] = await Promise.all([
           signalsRun(dir, { seconds, inputs, checks }, extra as Extra & { signal?: AbortSignal }),
           board ? engine.build(dir, { system: "zephyr", board }, { signal: extra.signal }) : undefined,
+          // Static analysis of the sources, for faults no run happens to hit. Where the analyser is not installed there is nothing to say.
+          engine.analyze(dir, {}, { signal: extra.signal }).catch(() => undefined),
         ]);
+        const findings = analysed && !analysed.ok && analysed.evidence ? `\n\nSTATIC ANALYSIS found something to look at:\n${analysed.report.split("\n").filter((l) => /(error|warning|style|performance|portability)\b/.test(l)).slice(0, 12).join("\n")}` : analysed?.ok ? "\n\nSTATIC ANALYSIS: no findings." : "";
+        // Every requirement a run can decide should have been given a check: one left out stays undecided.
+        const named = new Set((checks ?? []).map((c) => c.requirement).filter(Boolean));
+        const left = (await readRequirements(dir)).filter((r) => r.method !== "manual" && !named.has(r.id) && !r.links.some((l) => l.by === "check"));
+        const undecided = left.length ? `\n\nNOT DECIDED: ${left.map((r) => `${r.id} (${r.title})`).join(", ")} ${left.length === 1 ? "has" : "have"} no check. Call verify again with a check for ${left.length === 1 ? "it" : "each"}, or it stays "not shown".` : "";
         const page = sim.ok ? await resultPage(name, open) : "";
         const forBoard = built ? `\n\nBUILD for ${board}: ${built.ok ? "succeeded" : "FAILED"}\n${built.ok ? (/Artifacts:[\s\S]*/.exec(built.report)?.[0] ?? "").split("\n").filter((l) => !/Recorded as evidence/.test(l)).join("\n").trim() : built.report}` : "";
-        return text(`${sim.message}${forBoard}${page ? `\n\n${page}` : ""}`, !sim.ok || Boolean(built && !built.ok));
+        return text(`${sim.message}${findings}${undecided}${forBoard}${page ? `\n\n${page}\nPublish that file again as it is (the same page updates).` : ""}`, !sim.ok || Boolean(built && !built.ok));
       })),
   );
 

@@ -315,6 +315,10 @@ export async function linkEvidence(
     if (!input.verdict || !input.byCheck) throw new Error(`${req.id} is decided by the register trace: record the verdict worked out from the trace's values (computed), not a judgement.`);
     if (input.verdict === "pass" && !evidence.ok) throw new Error(`${evidence.id} is a trace that did not run; it cannot be recorded as passing ${req.id}.`);
     link = { evidence: evidence.id, verdict: input.verdict, by: "check", note: input.note?.slice(0, 500), at };
+  } else if (input.byCheck && input.verdict && evidence.kind !== "serial") {
+    // A verdict worked out by a rule from this run's own figures (a timing, a count) stands as it is: the
+    // requirement's output pattern is for runs that have no such check, and the figures decide more than it can.
+    link = { evidence: evidence.id, verdict: input.verdict, by: "check", note: input.note?.slice(0, 500), at };
   } else if (req.expect && silentBoard) {
     link = { evidence: evidence.id, verdict: "inconclusive", by: "check", at, note: input.note ?? "Nothing was received from the board, so the output could not be checked. Check the port and press RESET while reading." };
   } else if (req.expect) {
