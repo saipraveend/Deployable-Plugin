@@ -10,7 +10,7 @@ import { BUILD_SYSTEMS, detectToolchains, ensureZephyr } from "./build.js";
 import { Devices, registersBlock } from "./device.js";
 import { findExamples, recordExamples, scoreExamples } from "./examples.js";
 import { STEP_NAME, addRequirement, canvasState, linkEvidence, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeRequirement, replaceRequirements, writeReport, writeRequest } from "./canvas.js";
-import { asked, checkRequirements, parseStated, readSource, withQuotes } from "./rules.js";
+import { asked, checkRequirements, parseStated, readSource, refsOf, withQuotes } from "./rules.js";
 import { checkSignals, pinsOfDts, pinsText, runSignals, timelineText, type SignalCheck } from "./signals.js";
 import { writeResultPage, writeSignals } from "./page.js";
 import { readRecording } from "./recording.js";
@@ -219,6 +219,10 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // The engine numbers the cards R1… in order; the canvas ids can have gaps after a removal.
         const idOf = (ref: string) => (/^R\d+$/.test(ref) ? reqs[Number(ref.slice(1)) - 1]?.id ?? ref : ref);
         const lines = findings.map((f) => `- ${f.problem.replace(/\bR\d+\b/g, idOf)}${f.fix ? ` ${f.fix}` : ""}`);
+        // A requirement drawn only from words that ask for nothing to be built (the platform, "no board yet") says
+        // nothing the device does: it is not a requirement.
+        const contextOnly = reqs.filter((r) => { const f = refsOf(r.from); return f.a.length === 0 && f.s.length > 0 && f.s.every((n) => stated.find((x) => x.n === n)?.context); });
+        for (const r of contextOnly) lines.push(`- ${r.id} (${r.title}) comes only from words listed as context, which ask for nothing to be built. Remove it: requirements say what the device does.`);
         const notAsked = reqs.filter((r) => !r.from?.trim() || !asked(readSource(withQuotes(r.from, stated, record.request), record.request, record.answers.length)));
         for (const r of notAsked) lines.push(`- ${r.id} (${r.title}) names no words of the request and no answer as its source, so it was not asked for. Remove it, or give the words of the request it comes from.`);
         if (!lines.length) {
