@@ -113,8 +113,9 @@ export const STEP_NAME: Record<EvidenceKind, string> = {
   trace: "register trace",
 };
 
+// Captures from a logic analyser (.vcd, .sr, .sal, .csv) are measurements, not source: putting one in the folder changes nothing that ran.
 const SKIP_DIRS = new Set([CANVAS_DIR, ".git", ".pio", ".vscode", ".idea", "build", "target", "node_modules", "dist", "out", "managed_components", "twister-out", "__pycache__", "CMakeFiles"]);
-const SKIP_EXT = new Set([".elf", ".axf", ".bin", ".hex", ".uf2", ".s19", ".o", ".obj", ".a", ".d", ".map", ".lst", ".log", ".pyc"]);
+const SKIP_EXT = new Set([".elf", ".axf", ".bin", ".hex", ".uf2", ".s19", ".o", ".obj", ".a", ".d", ".map", ".lst", ".log", ".pyc", ".vcd", ".sr", ".sal", ".csv"]);
 const MAX_FILES = 20_000;
 const MAX_HASHED_BYTES = 2 * 1024 * 1024;
 const MAX_LOG_BYTES = 256 * 1024;

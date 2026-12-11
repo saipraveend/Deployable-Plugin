@@ -54,3 +54,20 @@ describe("a recording from a logic analyser", () => {
     expect(r.map((x) => x.pass)).toEqual([true, true, false]);
   });
 });
+
+describe("a capture put in the project folder", () => {
+  // From the QA run: saving a logic analyser's file beside the code made every earlier result out of date.
+  it("does not change the fingerprint of the source", async () => {
+    const { mkdtemp, writeFile } = await import("node:fs/promises");
+    const os = await import("node:os"); const path = await import("node:path");
+    const { fingerprint } = await import("./canvas.js");
+    const dir = await mkdtemp(path.join(os.tmpdir(), "cap-"));
+    await writeFile(path.join(dir, "main.c"), "int main(void){return 0;}\n");
+    const before = await fingerprint(dir);
+    await writeFile(path.join(dir, "cap.vcd"), "$timescale 1ms $end\n");
+    await writeFile(path.join(dir, "capture.csv"), "Time [s],Channel 0\n0,0\n");
+    expect(await fingerprint(dir)).toBe(before);
+    await writeFile(path.join(dir, "main.c"), "int main(void){return 1;}\n");
+    expect(await fingerprint(dir)).not.toBe(before);
+  });
+});
