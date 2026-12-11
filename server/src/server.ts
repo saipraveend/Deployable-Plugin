@@ -1042,7 +1042,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const list = await replaceRequirements(dir, requirements);
         const c = await requestCheck(dir, values);
         // The page exists from the first step, so the person can follow the work in it.
-        const shown = c.ok ? `\n\n${await resultPage(resolve(undefined), false)}` : "";
+        const shown = c.ok ? `\n\n${await resultPage(resolve(undefined), false)}\nShow it to the person now, before writing code: it is their view of the work, and the same file is written again by verify.` : "";
         return text(`${opened}${list.map((r) => `${r.id}: ${r.title} (from ${r.from ?? "nothing"})`).join("\n")}\n\n${c.message}${shown}`, !c.ok);
       }),
   );

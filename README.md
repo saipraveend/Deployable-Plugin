@@ -35,6 +35,7 @@ npm run check
 ```
 
 `npm run bundle` rebuilds `plugin/deployable-connector.cjs` from `server/src`. Commit the rebuilt file: the
-plugin is installed straight from this repository.
+plugin is installed straight from this repository. `.claude/skills/firmware/SKILL.md` is a copy of the plugin's
+skill, kept in step by `npm run skill`, so that a session opened on this repository has the skill too.
 
 Nothing here has been certified, and a simulated run is not a run on hardware.
