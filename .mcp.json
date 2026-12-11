@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "deployable": {
+      "command": "node",
+      "args": ["plugin/deployable-connector.cjs", "--stdio", "--lean"]
+    }
+  }
+}

@@ -1,0 +1,6 @@
+node_modules
+dist
+*.tsbuildinfo
+.DS_Store
+# Firmware projects made while trying the plugin in this folder are the person's own, not part of the plugin.
+firmware/

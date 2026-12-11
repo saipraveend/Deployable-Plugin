@@ -1,0 +1,947 @@
+import { createHash } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+/**
+ * Vendor knowledge: the chip makers' own MCP servers (ST, Nordic, Espressif, …), reached from the
+ * bench so that code is written from the vendor's documentation and reference code instead of
+ * from a model's memory.
+ *
+ * Deployable, not the model, asks the questions: a run looks up what its requirements need, and a
+ * failed build looks up the names the compiler did not know. Only short, cited snippets go to the
+ * model, so it works with free models that cannot call tools, and answers are cached on the bench
+ * so the same question costs nothing the second time.
+ *
+ * Adding a vendor is configuration, not code: one entry in the bench's knowledge file.
+ *
+ *   {
+ *     "sources": [
+ *       { "id": "st", "vendor": "STMicroelectronics", "appliesTo": "^stm32",
+ *         "mcpJson": "/opt/st/project/.mcp.json" },
+ *       { "id": "espressif", "vendor": "Espressif", "appliesTo": "^esp32",
+ *         "url": "https://mcp.espressif.com/docs" },
+ *       { "id": "acme", "vendor": "Acme", "appliesTo": "^acme",
+ *         "command": "acme-mcp", "args": ["--stdio"], "env": { "ACME_TOKEN": "$ACME_TOKEN" },
+ *         "search": { "tool": "search_docs", "queryArg": "query" } }
+ *     ]
+ *   }
+ *
+ * `mcpJson` reads the servers an installer wrote for coding agents (ST's `cube agentic-ai setup`
+ * writes one). Without `search`, the search tool is found by its name and its text argument.
+ * `$NAME` in env and headers is taken from the bench's own environment, so secrets stay out of the file.
+ */
+
+export interface SourceConfig {
+  id: string;
+  vendor: string;
+  /** Regular expression matched against the board's MCU and catalog id, e.g. "^stm32". */
+  appliesTo: string;
+  url?: string;
+  headers?: Record<string, string>;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+  mcpJson?: string;
+  /** Use only these servers from mcpJson (by key). */
+  servers?: string[];
+  search?: { tool: string; queryArg: string; extra?: Record<string, unknown> };
+  /** How to open a document a search found, when the search returns only ids. Found by itself when omitted. */
+  fetch?: { tool: string; idArg: string };
+}
+
+export interface Snippet {
+  source: string;
+  vendor: string;
+  tool: string;
+  text: string;
+}
+
+interface Server {
+  name: string;
+  open: () => Promise<Client>;
+  client?: Client;
+  searchTools?: { tool: string; queryArg: string; extra?: Record<string, unknown> }[];
+  /** A tool that opens one document by its id, used when a search returns ids rather than text. */
+  fetchTool?: { tool: string; idArg: string } | null;
+  /** A tool that lists a part's known hardware problems (errata), by part number and peripherals. */
+  errataTool?: ErrataTool | null;
+  /** The tags a search can be narrowed by, when the server offers them (null: it does not). */
+  tags?: { label: string; id?: string }[] | null;
+  tagsTool?: string | null;
+  /** The search takes tag ids (ST: UUIDs from kb_get_tags) rather than tag names. */
+  tagsById?: boolean;
+  /** Exact part numbers the errata tool knows, found once per part ("STM32G431RB" → "STM32G431RBT6"). */
+  errataParts?: Map<string, string | null>;
+}
+
+export interface ErrataTool { tool: string; partArg: string; peripheralsArg?: string }
+
+const SNIPPET_CHARS = 1200;
+/**
+ * The longest question passed on to a vendor's search. No vendor source documents a limit; this keeps what is
+ * sent to someone else's server a question, not a document. A longer one is shortened at a word, never refused:
+ * refusing lost the whole look-up, and the caller saw only an error naming a number.
+ */
+export const QUERY_CHARS = 300;
+export function shortQuery(query: string, max = QUERY_CHARS): string {
+  const q = query.replace(/\s+/g, " ").trim();
+  if (q.length <= max) return q;
+  const head = q.slice(0, max);
+  const cut = head.lastIndexOf(" ");
+  return head.slice(0, cut > max / 2 ? cut : max).replace(/[\s,;:(]+$/, "");
+}
+const CACHE_TTL_MS = 7 * 24 * 3600_000;
+const CALL_TIMEOUT_MS = 30_000;
+
+/** Expands `${NAME}` and `${NAME:-default}` as Claude Code does in .mcp.json files. */
+export function expandVars(value: string, vars: Record<string, string | undefined>): string {
+  return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (_, name: string, fallback?: string) => vars[name] ?? fallback ?? "");
+}
+
+/** `$NAME` takes NAME from the bench's environment. */
+const fromEnv = (v: string) => (v.startsWith("$") ? (process.env[v.slice(1)] ?? "") : v);
+const envOf = (e?: Record<string, string>) => Object.fromEntries(Object.entries(e ?? {}).map(([k, v]) => [k, fromEnv(v)]));
+
+/** A tool that searches: named like a search, and taking one text argument for the question. */
+export function findSearchTools(tools: { name: string; description?: string; inputSchema?: { properties?: Record<string, { type?: string }>; required?: string[] } }[]) {
+  const out: { tool: string; queryArg: string; extra?: Record<string, unknown> }[] = [];
+  for (const t of tools) {
+    if (!/search|query|lookup|find|docs?|knowledge|ask/i.test(`${t.name} ${t.description ?? ""}`)) continue;
+    const props = t.inputSchema?.properties ?? {};
+    const arg = ["query", "q", "question", "text", "search", "prompt", "input"].find((k) => props[k]?.type === "string") ?? Object.keys(props).find((k) => props[k]?.type === "string");
+    // Tools that need more than the question cannot be called blindly.
+    const otherRequired = (t.inputSchema?.required ?? []).filter((r) => r !== arg);
+    if (!arg || otherRequired.length) continue;
+    // Ask for the content itself, not just a list of hits, and for a few hits rather than dozens.
+    const extra: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(props)) {
+      if (k === arg) continue;
+      if (v.type === "boolean" && /content|text|full|snippet|detail|body|chunk|code|example|source/i.test(k)) extra[k] = true;
+      if ((v.type === "integer" || v.type === "number") && /^(top_?k|k|limit|max_?results|n|count|num_?results|results)$/i.test(k)) extra[k] = 6; // a few more than are used: some are left out as off-topic
+    }
+    out.push({ tool: t.name, queryArg: arg, ...(Object.keys(extra).length ? { extra } : {}) });
+  }
+  // Reference code first (it saves the most guessing), then the most search-like names.
+  const rank = (n: string) => (/example|sample|snippet|code|reference/i.test(n) ? 2 : 0) + (/search/i.test(n) ? 1 : 0);
+  return out.sort((a, b) => rank(b.tool) - rank(a.tool)).slice(0, 3);
+}
+
+function textOf(result: unknown): string {
+  const content = (result as { content?: { type: string; text?: string; resource?: { text?: string } }[] }).content ?? [];
+  return content.map((c) => c.text ?? c.resource?.text ?? "").filter(Boolean).join("\n").trim();
+}
+
+type ToolInfo = { name: string; description?: string; inputSchema?: { properties?: Record<string, { type?: string }>; required?: string[] } };
+
+/** A tool that opens one document: named like a fetch, taking one text argument naming the document. */
+export function findFetchTool(tools: ToolInfo[]): { tool: string; idArg: string } | null {
+  for (const t of tools) {
+    if (!/get|fetch|read|retrieve|open|document|content|chunk|page|detail/i.test(t.name)) continue;
+    if (/search|query|list/i.test(t.name)) continue;
+    const props = t.inputSchema?.properties ?? {};
+    const arg = ["id", "label", "name", "doc", "document", "document_id", "doc_id", "key", "uri", "url", "path", "reference"].find((k) => props[k]?.type === "string");
+    const otherRequired = (t.inputSchema?.required ?? []).filter((r) => r !== arg);
+    if (arg && otherRequired.length === 0) return { tool: t.name, idArg: arg };
+  }
+  return null;
+}
+
+/** A tool that reports errata: named for errata, taking a part number and, optionally, a list of peripherals. */
+export function findErrataTool(tools: ToolInfo[]): ErrataTool | null {
+  for (const t of tools) {
+    if (!/errat/i.test(`${t.name} ${t.description ?? ""}`)) continue;
+    const props = t.inputSchema?.properties ?? {};
+    const partArg = Object.keys(props).find((k) => props[k]?.type === "string" && /part|series|device|mcu|chip|product/i.test(k));
+    if (!partArg) continue;
+    const peripheralsArg = Object.keys(props).find((k) => props[k]?.type === "array" && /periph/i.test(k));
+    const otherRequired = (t.inputSchema?.required ?? []).filter((r) => r !== partArg && r !== peripheralsArg);
+    if (!otherRequired.length) return { tool: t.name, partArg, ...(peripheralsArg ? { peripheralsArg } : {}) };
+  }
+  return null;
+}
+
+/** A tool that lists the tags a search can be filtered by. */
+export function findTagsTool(tools: ToolInfo[]): string | null {
+  const t = tools.find((x) => /tags?$/i.test(x.name) && /get|list/i.test(x.name) && !(x.inputSchema?.required ?? []).length);
+  return t?.name ?? null;
+}
+
+/** The tags that name the board's chip family or board, longest (most specific) first. */
+export function tagsFor(target: string, tags: string[]): string[] {
+  const words = target.toLowerCase().split(/\s+/).filter(Boolean);
+  const norm = (t: string) => t.toLowerCase().replace(/[^a-z0-9]/g, "");
+  // The part after the maker's prefix: "g431rb" in "stm32g431rb", so a short family tag such as "G4" can match.
+  const rests = words.map((w) => norm(w).replace(/^(stm32|nrf|esp32|lpc|mimxrt|atsam|samd|efr32|cc)/, "")).filter(Boolean);
+  const hits = tags.filter((t) => {
+    const n = norm(t);
+    if (n.length >= 6) return words.some((w) => norm(w).startsWith(n) || (n.length >= 8 && norm(w).includes(n))); // "STM32G4", "NUCLEO-G431RB"
+    // "G4" fits "g431rb"; one letter or a bare number is too broad to narrow anything.
+    return n.length >= 2 && /[a-z]/.test(n) && /\d/.test(n) && rests.some((w) => w.startsWith(n));
+  });
+  return hits.sort((a, b) => norm(b).length - norm(a).length).slice(0, 2);
+}
+
+/** What a chip calls its peripherals, where the caller has the chip's facts (device_facts: `peripherals`, `clockController`). */
+export interface ChipNames {
+  /** Peripheral instances as the chip's SVD names them: UART0, FTM1, PORTA. */
+  peripherals: string[];
+  /** The peripheral that holds the clock enables: RCC, SIM, SYSCTL. */
+  clockController?: string;
+}
+
+/** Each peripheral instance of a chip with its kind: UART0 -> UART; GPIOA -> GPIO (where there is a GPIOB too); RCC -> RCC. */
+function kindMap(peripherals: string[]): Map<string, string> {
+  const bare = peripherals.map((p) => [p.toUpperCase(), p.toUpperCase().replace(/\d+$/, "")] as const);
+  // Instances told apart by one closing letter (GPIOA … GPIOG, PORTA … PORTE) are one kind.
+  const stems = new Map<string, number>();
+  for (const n of new Set(bare.map(([, k]) => k))) if (/^[A-Z]{3,}[A-Z]$/.test(n)) stems.set(n.slice(0, -1), (stems.get(n.slice(0, -1)) ?? 0) + 1);
+  return new Map(bare.map(([p, k]) => [p, /^[A-Z]{3,}[A-Z]$/.test(k) && (stems.get(k.slice(0, -1)) ?? 0) >= 2 ? k.slice(0, -1) : k || p]));
+}
+
+/** The kinds of peripheral a chip has, from its instances. */
+export function kindsOf(peripherals: string[]): string[] {
+  return [...new Set(kindMap(peripherals).values())];
+}
+
+/**
+ * The peripheral names a question is about, as the chip's maker names them. With the chip's own peripheral list,
+ * the names are the chip's: a peripheral the question names outright (UART0, FTM1, SERCOM2), and for a plain word
+ * (serial, timer, clock, watchdog) the chip's kinds whose names carry the usual abbreviation for it. Without the
+ * list, the names ST uses: all that can be said then.
+ */
+export function peripheralsIn(query: string, chip?: ChipNames): string[] {
+  // A word of the question; the name used when the chip's own are not known; the abbreviation such kinds carry in their names.
+  const map: [RegExp, string, RegExp | "clock"][] = [
+    // Instance names count too: "ADC1", "SPI2", "FDCAN1", "USART3", "TIM15".
+    [/\b(u?s?art\d*|serial|printf|lpuart\d*)\b/i, "USART", /UART|USART/], [/\b(gpio\w*|led|button|pin)\b/i, "GPIO", /^GPIO|^PORT/], [/\b(timer|(?:lp)?tim\d*|pwm|systick)\b/i, "TIM", /TIM|PWM/],
+    [/\badc\d*\b/i, "ADC", /ADC/], [/\bdac\d*\b/i, "DAC", /DAC/], [/\bspi\d*\b/i, "SPI", /SPI/], [/\bi2c\d*\b/i, "I2C", /I2C|^TWI/], [/\bdma\d*\b/i, "DMA", /DMA/], [/\b(rcc|clock|pll)\b/i, "RCC", "clock"],
+    [/\bflash\b/i, "FLASH", /FLASH/], [/\b(fdcan\d*|can\d*)\b/i, "FDCAN", /CAN/], [/\busb\b/i, "USB", /USB/], [/\b(rtc)\b/i, "RTC", /^RTC/], [/\b(iwdg|wwdg|watchdog)\b/i, "IWDG", /WDG|WDT|WDOG/], [/\bcomp\d*|comparator\b/i, "COMP", /^COMP|CMP/],
+  ];
+  const asked = map.filter(([re]) => re.test(query));
+  if (!chip?.peripherals.length) return [...new Set(asked.map(([, name]) => name))];
+  const instances = kindMap(chip.peripherals);
+  const kinds = [...new Set(instances.values())];
+  const out: string[] = [];
+  for (const [, , sort] of asked) {
+    // The clock controller is whichever peripheral the chip's SVD shows it to be.
+    if (sort === "clock") out.push(...(chip.clockController ? [chip.clockController.toUpperCase()] : []));
+    else out.push(...kinds.filter((k) => sort.test(k)));
+  }
+  // Peripherals the question names outright, by instance or by kind, whatever sort they are.
+  for (const w of query.toUpperCase().split(/[^A-Z0-9_]+/)) {
+    const kind = kinds.includes(w) ? w : instances.get(w);
+    if (kind && w.length >= 2) out.push(kind);
+  }
+  return [...new Set(out)];
+}
+
+/** The part number in a target such as "STM32G431RB stm32g4-nucleo-g431rb". */
+const partOf = (target: string) => target.split(/\s+/)[0] ?? target;
+
+const CONTENT_KEYS = /^(response|answer|text|content|contents|chunk|chunks|snippet|snippets|passage|excerpt|summary|body|code|example|description|details?|markdown|page_?content|workaround|title)$/i;
+const LABEL_KEYS = /^(label|title|source|document|doc|name|file|path|url)$/i;
+
+/**
+ * Page text that is itself JSON, or a cut-off piece of it (ST's knowledge base stores community
+ * posts and GitHub metadata this way): the readable values, without the urls, ids and authors.
+ */
+export function unjson(text: string): string {
+  // A cut-off piece of plain text with its line breaks still escaped.
+  const unescape = (t: string) => t.replace(/\\r\\n|\\n/g, "\n").replace(/\\t/g, " ").replace(/\\"/g, '"');
+  if ((text.match(/"\s*:\s*(["\[{\d]|true|false|null)/g) ?? []).length < 2) return /\\n/.test(text) ? unescape(text) : text;
+  const keep = /body|text|content|description|readme|code|answer|summary|title|subject|message|solution|example|workaround/i;
+  // Metadata, and fields that repeat others (ST's index keeps a copy of each entry for its search engine).
+  const drop = /url|id$|_id|author|login|time|date|license|topics|language|avatar|depth|is_|count|stars|size|sha|image|^MAIN_INFO_|embedding|^board|overall|unique|section/i;
+  const words = (v: string) => v.split(/\s+/).length;
+  const out: string[] = [];
+  // The text before the first field, when the page starts in the middle of a value.
+  const lead = /^((?:[^"\\]|\\.)*)"\s*[,}]\s*"?/.exec(text);
+  if (lead && !text.trimStart().startsWith("{") && words(lead[1]!) >= 12) out.push(unescape(lead[1]!).trim());
+  for (const m of text.matchAll(/"([A-Za-z_][\w]*)"\s*:\s*"((?:[^"\\]|\\.)*)("|$)/g)) {
+    const [k, raw] = [m[1]!, m[2]!];
+    if (drop.test(k)) continue;
+    const v = unescape(raw).trim();
+    if ((keep.test(k) && v.length > 20) || words(v) >= 12) out.push(v);
+  }
+  return out.length ? [...new Set(out)].join("\n") : text;
+}
+
+/**
+ * The readable part of an answer: the text fields of a JSON answer (not its scores and ids), with
+ * the documents it names kept as the citation. Plain text is returned as it is.
+ */
+export function readable(text: string): { text: string; labels: string[] } {
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    return { text, labels: [] };
+  }
+  const parts: string[] = [];
+  const labels: string[] = [];
+  const walk = (v: unknown, key = "") => {
+    if (typeof v === "string") {
+      if (CONTENT_KEYS.test(key) && v.trim().length > 20) parts.push(unjson(v.trim()));
+      else if (LABEL_KEYS.test(key) && v.length < 200 && !labels.includes(v)) labels.push(v);
+      else if (!LABEL_KEYS.test(key) && v.split(/\s+/).length >= 12) parts.push(v.trim());
+    } else if (Array.isArray(v)) v.forEach((x) => walk(x, key));
+    else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) walk(x, k);
+  };
+  walk(json);
+  const seen = new Set<string>();
+  const unique = parts.filter((p) => (seen.has(p) ? false : (seen.add(p), true)));
+  return { text: unique.join("\n\n"), labels: labels.slice(0, 4) };
+}
+
+/**
+ * An answer listing several documents ("results": [{ label, pageContent }, …]) as one piece per
+ * document, each cited by its own label, so each can be ranked, shortened and deduplicated alone.
+ * Any other answer is one piece.
+ */
+export function pieces(text: string, max = 6): { text: string; labels: string[] }[] {
+  try {
+    const json = JSON.parse(text) as Record<string, unknown>;
+    const list = Array.isArray(json) ? json : Object.values(json ?? {}).find((v) => Array.isArray(v) && v.length && v.every((x) => x && typeof x === "object"));
+    if (Array.isArray(list) && list.some((x) => Object.keys(x as object).some((k) => CONTENT_KEYS.test(k)))) {
+      return list.slice(0, max).map((x) => readable(JSON.stringify(x))).filter((p) => p.text);
+    }
+  } catch { /* plain text */ }
+  return [readable(text)];
+}
+
+/**
+ * A page written about other chips only (an STM32C5 page found for an STM32G4 question, an nRF91 page for an nRF52
+ * one), which would mislead. Other chips are part numbers of the same numbering scheme as the target's (the same
+ * opening letters, then a number) that belong to another branch of it; a page that names none, or names the
+ * target's branch among them, is kept.
+ */
+export function aboutOtherChips(text: string, target: string): boolean {
+  const family = (target.match(/stm32([a-z]+\d)/i)?.[1] ?? "").toLowerCase();
+  if (family) {
+    const t = text.replace(/STM32Cube/gi, "STM32");
+    // Chips named outright ("STM32L053xx"), and ST boards named after them ("NUCLEO-U385RG").
+    const named = [...t.matchAll(/\bSTM32([A-Z]+\d)/gi), ...t.matchAll(/\b(?:NUCLEO|DISCO|EVAL)-([A-Z]+\d)/gi)].map((m) => m[1]!.toLowerCase());
+    return named.length > 0 && !named.includes(family);
+  }
+  // Any other scheme: the branch is the opening letters with the two digits after them, and a hyphenated group
+  // where the scheme has one (NRF52 in nRF52840, RP20 in RP2040, ESP32-C3). Coarse on purpose: a page is left out
+  // only when every part it names is clearly of another branch.
+  const branch = (part: string) => /^([A-Z]+\d{1,2})[A-Z0-9]*?(-[A-Z]\d)?(?![A-Z0-9])/.exec(part.toUpperCase());
+  const mine = branch(partOf(target).replace(/[^A-Za-z0-9-]/g, ""));
+  const letters = /^[A-Z]+/.exec(mine?.[1] ?? "")?.[0] ?? "";
+  if (!mine || letters.length < 2) return false;
+  const named = [...text.matchAll(new RegExp(`\\b${letters}\\d[A-Z0-9]*(?:-[A-Z]\\d(?![A-Z0-9]))?`, "gi"))].map((m) => branch(m[0])).filter((b): b is RegExpExecArray => Boolean(b));
+  // The same branch: the same opening, and the same group after the hyphen where both have one (plain "ESP32" is said of all of them).
+  const same = (b: RegExpExecArray) => (b[1]!.startsWith(mine[1]!) || mine[1]!.startsWith(b[1]!)) && (!b[2] || !mine[2] || b[2] === mine[2]);
+  return named.length > 0 && !named.some(same);
+}
+
+/** Whether an answer holds readable content, not just an index of ids and scores. */
+export function informative(text: string): boolean {
+  const prose = (s: string) => s.split(/\s+/).filter((w) => /[a-z]{2,}/i.test(w)).length;
+  // Reference code is the most useful content of all, however few plain words it has.
+  const code = (s: string) => s.length >= 80 && (s.match(/\b[A-Za-z_]\w*\s*\(|->|;|\b(?:HAL|LL)_\w+|\b[A-Z]{2,}\d*_[A-Z]{2,}\w*/g) ?? []).length >= 3;
+  try {
+    const strings: string[] = [];
+    const walk = (v: unknown) => {
+      if (typeof v === "string") strings.push(v);
+      else if (Array.isArray(v)) v.forEach(walk);
+      else if (v && typeof v === "object") Object.values(v).forEach(walk);
+    };
+    walk(JSON.parse(text));
+    return strings.some(code) || strings.filter((s) => prose(s) >= 8).reduce((n, s) => n + prose(s), 0) >= 30;
+  } catch {
+    return code(text) || prose(text) >= 30;
+  }
+}
+
+/** Document ids in an index-style answer (label, id, name or document fields), best first as given. */
+export function idsIn(text: string, max = 2): string[] {
+  const out: string[] = [];
+  try {
+    const walk = (v: unknown) => {
+      if (out.length >= max) return;
+      if (Array.isArray(v)) v.forEach(walk);
+      else if (v && typeof v === "object") {
+        const o = v as Record<string, unknown>;
+        const id = ["label", "id", "document_id", "doc_id", "document", "name", "key", "uri"].map((k) => o[k]).find((x) => typeof x === "string" && x.length < 200);
+        if (id && !out.includes(id as string)) out.push(id as string);
+        else Object.values(o).forEach(walk);
+      }
+    };
+    walk(JSON.parse(text));
+  } catch { /* not an index */ }
+  return out.slice(0, max);
+}
+
+/** Keeps a snippet short: the lines most related to the question, in their original order. */
+export function condense(text: string, query: string, max = SNIPPET_CHARS): string {
+  const clean = text.replace(/\r/g, "").replace(/\n{3,}/g, "\n\n").trim();
+  if (clean.length <= max) return clean;
+  const words = query.toLowerCase().split(/[^a-z0-9_]+/).filter((w) => w.length > 2);
+  // A page on one long line (common in knowledge bases) is split into sentences, so it can be shortened at all.
+  const lines = clean.split("\n").flatMap((l) => (l.length > 300 ? l.split(/(?<=[.!?;])\s+/) : [l])).map((l) => (l.length > max ? `${l.slice(0, max - 1)}…` : l));
+  const scored = lines.map((l, i) => ({ i, s: words.reduce((n, w) => n + (l.toLowerCase().includes(w) ? 1 : 0), 0) }));
+  const keep = new Set<number>();
+  let used = 0;
+  for (const { i } of [...scored].sort((a, b) => b.s - a.s || a.i - b.i)) {
+    for (const j of [i - 1, i, i + 1]) {
+      if (j < 0 || j >= lines.length || keep.has(j)) continue;
+      if (used + lines[j]!.length + 1 > max) continue;
+      keep.add(j);
+      used += lines[j]!.length + 1;
+    }
+    if (used > max * 0.9) break;
+  }
+  return [...keep].sort((a, b) => a - b).map((i) => lines[i]).join("\n");
+}
+
+/** One known hardware problem of a part, as its maker's errata tool reports it. */
+export interface Erratum {
+  /** The peripheral it concerns, as the maker names it ("" where the answer does not say). */
+  peripheral: string;
+  title: string;
+  /** The description and the workaround, shortened. */
+  text: string;
+  /** Where it comes from: the server, the exact part number, and the document where the answer names one. */
+  source: string;
+}
+
+export interface ErrataResult {
+  /** ok: the maker's tool answered (the list may be empty). no-source: nothing on this bench reports errata for this chip. unknown-part: the tool does not know the part. error: the source could not be reached. */
+  status: "ok" | "no-source" | "unknown-part" | "error";
+  part: string;
+  /** The peripheral names the tool was asked about. */
+  peripherals: string[];
+  errata: Erratum[];
+  /** Why the list is empty, where it is for a reason other than "no errata". */
+  reason?: string;
+  cached: boolean;
+}
+
+const ERRATUM_CHARS = 500;
+const ERRATA_PER_PERIPHERAL = 6;
+const ERRATA_MAX = 40;
+
+/**
+ * The names to ask an errata tool about, for the peripheral instances a project uses (ADC1, GPIOA, DMA1_Channel1).
+ * With the chip's own peripheral list each instance becomes the chip's kind for it (ADC, GPIO, DMA); a name the
+ * chip does not have, or any name where the list is not known, is read as a question would be (peripheralsIn).
+ */
+export function errataNames(peripherals: string[], chip?: ChipNames): string[] {
+  const instances = chip?.peripherals.length ? kindMap(chip.peripherals) : new Map<string, string>();
+  const kinds = new Set(instances.values());
+  const out: string[] = [];
+  for (const raw of peripherals) {
+    const name = raw.trim().toUpperCase();
+    if (!/^[A-Z][A-Z0-9_]{1,39}$/.test(name)) continue;
+    // DMA1_Channel1 is part of DMA1.
+    const known = [name, name.replace(/_.*$/, "")].map((n) => instances.get(n) ?? (kinds.has(n) ? n : undefined)).find(Boolean);
+    if (known) out.push(known);
+    else out.push(...peripheralsIn(name.replace(/_.*$/, ""), chip));
+  }
+  return [...new Set(out)].sort();
+}
+
+const ERRATUM_PERIPHERAL = /^(peripherals?|periph|ip|module|block|function|category|component)$/i;
+const ERRATUM_TITLE = /^(title|name|summary|subject|heading|limitation|erratum)$/i;
+const ERRATUM_SOURCE = /^(source|document|doc|reference|errata_?sheet|sheet|file|label|url|link)$/i;
+const ERRATUM_FIX = /workaround|work_around|mitigation|solution|fix/i;
+
+/**
+ * The errata in an errata tool's answer, one per entry. A JSON answer is read by the sort of each field, not by one
+ * maker's field names: the entries are the innermost objects of a list that carry text; the peripheral, the title and the
+ * document are the fields named for them (an outer object's peripheral or document holds for the entries inside
+ * it), and every other text field is the description, a workaround said to be one. An answer in plain text is one
+ * entry. `asked` are the peripheral names the tool was asked about: an entry that names no peripheral is put under
+ * the one its words mention.
+ */
+export function errataIn(raw: string, asked: string[], cite: string): Erratum[] {
+  const focus = `${asked.join(" ")} errata workaround limitation`;
+  const mentioned = (t: string) => asked.find((a) => new RegExp(`\\b${a.replace(/[^A-Z0-9_]/gi, "")}\\d*\\b`, "i").test(t)) ?? "";
+  const short = (v: unknown, max: number): string | undefined => (typeof v === "string" && v.trim() && v.trim().length <= max ? v.trim() : undefined);
+  let json: unknown;
+  try { json = JSON.parse(raw); } catch {
+    const body = raw.trim();
+    if (!informative(body)) return [];
+    return [{ peripheral: asked.length === 1 ? asked[0]! : mentioned(body.slice(0, 400)), title: (body.split("\n").find((l) => l.trim()) ?? "").trim().slice(0, 160), text: condense(body, focus, ERRATUM_CHARS), source: cite }];
+  }
+  const out: Erratum[] = [];
+  const walk = (v: unknown, held: { peripheral?: string; source?: string }, listed = false): void => {
+    if (Array.isArray(v)) return v.forEach((x) => walk(x, held, true));
+    if (!v || typeof v !== "object") return;
+    const entries = Object.entries(v as Record<string, unknown>);
+    const field = (re: RegExp, max: number) => entries.map(([k, x]) => (re.test(k) ? short(Array.isArray(x) && x.length === 1 ? x[0] : x, max) : undefined)).find(Boolean);
+    const peripheral = field(ERRATUM_PERIPHERAL, 60) ?? held.peripheral;
+    const source = field(ERRATUM_SOURCE, 200) ?? held.source;
+    const inner = entries.filter(([, x]) => (Array.isArray(x) ? x.some((y) => y && typeof y === "object") : Boolean(x) && typeof x === "object"));
+    if (inner.length) return inner.forEach(([, x]) => walk(x, { ...(peripheral ? { peripheral } : {}), ...(source ? { source } : {}) }));
+    const title = field(ERRATUM_TITLE, 300);
+    const body = entries
+      .filter(([k, x]) => typeof x === "string" && x.trim().length > 20 && !ERRATUM_PERIPHERAL.test(k) && !ERRATUM_SOURCE.test(k) && !(ERRATUM_TITLE.test(k) && x.trim() === title))
+      .map(([k, x]) => `${ERRATUM_FIX.test(k) ? "Workaround: " : ""}${unjson((x as string).trim())}`);
+    // The answer's own outer object is its envelope (counts, a message), not an erratum.
+    if (!listed || (!title && !body.length)) return;
+    const text = condense(body.join("\n"), focus, ERRATUM_CHARS);
+    out.push({ peripheral: (peripheral ?? mentioned(`${title ?? ""} ${text}`)).toUpperCase(), title: (title ?? text.split("\n")[0] ?? "").slice(0, 160), text, source: source ? `${cite} · ${source}` : cite });
+  };
+  walk(json, {});
+  const seen = new Set<string>();
+  return out.filter((e) => { const k = `${e.peripheral}|${e.title}|${e.text.slice(0, 80)}`; return seen.has(k) ? false : (seen.add(k), true); });
+}
+
+/** At most a few errata for each peripheral, in the maker's order, and a bounded number in all. */
+export function boundErrata(errata: Erratum[], perPeripheral = ERRATA_PER_PERIPHERAL, max = ERRATA_MAX): Erratum[] {
+  const count = new Map<string, number>();
+  return errata.filter((e) => { const n = (count.get(e.peripheral) ?? 0) + 1; count.set(e.peripheral, n); return n <= perPeripheral; }).slice(0, max);
+}
+
+export class Knowledge {
+  private servers = new Map<string, Server[]>();
+
+  constructor(
+    private readonly sources: SourceConfig[],
+    private readonly cacheDir: string,
+  ) {}
+
+  static async load(file: string | undefined, cacheDir: string): Promise<Knowledge> {
+    if (!file) return new Knowledge([], cacheDir);
+    const raw = JSON.parse(await readFile(file, "utf8")) as { sources?: SourceConfig[] };
+    const sources = (raw.sources ?? []).filter((s) => s.id && s.vendor && s.appliesTo);
+    for (const s of sources) new RegExp(s.appliesTo, "i"); // fail early on a bad pattern
+    return new Knowledge(sources, cacheDir);
+  }
+
+  list(): { id: string; vendor: string; appliesTo: string }[] {
+    return this.sources.map(({ id, vendor, appliesTo }) => ({ id, vendor, appliesTo }));
+  }
+
+  /** Sources for a board, by its MCU name and catalog id. */
+  sourcesFor(target: string): SourceConfig[] {
+    return this.sources.filter((s) => new RegExp(s.appliesTo, "i").test(target));
+  }
+
+  private async serversOf(s: SourceConfig): Promise<Server[]> {
+    const known = this.servers.get(s.id);
+    if (known) return known;
+    const servers: Server[] = [];
+    const add = (name: string, cfg: { url?: string; type?: string; headers?: Record<string, string>; command?: string; args?: string[]; env?: Record<string, string>; cwd?: string }) => {
+      if (cfg.url) {
+        const url = new URL(cfg.url);
+        servers.push({ name, open: async () => {
+          const c = new Client({ name: "deployable-bench", version: "1" });
+          const requestInit = { headers: envOf(cfg.headers) };
+          await c.connect(cfg.type === "sse" ? new SSEClientTransport(url, { requestInit }) : new StreamableHTTPClientTransport(url, { requestInit }));
+          return c;
+        } });
+      } else if (cfg.command) {
+        servers.push({ name, open: async () => {
+          const c = new Client({ name: "deployable-bench", version: "1" });
+          await c.connect(new StdioClientTransport({ command: cfg.command!, args: cfg.args ?? [], env: { ...(process.env as Record<string, string>), ...envOf(cfg.env) }, cwd: cfg.cwd, stderr: "ignore" }));
+          return c;
+        } });
+      }
+    };
+    if (s.mcpJson) {
+      const json = JSON.parse(await readFile(s.mcpJson, "utf8")) as { mcpServers?: Record<string, { url?: string; type?: string; headers?: Record<string, string>; command?: string; args?: string[]; env?: Record<string, string> }>; servers?: Record<string, never> };
+      const entries = Object.entries(json.mcpServers ?? json.servers ?? {});
+      const dir = path.dirname(s.mcpJson);
+      // The file was written for a coding agent started in that folder; give its servers the same surroundings.
+      const vars = { ...process.env, CLAUDE_PROJECT_DIR: dir, workspaceFolder: dir };
+      const x = (v: string) => expandVars(v, vars);
+      for (const [name, cfg] of entries) {
+        if (s.servers && !s.servers.includes(name)) continue;
+        add(`${s.id}/${name}`, {
+          ...cfg,
+          ...(cfg.url ? { url: x(cfg.url) } : {}),
+          ...(cfg.command ? { command: x(cfg.command) } : {}),
+          ...(cfg.args ? { args: cfg.args.map(x) } : {}),
+          ...(cfg.env ? { env: Object.fromEntries(Object.entries(cfg.env).map(([k, v]) => [k, x(v)])) } : {}),
+          ...(cfg.headers ? { headers: Object.fromEntries(Object.entries(cfg.headers).map(([k, v]) => [k, x(v)])) } : {}),
+          cwd: dir,
+        });
+      }
+    } else add(s.id, s);
+    this.servers.set(s.id, servers);
+    return servers;
+  }
+
+  private async searchTools(server: Server, s: SourceConfig) {
+    server.client ??= await server.open();
+    if (!server.searchTools) {
+      const tools = (await server.client.listTools()).tools as ToolInfo[];
+      server.searchTools = s.search ? [s.search] : findSearchTools(tools as never);
+      server.fetchTool = s.fetch ?? findFetchTool(tools);
+      server.errataTool = findErrataTool(tools);
+      server.tagsTool = findTagsTool(tools);
+      const first = tools.find((x) => x.name === server.searchTools?.[0]?.tool);
+      const tagProp = (first?.inputSchema?.properties as Record<string, { description?: string; items?: { format?: string } }> | undefined)?.tags;
+      server.tagsById = tagProp?.items?.format === "uuid" || /\bids?\b|uuid/i.test(tagProp?.description ?? "");
+    }
+    return server.searchTools;
+  }
+
+  private async call(server: Server, name: string, args: Record<string, unknown>) {
+    const result = await Promise.race([
+      server.client!.callTool({ name, arguments: args }),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timed out")), CALL_TIMEOUT_MS)),
+    ]);
+    return { text: textOf(result), error: Boolean((result as { isError?: boolean }).isError) };
+  }
+
+  /** The server's tags, asked once per bench start. */
+  private async tagsOf(server: Server): Promise<{ label: string; id?: string }[]> {
+    if (server.tags !== undefined) return server.tags ?? [];
+    server.tags = null;
+    if (!server.tagsTool) return [];
+    try {
+      const r = await this.call(server, server.tagsTool, {});
+      const out: { label: string; id?: string }[] = [];
+      const walk = (v: unknown) => {
+        if (typeof v === "string") out.push({ label: v });
+        else if (Array.isArray(v)) v.forEach(walk);
+        else if (v && typeof v === "object") {
+          const o = v as Record<string, unknown>;
+          const label = ["label", "name", "tag", "title"].map((k) => o[k]).find((x) => typeof x === "string") as string | undefined;
+          const id = ["id", "uuid", "tag_id"].map((k) => o[k]).find((x) => typeof x === "string") as string | undefined;
+          if (label || id) out.push({ label: label ?? id!, ...(id ? { id } : {}) });
+          else Object.values(o).forEach(walk);
+        }
+      };
+      try { walk(JSON.parse(r.text)); } catch { out.push(...r.text.split(/[\n,]+/).map((t) => ({ label: t.trim() })).filter((t) => t.label)); }
+      server.tags = out.filter((t, i) => t.label.length < 80 && out.findIndex((x) => x.label === t.label) === i);
+    } catch { /* no tags then */ }
+    return server.tags ?? [];
+  }
+
+  /** The tags to narrow a search to the board, as the server wants them: by id or by name. */
+  private async boardTags(server: Server, target: string): Promise<string[]> {
+    const all = await this.tagsOf(server);
+    const labels = tagsFor(target, all.map((t) => t.label));
+    return labels.map((l) => all.find((t) => t.label === l)!).map((t) => (server.tagsById ? t.id : t.label)).filter((x): x is string => Boolean(x));
+  }
+
+  /** The exact part number the errata tool knows for a board, asking the series' list once when the short name is not one. */
+  private async errataPart(server: Server, part: string): Promise<string | null> {
+    server.errataParts ??= new Map();
+    if (server.errataParts.has(part)) return server.errataParts.get(part)!;
+    const e = server.errataTool!;
+    const matched = (t: string) => { try { const j = JSON.parse(t) as { input_matched?: boolean; matched_part_numbers?: string[] }; return j; } catch { return {}; } };
+    let found: string | null = part;
+    const direct = matched((await this.call(server, e.tool, { [e.partArg]: part, ...(e.peripheralsArg ? { [e.peripheralsArg]: ["NONE"] } : {}) })).text);
+    if (direct.input_matched === false || (direct.matched_part_numbers?.length && !direct.matched_part_numbers.includes(part))) {
+      found = null;
+      const series = part.match(/^(STM32[A-Z]+\d)/i)?.[1]?.toUpperCase();
+      const list = series ? matched((await this.call(server, e.tool, { [e.partArg]: series })).text).matched_part_numbers ?? [] : direct.matched_part_numbers ?? [];
+      found = list.find((p) => p.toUpperCase() === part.toUpperCase()) ?? list.find((p) => p.toUpperCase().startsWith(part.toUpperCase())) ?? null;
+    }
+    server.errataParts.set(part, found);
+    return found;
+  }
+
+  /** Turns one answer into snippets, one per document it holds, leaving out what has no readable content or is about other chips. */
+  private snippetsOf(server: Server, s: SourceConfig, tool: string, raw: string, query: string, target: string, label?: string): Snippet[] {
+    return pieces(raw)
+      .filter((p) => informative(p.text) && !aboutOtherChips(`${p.labels.join(" ")} ${p.text}`, target))
+      .slice(0, 3)
+      .map((p) => {
+        const cite = label ?? p.labels.slice(0, 2).join(", ");
+        return { source: cite ? `${server.name} · ${cite}` : server.name, vendor: s.vendor, tool, text: condense(p.text, query, label ? SNIPPET_CHARS : 900) };
+      });
+  }
+
+  /** Looks a question up in every source that covers the board. Cached on the bench. */
+  async search(target: string, query: string, opts: { fresh?: boolean; /** The chip's own peripheral names (device_facts), so errata are asked for by them. */ chip?: ChipNames } = {}): Promise<{ snippets: Snippet[]; errors: string[]; cached: boolean }> {
+    const sources = this.sourcesFor(target);
+    if (!sources.length) return { snippets: [], errors: [], cached: false };
+    // The names asked for are part of what was asked: a search made with the chip's names is cached apart from one made without.
+    const names = opts.chip?.peripherals.length ? [peripheralsIn(query, opts.chip)] : [];
+    const key = createHash("sha256").update(JSON.stringify(["v3", target.toLowerCase(), sources.map((s) => s.id), query.trim().toLowerCase(), ...names])).digest("hex").slice(0, 32);
+    const file = path.join(this.cacheDir, `${key}.json`);
+    try {
+      const hit = JSON.parse(await readFile(file, "utf8")) as { at: number; snippets: Snippet[] };
+      if (!opts.fresh && Date.now() - hit.at < CACHE_TTL_MS) return { snippets: hit.snippets, errors: [], cached: true };
+    } catch { /* not cached */ }
+
+    const snippets: Snippet[] = [];
+    const errors: string[] = [];
+    for (const s of sources) {
+      for (const server of await this.serversOf(s).catch((e) => (errors.push(`${s.id}: ${(e as Error).message}`), [] as Server[]))) {
+        try {
+          const searchTools = await this.searchTools(server, s);
+          // Narrow to the board's chip family where the server has tags for it; widen again if that finds nothing.
+          const tags = await this.boardTags(server, target);
+          for (const t of searchTools) {
+            const base = { ...(t.extra ?? {}), [t.queryArg]: query };
+            let r = await this.call(server, t.tool, tags.length ? { ...base, tags } : base);
+            let got = !r.error && r.text ? this.snippetsOf(server, s, t.tool, r.text, query, target) : [];
+            if (!got.length && tags.length) {
+              r = await this.call(server, t.tool, base);
+              got = !r.error && r.text ? this.snippetsOf(server, s, t.tool, r.text, query, target) : [];
+            }
+            if (got.length) {
+              snippets.push(...got);
+              continue;
+            }
+            // An index of ids and scores is no use to a model: open the best hits, or use nothing.
+            if (!server.fetchTool || r.error || !r.text) continue;
+            for (const id of idsIn(r.text)) {
+              const doc = await this.call(server, server.fetchTool.tool, { [server.fetchTool.idArg]: id });
+              if (!doc.error && doc.text) snippets.push(...this.snippetsOf(server, s, server.fetchTool.tool, doc.text, query, target, id).slice(0, 1));
+            }
+          }
+          // Known silicon problems in the peripherals the question is about: short, and costly to miss.
+          const peripherals = peripheralsIn(query, opts.chip);
+          const exact = server.errataTool && peripherals.length ? await this.errataPart(server, partOf(target)) : null;
+          if (server.errataTool && exact) {
+            const e = server.errataTool;
+            const focus = `${query} ${peripherals.join(" ")} errata workaround limitation`;
+            let r = await this.call(server, e.tool, { [e.partArg]: exact, ...(e.peripheralsArg ? { [e.peripheralsArg]: peripherals } : {}) });
+            // Peripheral names the server does not know: ask for all of the part's errata and keep the relevant lines.
+            // (An answer that knew the names but lists nothing means: no errata there.)
+            const unknownNames = (() => { try { const j = JSON.parse(r.text) as { unmatched_terms?: unknown[]; matched_peripherals?: unknown[] }; return (j.unmatched_terms?.length ?? 0) > 0 && !(j.matched_peripherals?.length); } catch { return !informative(readable(r.text).text); } })();
+            if ((r.error || !r.text || unknownNames) && e.peripheralsArg) r = await this.call(server, e.tool, { [e.partArg]: exact });
+            if (!r.error && r.text) {
+              const text = readable(r.text).text;
+              if (informative(text)) snippets.push({ source: `${server.name} · errata ${exact} ${peripherals.join(", ")}`, vendor: s.vendor, tool: e.tool, text: condense(text, focus) });
+            }
+          }
+        } catch (e) {
+          errors.push(`${server.name}: ${(e as Error).message}`);
+          // A broken connection is reopened next time.
+          server.client = undefined;
+          server.searchTools = undefined;
+        }
+      }
+    }
+    // The same page found twice (two hits in one document, or two tools) is sent once.
+    const seen = new Set<string>();
+    const unique = snippets.filter((sn) => { const k = sn.text.replace(/\s+/g, " ").slice(0, 200); return seen.has(k) ? false : (seen.add(k), true); });
+    snippets.length = 0;
+    // The maker's own documents and reference code before forum posts: a community thread is somebody's question,
+    // often about another part, and the first few snippets are the ones a model is shown.
+    const informal = (sn: Snippet) => (/community|forum|topic#|discussion|thread/i.test(sn.source) ? 1 : 0);
+    snippets.push(...unique.map((sn, i) => ({ sn, i })).sort((a, b) => informal(a.sn) - informal(b.sn) || a.i - b.i).map((x) => x.sn));
+    if (snippets.length) {
+      await mkdir(this.cacheDir, { recursive: true });
+      await writeFile(file, JSON.stringify({ at: Date.now(), query, snippets }));
+    }
+    return { snippets, errors, cached: false };
+  }
+
+  /**
+   * The known hardware problems (errata) of a part in the peripherals named, from the maker's own errata tool, where
+   * a source that covers the board offers one. Cached on the bench like a search. An empty list carries the reason
+   * where the reason is not simply "none are listed".
+   */
+  async errata(target: string, peripherals: string[], opts: { fresh?: boolean; /** The chip's own peripheral names (device_facts). */ chip?: ChipNames } = {}): Promise<ErrataResult> {
+    const part = partOf(target.trim());
+    const names = errataNames(peripherals, opts.chip);
+    const empty = (status: ErrataResult["status"], reason: string): ErrataResult => ({ status, part, peripherals: names, errata: [], reason, cached: false });
+    const sources = this.sourcesFor(target);
+    if (!sources.length) return empty("no-source", `This bench has no knowledge source for the maker of the ${part}, so it has no errata for it.`);
+    if (!names.length) return empty("ok", "No peripheral was named.");
+    const key = createHash("sha256").update(JSON.stringify(["errata-v1", target.trim().toLowerCase(), sources.map((s) => s.id), names])).digest("hex").slice(0, 32);
+    const file = path.join(this.cacheDir, `${key}.json`);
+    try {
+      const hit = JSON.parse(await readFile(file, "utf8")) as { at: number; result: ErrataResult };
+      if (!opts.fresh && Date.now() - hit.at < CACHE_TTL_MS && Array.isArray(hit.result?.errata)) return { ...hit.result, cached: true };
+    } catch { /* not cached */ }
+
+    const errata: Erratum[] = [];
+    const errors: string[] = [];
+    let offered = false, known = false;
+    for (const s of sources) {
+      for (const server of await this.serversOf(s).catch((e) => (errors.push(`${s.id}: ${(e as Error).message}`), [] as Server[]))) {
+        try {
+          await this.searchTools(server, s);
+          const e = server.errataTool;
+          if (!e) continue;
+          offered = true;
+          const exact = await this.errataPart(server, part);
+          if (!exact) continue;
+          known = true;
+          let r = await this.call(server, e.tool, { [e.partArg]: exact, ...(e.peripheralsArg ? { [e.peripheralsArg]: names } : {}) });
+          // Names the tool does not know, or a tool that takes none: all of the part's errata, of which those about the peripherals asked for are kept.
+          const unknownNames = (() => { try { const j = JSON.parse(r.text) as { unmatched_terms?: unknown[]; matched_peripherals?: unknown[] }; return (j.unmatched_terms?.length ?? 0) > 0 && !(j.matched_peripherals?.length); } catch { return false; } })();
+          let whole = !e.peripheralsArg;
+          if ((r.error || !r.text || unknownNames) && e.peripheralsArg) { r = await this.call(server, e.tool, { [e.partArg]: exact }); whole = true; }
+          if (r.error || !r.text) continue;
+          const found = errataIn(r.text, names, `${server.name} · errata ${exact}`);
+          const about = (x: Erratum) => names.some((n) => x.peripheral === n || (x.peripheral.length >= 2 && (x.peripheral.startsWith(n) || n.startsWith(x.peripheral))));
+          errata.push(...(whole ? found.filter(about) : found));
+        } catch (e) {
+          errors.push(`${server.name}: ${(e as Error).message}`);
+          // A broken connection is reopened next time.
+          server.client = undefined;
+          server.searchTools = undefined;
+        }
+      }
+    }
+    if (!offered) return errors.length ? empty("error", `The maker's knowledge source could not be reached (${errors.join("; ").slice(0, 200)}).`) : empty("no-source", `No knowledge source on this bench offers an errata tool for the ${part}.`);
+    const result: ErrataResult = known
+      ? { status: "ok", part, peripherals: names, errata: boundErrata(errata), cached: false }
+      : errors.length ? empty("error", `The maker's errata tool could not be asked (${errors.join("; ").slice(0, 200)}).`) : empty("unknown-part", `The maker's errata tool does not know the part ${part}.`);
+    // An answer is kept, also "none listed" and "part not known"; a failed connection is asked again next time.
+    if (result.status !== "error" && !errors.length) {
+      await mkdir(this.cacheDir, { recursive: true });
+      await writeFile(file, JSON.stringify({ at: Date.now(), result }));
+    }
+    return result;
+  }
+
+  /** For setting a vendor up: what each server offers, which tool would be used to search, and one real answer. */
+  async check(target: string, query: string): Promise<string[]> {
+    const lines: string[] = [];
+    const sources = this.sourcesFor(target);
+    if (!sources.length) return [`No source covers "${target}". Configured: ${this.list().map((s) => `${s.vendor} (${s.appliesTo})`).join(", ") || "none"}`];
+    for (const s of sources) {
+      for (const server of await this.serversOf(s)) {
+        try {
+          server.client ??= await server.open();
+          const tools = (await server.client.listTools()).tools as ToolInfo[];
+          lines.push(`${server.name}: connected, ${tools.length} tool(s):`);
+          for (const t of tools) {
+            const props = Object.entries(t.inputSchema?.properties ?? {}).map(([k, v]) => `${k}${(t.inputSchema?.required ?? []).includes(k) ? "" : "?"}: ${v.type ?? "?"}`);
+            lines.push(`  - ${t.name}(${props.join(", ")})${t.description ? ` — ${t.description.replace(/\s+/g, " ").slice(0, 140)}` : ""}`);
+          }
+          const search = await this.searchTools(server, s);
+          lines.push(`  search with: ${search.map((t) => `${t.tool}(${t.queryArg}${t.extra ? `, ${Object.entries(t.extra).map(([k, v]) => `${k}=${v}`).join(", ")}` : ""})`).join(", ") || "none found; set \"search\": {\"tool\": ..., \"queryArg\": ...} for this source"}`);
+          lines.push(`  open documents with: ${server.fetchTool ? `${server.fetchTool.tool}(${server.fetchTool.idArg})` : "none found"}`);
+          if (server.errataTool) lines.push(`  errata with: ${server.errataTool.tool}(${server.errataTool.partArg}${server.errataTool.peripheralsArg ? `, ${server.errataTool.peripheralsArg}` : ""})`);
+          if (server.tagsTool) {
+            const all = (await this.tagsOf(server)).map((t) => t.label);
+            lines.push(`  tags: ${all.length} (${all.slice(0, 12).join(", ")}${all.length > 12 ? ", …" : ""}); for this board: ${tagsFor(target, all).join(", ") || "none"}${server.tagsById ? " (sent by id)" : ""}`);
+          }
+          // One raw answer, so the shape of what the server returns can be seen.
+          if (search[0]) {
+            const raw = await this.call(server, search[0].tool, { ...(search[0].extra ?? {}), [search[0].queryArg]: query }).catch((e) => ({ text: `error: ${(e as Error).message}`, error: true }));
+            lines.push(`  raw answer (${raw.text.length} chars): ${raw.text.replace(/\s+/g, " ").slice(0, 900)}`);
+          }
+        } catch (e) {
+          lines.push(`${server.name}: FAILED to connect: ${(e as Error).message}`);
+        }
+      }
+    }
+    const r = await this.search(target, query);
+    lines.push(`search "${query}": ${r.snippets.length} snippet(s)${r.cached ? " (from cache)" : ""}${r.errors.length ? `; errors: ${r.errors.join("; ")}` : ""}`);
+    for (const sn of r.snippets) lines.push(`  [${sn.source} · ${sn.tool}] (${sn.text.length} chars) ${sn.text.replace(/\s+/g, " ").slice(0, 500)}`);
+    return lines;
+  }
+
+  /**
+   * Everything needed to set a vendor up in one go: every tool in full, and real answers to the
+   * kinds of questions a run asks, with the argument variants the bench might use, then the
+   * snippets the bench would hand a model. Long answers are shortened but their shape is kept.
+   */
+  async probe(target: string): Promise<string[]> {
+    const L: string[] = [];
+    const cut = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)} …[${t.length - n} more chars]` : t);
+    const show = (label: string, r: { text: string; error: boolean; ms: number }) => {
+      L.push(`--- ${label}  (${r.ms} ms, ${r.text.length} chars${r.error ? ", ERROR" : ""})`);
+      try {
+        const j = JSON.parse(r.text) as Record<string, unknown>;
+        L.push(`    top-level keys: ${Object.keys(j).join(", ")}`);
+        for (const [k, v] of Object.entries(j)) {
+          if (!Array.isArray(v)) {
+            L.push(`    ${k}: ${cut(JSON.stringify(v), 600)}`);
+            continue;
+          }
+          if (v.every((x) => typeof x !== "object" || x === null)) {
+            L.push(`    ${k}: ${v.length} item(s): ${cut(v.join(", "), 400)}`);
+            continue;
+          }
+          L.push(`    ${k}: ${v.length} item(s); keys of first: ${Object.keys((v[0] as object) ?? {}).join(", ")}`);
+          v.slice(0, 5).forEach((x, i) => {
+            const o = x as Record<string, unknown>;
+            const meta = Object.entries(o).filter(([, w]) => typeof w !== "string" || w.length < 150).map(([c, d]) => `${c}=${JSON.stringify(d)}`).join(" ");
+            const body = Object.entries(o).filter(([, w]) => typeof w === "string" && w.length >= 150).map(([c, d]) => `${c}: ${cut((d as string).replace(/\s+/g, " "), 500)}`).join(" | ");
+            L.push(`    [${i}] ${cut(meta, 500)}${body ? `\n        ${body}` : ""}`);
+          });
+        }
+      } catch {
+        L.push(`    ${cut(r.text.replace(/\s+/g, " "), 1500)}`);
+      }
+    };
+    const timed = async (server: Server, name: string, args: Record<string, unknown>) => {
+      const t0 = Date.now();
+      try {
+        const r = await this.call(server, name, args);
+        return { ...r, ms: Date.now() - t0 };
+      } catch (e) {
+        return { text: `threw: ${(e as Error).message}`, error: true, ms: Date.now() - t0 };
+      }
+    };
+    const part = partOf(target);
+    const mcu = part;
+    const questions = [
+      `How do I configure a USART (UART) to transmit text on the ${mcu}? Show example code.`,
+      `How do I configure GPIO pins as outputs and inputs, for an LED and a button on the ${mcu}? Show example code.`,
+      `How do I configure a timer for a periodic interrupt on the ${mcu}? Show example code.`,
+      `${mcu} HAL_UART_Transmit`,
+      `How do I make a millisecond delay with SysTick on the ${mcu}?`,
+      `How do I configure the clock to 170 MHz on the ${mcu}?`,
+    ];
+    L.push(`Deployable knowledge probe, target "${target}", ${new Date().toISOString()}`);
+    for (const s of this.sourcesFor(target)) {
+      for (const server of await this.serversOf(s)) {
+        L.push("", `=============== ${server.name} (${s.vendor})`);
+        let tools: ToolInfo[] = [];
+        try {
+          server.client ??= await server.open();
+          tools = (await server.client.listTools()).tools as ToolInfo[];
+        } catch (e) {
+          L.push(`FAILED to connect: ${(e as Error).message}`);
+          continue;
+        }
+        for (const t of tools) L.push(`TOOL ${t.name}`, `  description: ${(t.description ?? "").replace(/\s+/g, " ")}`, `  input: ${JSON.stringify(t.inputSchema)}`);
+        const search = await this.searchTools(server, s);
+        L.push(`bench chooses: search ${JSON.stringify(search)}; fetch ${JSON.stringify(server.fetchTool)}; errata ${JSON.stringify(server.errataTool)}; tags tool ${server.tagsTool}`);
+        if (server.tagsTool) {
+          const r = await timed(server, server.tagsTool, {});
+          L.push(`--- ${server.tagsTool}() (${r.ms} ms): ${cut(r.text.replace(/\s+/g, " "), 2500)}`);
+          server.tags = undefined;
+          const all = await this.tagsOf(server);
+          L.push(`    parsed ${all.length} tags; chosen for this board: ${JSON.stringify(tagsFor(target, all.map((x) => x.label)))}; sent as ${JSON.stringify(await this.boardTags(server, target))}`);
+        }
+        const t = search[0];
+        if (t) {
+          const tags = await this.boardTags(server, target);
+          const base = { ...(t.extra ?? {}), [t.queryArg]: questions[0]! };
+          show(`${t.tool} ${JSON.stringify(base)} (no tags)`, await timed(server, t.tool, base));
+          if (tags.length) show(`${t.tool} with the board's tags ${JSON.stringify(tags)}`, await timed(server, t.tool, { ...base, tags }));
+          // The same as keywords, for comparison: the bench asks questions, as the tool's description advises.
+          show(`${t.tool} as keywords`, await timed(server, t.tool, { ...base, [t.queryArg]: `${mcu} USART UART transmit configuration example`, ...(tags.length ? { tags } : {}) }));
+          for (const q of questions.slice(1)) show(`${t.tool} "${q}"${tags.length ? ` tags ${JSON.stringify(tags)}` : ""}`, await timed(server, t.tool, { ...(t.extra ?? {}), [t.queryArg]: q, ...(tags.length ? { tags } : {}) }));
+        }
+        const e = server.errataTool;
+        if (e) {
+          const exact = await this.errataPart(server, part);
+          L.push(`--- exact part number for ${part}: ${exact ?? "NOT FOUND"}`);
+          if (exact) {
+            const variants: Record<string, unknown>[] = e.peripheralsArg
+              ? [{ [e.partArg]: exact, [e.peripheralsArg]: ["USART"] }, { [e.partArg]: exact, [e.peripheralsArg]: ["USART2"] }, { [e.partArg]: exact, [e.peripheralsArg]: ["GPIO", "TIM*"] }, { [e.partArg]: exact }]
+              : [{ [e.partArg]: exact }];
+            for (const v of variants) show(`${e.tool} ${JSON.stringify(v)}`, await timed(server, e.tool, v));
+          }
+        }
+      }
+    }
+    L.push("", "=============== What the bench would give the model");
+    for (const q of [questions[0]!, questions[1]!, questions[3]!]) {
+      const r = await this.search(target, q, { fresh: true });
+      L.push(`search "${q}": ${r.snippets.length} snippet(s)${r.cached ? " (cached)" : ""}${r.errors.length ? `; errors: ${r.errors.join("; ")}` : ""}`);
+      for (const sn of r.snippets) L.push(`  [${sn.source}] (${sn.text.length} chars) ${cut(sn.text.replace(/\s+/g, " "), 700)}`);
+    }
+    return L;
+  }
+
+  async close() {
+    for (const list of this.servers.values()) for (const s of list) await s.client?.close().catch(() => {});
+  }
+}

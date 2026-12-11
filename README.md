@@ -1,0 +1,40 @@
+# Deployable for Claude Code
+
+You say what a device should do. Claude writes the firmware. Deployable holds it to what you asked, builds it,
+runs it on pretend pins, and tells you which requirements were shown to work and which were not.
+
+## Install
+
+```bash
+claude plugin install deployable --marketplace saipraveend/deployable-plugin
+```
+
+Then, in any folder:
+
+> Zephyr, no board yet. Blink the LED twice a second and print a counter once a second.
+
+The first Zephyr request sets Zephyr up on the machine (about 500 MB, once). Simulated runs need Linux, or
+Windows with WSL.
+
+## What is here
+
+| Folder | What it is |
+|---|---|
+| `plugin/` | What Claude Code installs: the skill, the server as one file, the Zephyr installer |
+| `server/src/` | The server's source: the request rules, the simulated run and its checks, the workbench page, builds |
+| `.claude-plugin/` | The list that lets `claude plugin install` find the plugin |
+
+## Working on it
+
+```bash
+npm install
+```
+
+```bash
+npm run check
+```
+
+`npm run bundle` rebuilds `plugin/deployable-connector.cjs` from `server/src`. Commit the rebuilt file: the
+plugin is installed straight from this repository.
+
+Nothing here has been certified, and a simulated run is not a run on hardware.
