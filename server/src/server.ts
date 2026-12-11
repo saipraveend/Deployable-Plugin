@@ -6,7 +6,7 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { BUILD_SYSTEMS, detectToolchains, ensureZephyr, findZephyr } from "./build.js";
+import { BUILD_SYSTEMS, detectToolchains, ensureRenode, ensureZephyr, findZephyr } from "./build.js";
 import { Devices, registersBlock } from "./device.js";
 import { findExamples, recordExamples, scoreExamples } from "./examples.js";
 import { STEP_NAME, addRequirement, canvasState, linkEvidence, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeRequirement, replaceRequirements, writeReport, writeRequest } from "./canvas.js";
@@ -416,6 +416,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // Only an image that is really inside the project (a link that leads out is refused).
         const full = await insideProject(dir, pick);
         if (!full) return text("That path is outside the project, or there is no such image. Build the project first.", true);
+        const missing = await ensureRenode(extra.signal);
+        if (missing) return text(`Not traced: ${missing}.`, true);
         const report = await devices.trace(part, full, seconds, extra.signal, asked, stimuli);
         // A trace asked about named registers is asked on behalf of requirements stated as register values: it is
         // kept as evidence, so that their verdicts can be linked to the run that showed the values. The answer
@@ -969,6 +971,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       }),
   );
 
+  /** Builds for a real board that outlasted the call that started them, by project folder. */
+  const building = new Map<string, Promise<ActionResult>>();
   /** Register traces that run on after the call that started them, by project folder. */
   const tracing = new Map<string, Promise<string>>();
   /** The account of a trace that is running or has finished, waited for up to 50 s; empty where there is none. */
@@ -1094,12 +1098,22 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const zephyr = await ensureZephyr(safeArg("board", board), progressOf(extra as Extra), extra.signal);
         if (zephyr) return text(zephyr, true);
         // The simulated run and the build for the board use separate build folders, so they run side by side.
-        const [sim, built, analysed] = await Promise.all([
+        // A caller may give one tool call a minute (a cloud session does), and the first build for a board can take
+        // most of that. So the board build is given 45 s of this call; past that it runs on, this reply says so,
+        // and the next verify waits for it before building again.
+        const started = Date.now();
+        const earlier = building.get(dir);
+        if (earlier) { await earlier.catch(() => undefined); building.delete(dir); }
+        const boardBuild = board ? engine.build(dir, { system: "zephyr", board }, {}) : undefined;
+        if (boardBuild) building.set(dir, boardBuild);
+        const inTime = boardBuild ? Promise.race([boardBuild.then((r) => { building.delete(dir); return r; }), new Promise<"late">((r) => setTimeout(() => r("late"), Math.max(1000, 45_000 - (Date.now() - started))).unref())]) : undefined;
+        const [sim, builtOrLate, analysed] = await Promise.all([
           signalsRun(dir, { seconds, inputs, checks }, extra as Extra & { signal?: AbortSignal }),
-          board ? engine.build(dir, { system: "zephyr", board }, { signal: extra.signal }) : undefined,
+          inTime,
           // Static analysis of the sources, for faults no run happens to hit. Where the analyser is not installed there is nothing to say.
           engine.analyze(dir, {}, { signal: extra.signal }).catch(() => undefined),
         ]);
+        const built = builtOrLate === "late" ? undefined : builtOrLate;
         const findings = analysed && !analysed.ok && analysed.evidence ? `\n\nSTATIC ANALYSIS found something to look at:\n${analysed.report.split("\n").filter((l) => /(error|warning|style|performance|portability)\b/.test(l)).slice(0, 12).join("\n")}` : analysed?.ok ? "\n\nSTATIC ANALYSIS: no findings." : "";
         // Every requirement a run can decide should have been given a check: one left out stays undecided.
         const named = new Set((checks ?? []).map((c) => c.requirement).filter(Boolean));
@@ -1124,7 +1138,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           if (elf && !tracing.has(dir)) {
             const part = target.part;
             const job = (async () => {
-              const report = await devices.trace(part, elf, 0.2).catch((e: unknown) => ({ ran: false as const, reason: e instanceof Error ? e.message : String(e) }));
+              const missing = await ensureRenode().catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
+              const report = missing ? { ran: false as const, reason: missing } : await devices.trace(part, elf, 0.2).catch((e: unknown) => ({ ran: false as const, reason: e instanceof Error ? e.message : String(e) }));
               const account = traceText(board, report as Parameters<typeof traceText>[1]);
               const written = Object.keys((report as { written?: object }).written ?? {}).length;
               await recordEvidence(dir, { kind: "trace", level: "traced", ok: report.ran, summary: report.ran ? `register trace of the image for ${board}: ${written} register${written === 1 ? "" : "s"} written` : `register trace: not traced (${report.reason ?? "no reason given"})`, command: `trace ${part} build/zephyr/zephyr.elf`, actor: "agent", detail: { part, firmware: "build/zephyr/zephyr.elf" } }, account).catch(() => undefined);
@@ -1136,7 +1151,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         }
         const page = sim.ok ? await resultPage(name, open) : "";
         const forBoard = built ? `\n\nBUILD for ${board}: ${built.ok ? "succeeded" : "FAILED"}\n${built.ok ? (/Artifacts:[\s\S]*/.exec(built.report)?.[0] ?? "").split("\n").filter((l) => !/Recorded as evidence/.test(l)).join("\n").trim() : `${built.report}\nThe program built for the simulated board, so look first at what differs: the simulated board declares pretend parts (led0 to led3, sw0, sw1, two analogue inputs under zephyr,user, pwm_led0 to pwm_led3) that this board may not. A part the board lacks is declared for it in boards/${board}.overlay, on a pin the person has agreed to; the simulated run is not changed by that file.`}` : "";
-        return text(`${sim.message}${findings}${undecided}${forBoard}${learned}${traced}${page ? `\n\n${page}${traced ? "" : "\nPublish that file again as it is (the same page updates)."}` : ""}`, !sim.ok || Boolean(built && !built.ok));
+        const late = builtOrLate === "late" ? `\n\nBUILD for ${board}: still running (the first build for a board is slow). Call verify again with the same arguments for its result; it will be quick.` : "";
+        return text(`${sim.message}${findings}${undecided}${forBoard}${late}${learned}${traced}${page ? `\n\n${page}${traced ? "" : "\nPublish that file again as it is (the same page updates)."}` : ""}`, !sim.ok || Boolean(built && !built.ok));
       })),
   );
 

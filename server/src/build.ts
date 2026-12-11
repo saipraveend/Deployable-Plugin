@@ -66,6 +66,25 @@ const installer = (): string | undefined => {
   return existsSync(beside) ? beside : undefined;
 };
 
+/**
+ * Makes the Renode emulator ready (the register trace runs on it): one already on the PATH is used as it is; else
+ * Deployable's own copy, installed on first use with the installer that ships beside the connector. Returns what
+ * went wrong, or nothing.
+ */
+export async function ensureRenode(signal?: AbortSignal): Promise<string | undefined> {
+  const dirs = (process.env.PATH ?? "").split(path.delimiter);
+  if (dirs.some((d) => existsSync(path.join(d, "renode")))) return undefined;
+  const own = path.join(process.env.HOME ?? "", ".deployable", "renode");
+  if (!existsSync(path.join(own, "renode"))) {
+    const script = path.join(path.dirname(process.argv[1] ?? ""), "install-renode.sh");
+    if (!existsSync(script)) return "the emulator (Renode) is not installed on this machine";
+    const r = await run("bash", [script], { timeoutMs: 10 * 60_000, signal });
+    if (r.exitCode !== 0 || !existsSync(path.join(own, "renode"))) return `the emulator (Renode) could not be installed: ${tail(r.output, 300).trim()}`;
+  }
+  process.env.PATH = `${own}${path.delimiter}${process.env.PATH ?? ""}`;
+  return undefined;
+}
+
 /** What to do when Zephyr is not installed and could not be installed here. */
 export const ZEPHYR_MISSING = (): string => {
   const script = installer();
