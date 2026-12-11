@@ -254,3 +254,23 @@ describe("a failed build's summary", () => {
     expect(out.length).toBeLessThan(1500);
   });
 });
+
+describe("an interval a person's hand cut short", () => {
+  // From a real run: a blink of 100 ms on and off while a button is held, let go at 3000 ms. The program saw the
+  // release 97 ms into the last interval, and that interval failed a timing the program had kept.
+  const pins: { name: string; ms: number; level: 0 | 1 }[] = [];
+  for (let i = 0; i < 25; i++) pins.push({ name: "led0", ms: 506 + i * 100, level: i % 2 ? 0 : 1 });
+  pins.push({ name: "led0", ms: 3003, level: 0 });
+  pins[24] = { name: "led0", ms: 2906, level: 1 };
+  const run = { seconds: 4, pins, inputs: [{ name: "sw0", ms: 500, level: 1 as const }, { name: "sw0", ms: 3000, level: 0 as const }], lines: [] };
+  it("is left out of the timing of the program's own blink", () => {
+    const [toggle, pattern] = checkSignals(run, [{ pin: "led0", measure: "toggle_ms", expect: 100 }, { pin: "led0", measure: "pattern_ms", pattern: [100, 100], expect: 12 }]);
+    expect(toggle!.pass).toBe(true);
+    expect(pattern!.pass).toBe(true);
+    expect(pattern!.text).toContain("counted up to the change of an input");
+  });
+  it("is still measured when every interval is one", () => {
+    const r = { seconds: 2, pins: [{ name: "led0", ms: 105, level: 1 as const }, { name: "led0", ms: 605, level: 0 as const }], inputs: [{ name: "sw0", ms: 100, level: 1 as const }, { name: "sw0", ms: 600, level: 0 as const }], lines: [] };
+    expect(measurePin(r, "led0").toggle_ms!.mean).toBe(500);
+  });
+});

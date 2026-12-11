@@ -341,16 +341,27 @@ export interface CheckResult { check: SignalCheck; pass: boolean; measured?: { m
 export function measurePin(run: SignalRun, name: string): Partial<Record<Measure, { mean: number; min: number; max: number }>> {
   const ev = run.pins.filter((p) => p.name === name);
   const ts = ev.map((e) => e.ms);
+  // An interval in which an input changed was set by the person's hand, not by the program's own timing (a blink
+  // cut short when the button is let go). Such intervals are left out, unless that leaves nothing to measure.
+  const hands = [...run.inputs, ...(run.analog ?? [])].filter((p) => p.ms > 1).map((p) => p.ms);
+  const own = (a: number, b: number) => !hands.some((t) => t > a && t <= b);
+  const kept = (times: number[]) => {
+    const all = gaps(times);
+    const free = all.filter((_, i) => own(times[i]!, times[i + 1]!));
+    return free.length ? free : all;
+  };
   const rising = ev.filter((e) => e.level === 1).map((e) => e.ms);
-  const high: number[] = [];
-  const low: number[] = [];
-  ev.slice(1).forEach((e, i) => (ev[i]!.level === 1 ? high : low).push(e.ms - ev[i]!.ms));
+  let high: number[] = [];
+  let low: number[] = [];
+  const split = (free: boolean) => { high = []; low = []; ev.slice(1).forEach((e, i) => { if (!free || own(ev[i]!.ms, e.ms)) (ev[i]!.level === 1 ? high : low).push(e.ms - ev[i]!.ms); }); };
+  split(true);
+  if (!high.length && !low.length) split(false);
   const h = stats(high);
   const l = stats(low);
   const out: Partial<Record<Measure, { mean: number; min: number; max: number }>> = { changes: { mean: ev.length, min: ev.length, max: ev.length } };
   const set = (k: Measure, v: ReturnType<typeof stats>) => { if (v) out[k] = v; };
-  set("toggle_ms", stats(gaps(ts)));
-  set("period_ms", stats(gaps(rising)));
+  set("toggle_ms", stats(kept(ts)));
+  set("period_ms", stats(kept(rising)));
   set("high_ms", h);
   set("low_ms", l);
   if (h && l) { const d = (100 * h.mean) / (h.mean + l.mean); out.duty_percent = { mean: d, min: d, max: d }; }
@@ -408,14 +419,18 @@ export function checkSignals(run: SignalRun, checks: SignalCheck[]): CheckResult
       if (pat.length < 2 || pat.length % 2) return { check: c, pass: false, text: `${subject} pattern_ms: give the pattern as an even number of durations: on, off, on, off…` };
       const ev = run.pins.filter((p) => p.name === c.pin);
       const from = ev.findIndex((e) => e.level === 1);
-      const seen = from < 0 ? [] : gaps(ev.slice(from).map((e) => e.ms));
+      const times = from < 0 ? [] : ev.slice(from).map((e) => e.ms);
+      const hands = [...run.inputs, ...(run.analog ?? [])].filter((p) => p.ms > 1).map((p) => p.ms);
+      // The pattern is followed up to the first interval an input changed in: from there the person set the timing.
+      const cut = times.findIndex((t, i) => i > 0 && hands.some((h) => h > times[i - 1]! && h <= t));
+      const seen = gaps(cut < 0 ? times : times.slice(0, cut));
       const tolP = c.tolerancePercent ?? 2;
       const bad = seen.findIndex((d, i) => Math.abs(d - pat[i % pat.length]!) > Math.max(1, (pat[i % pat.length]! * tolP) / 100) + 1e-9);
       const good = bad < 0 ? seen.length : bad;
       const repeats = Math.floor(good / pat.length);
       const pass = bad < 0 && repeats >= c.expect;
       const where = bad < 0 ? "" : `; duration ${bad + 1} was ${fmt(seen[bad]!)} ms where the pattern has ${pat[bad % pat.length]}`;
-      return { check: c, pass, measured: { mean: repeats, min: repeats, max: repeats }, text: `${pass ? "PASS" : "FAIL"} ${subject} pattern_ms: ${repeats} whole repeat${repeats === 1 ? "" : "s"} of the ${pat.length}-step pattern matched within ${tolP} % (at least 1 ms), required ${c.expect}${where}` };
+      return { check: c, pass, measured: { mean: repeats, min: repeats, max: repeats }, text: `${pass ? "PASS" : "FAIL"} ${subject} pattern_ms: ${repeats} whole repeat${repeats === 1 ? "" : "s"} of the ${pat.length}-step pattern matched within ${tolP} % (at least 1 ms), required ${c.expect}${where}${cut < 0 ? "" : "; counted up to the change of an input"}` };
     }
     if (c.pin && c.measure === "delay_ms") {
       // From each change of the input to the next change of the pin.

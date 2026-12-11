@@ -805,7 +805,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         project,
         request: z.string().describe("The person's request, copied exactly as they wrote it"),
         answers: z.array(z.object({ question: z.string(), answer: z.string() })).optional().describe("Questions you asked the person and what they answered, in order (A1, A2, …)"),
-        stated: z.array(z.string()).optional().describe('One line per statement of the request: S1 | "exact words of the request" | a figure with its unit (500 ms), or the word context for words that ask for nothing to be built'),
+        stated: z.array(z.string()).optional().describe('One line per statement of the request: S1 | "exact words of the request" | a figure with its unit (500 ms); a dash (-) for words that ask for something and give no figure; the word context only for words that ask for nothing to be built'),
       },
       annotations: ACT,
     },
@@ -1024,7 +1024,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         folder: z.string().min(1).max(200).optional().describe("Project folder inside the starting directory, e.g. firmware/blinky. Created if needed. Omit to stay in the open project"),
         request: z.string().describe("The person's request, copied exactly"),
         answers: z.array(z.object({ question: z.string(), answer: z.string() })).optional().describe("Questions you asked and what the person answered, in order (A1, A2, …)"),
-        stated: z.array(z.string()).describe('One line per statement of the request: S1 | "exact words of the request" | a figure with its unit (500 ms), or the word context for words that ask for nothing to be built. Together they must cover the request'),
+        stated: z.array(z.string()).describe('One line per statement of the request: S1 | "exact words of the request" | a figure with its unit (500 ms); a dash (-) for words that ask for something and give no figure; the word context only for words that ask for nothing to be built. Together they must cover the request'),
         requirements: z.array(z.object({
           title: z.string(),
           statement: z.string().describe("In full, with named values for figures"),
@@ -1080,7 +1080,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const left = (await readRequirements(dir)).filter((r) => r.method !== "manual" && !named.has(r.id) && !r.links.some((l) => l.by === "check"));
         const undecided = left.length ? `\n\nNOT DECIDED: ${left.map((r) => `${r.id} (${r.title})`).join(", ")} ${left.length === 1 ? "has" : "have"} no check. Call verify again with a check for ${left.length === 1 ? "it" : "each"}, or it stays "not shown".` : "";
         const page = sim.ok ? await resultPage(name, open) : "";
-        const forBoard = built ? `\n\nBUILD for ${board}: ${built.ok ? "succeeded" : "FAILED"}\n${built.ok ? (/Artifacts:[\s\S]*/.exec(built.report)?.[0] ?? "").split("\n").filter((l) => !/Recorded as evidence/.test(l)).join("\n").trim() : built.report}` : "";
+        const forBoard = built ? `\n\nBUILD for ${board}: ${built.ok ? "succeeded" : "FAILED"}\n${built.ok ? (/Artifacts:[\s\S]*/.exec(built.report)?.[0] ?? "").split("\n").filter((l) => !/Recorded as evidence/.test(l)).join("\n").trim() : `${built.report}\nThe program built for the simulated board, so look first at what differs: the simulated board declares pretend parts (led0 to led3, sw0, sw1, two analogue inputs under zephyr,user, pwm_led0 to pwm_led3) that this board may not. A part the board lacks is declared for it in boards/${board}.overlay, on a pin the person has agreed to; the simulated run is not changed by that file.`}` : "";
         return text(`${sim.message}${findings}${undecided}${forBoard}${page ? `\n\n${page}\nPublish that file again as it is (the same page updates).` : ""}`, !sim.ok || Boolean(built && !built.ok));
       })),
   );
