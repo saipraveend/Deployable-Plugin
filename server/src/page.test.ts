@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { addRequirement, linkEvidence, recordEvidence, writeRequest } from "./canvas.js";
 import { writeResultPage, writeSignals } from "./page.js";
 
-describe("the result page", () => {
+describe("the workbench page", () => {
   it("shows the request, each requirement's source in the person's words, its result and what was not shown", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "page-"));
     await writeRequest(dir, { request: "Blink the LED twice a second <fast>.", answers: [{ question: "Cycles or changes?", answer: "two full cycles" }], stated: ['S1 | "Blink the LED twice a second" | 2 Hz'] });
@@ -17,17 +17,21 @@ describe("the result page", () => {
     const r = await writeResultPage(dir, "blinky", true);
     expect(r.summary).toBe("1 of 2 requirements passed; 0 shown on real hardware.");
     const html = await readFile(r.path, "utf8");
+    expect(html).toContain("<title>blinky workbench</title>");
+    expect(html).toContain('<div class="headline">1 of 2 requirements passed</div>');
     expect(html).toContain("Blink the LED twice a second &lt;fast&gt;.");
     expect(html).toContain("From your words &quot;Blink the LED twice a second&quot;; your answer &quot;two full cycles&quot;");
     expect(html).toContain("Shown by E1 (emulated run), simulated, not on hardware. Decided by a rule.");
+    expect(html).toContain('<li class="ok">pin led0 period_ms: measured 500</li>');
     expect(html).toContain("No run has shown this yet.");
-    expect(html).toContain(">Not shown<");
-    expect(html).toContain("<svg");
-    expect(html).toContain("<b>led0</b>");
-    expect(html).not.toContain("<b>led1</b>");
-    expect(html).toContain('<span class="step done">✓ Requirements checked</span>');
-    expect(html).toContain('<span class="step ">○ Shown on real hardware</span>');
+    // The stages: what is done is marked done, and nothing claims the real board.
+    expect(html).toContain('<li class="done"><span class="dot">✓</span><b>Requirements</b><small>2, held to your words</small></li>');
+    expect(html).toContain('<li class="wait"><span class="dot"></span><b>Real hardware</b><small>nothing shown yet</small></li>');
     expect(html).toContain('data-kind="led" data-name="led0" data-colour="red"');
-    expect(await readFile((await writeResultPage(dir, "blinky", false)).path, "utf8")).toContain('<span class="step ">○ Requirements checked</span>');
+    expect(html).not.toContain('data-name="led1"');
+    expect(html).toContain("<svg");
+    const unchecked = await readFile((await writeResultPage(dir, "blinky", false)).path, "utf8");
+    expect(unchecked).toContain("Not yet checked against your request");
+    expect(unchecked).toContain('<li class="now"><span class="dot"></span><b>Requirements</b><small>2, not yet checked</small></li>');
   });
 });

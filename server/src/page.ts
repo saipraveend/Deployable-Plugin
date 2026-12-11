@@ -1,12 +1,14 @@
 /**
- * The result page: one self-contained page for a project used through the connector. What was asked, each
- * requirement with where it comes from and what showed it, the pins of the board, and the timeline of the last
- * simulated run. It is written from the record alone; nothing on it is a model's judgement unless it says so.
- * An agent shows it to the person (in Claude as an artifact; anywhere else as a file opened in a browser).
+ * The workbench: one self-contained page per project, laid out like a small IDE. Across the top, the stages of the
+ * work with what each produced; below, four views: the bench (the run played back on drawn parts, with the
+ * timeline), the requirements (each with the person's words it comes from and what showed it), the code, and the
+ * log of every build and run. It is written from the record alone, after `plan` and after every `verify`, so
+ * whoever has it open sees the same page fill in. Nothing on it is a model's judgement unless it says so.
+ * An agent shows it to the person: in Claude as an artifact beside the chat, anywhere else as a file in a browser.
  */
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import path from "node:path";
-import { CANVAS_DIR, STEP_NAME, canvasState, readRequest, type EvidenceLevel, type RequirementStatus } from "./canvas.js";
+import { CANVAS_DIR, STEP_NAME, canvasState, readEvidenceOutput, readRequest, type EvidenceLevel, type RequirementStatus } from "./canvas.js";
 import { withQuotes, parseStated } from "./rules.js";
 import { timelineSvg, type BoardPins, type CheckResult, type SignalRun } from "./signals.js";
 
@@ -24,51 +26,106 @@ export async function writeSignals(dir: string, s: SavedSignals): Promise<void> 
   await writeFile(path.join(dir, CANVAS_DIR, "signals.json"), JSON.stringify(s) + "\n");
 }
 
+/**
+ * A run thinned for showing: a PWM output set a hundred times a second gives thousands of points that no drawing
+ * needs, and the page is read by an agent before it is published, so its size is the person's cost. Settings that
+ * repeat the one before are dropped, and what is left is thinned evenly to a few hundred. The record keeps it all.
+ */
+function slim(s: SavedSignals | undefined): SavedSignals | undefined {
+  if (!s) return s;
+  const thin = <T>(list: T[], max: number): T[] => (list.length <= max ? list : list.filter((_, i) => i % Math.ceil(list.length / max) === 0 || i === list.length - 1));
+  const names = [...new Set((s.run.pwm ?? []).map((e) => e.name))];
+  const pwm = names.flatMap((n) => thin((s.run.pwm ?? []).filter((e) => e.name === n).filter((e, i, all) => i === 0 || e.pulseUs !== all[i - 1]!.pulseUs || e.periodUs !== all[i - 1]!.periodUs), 160));
+  const pinNames = [...new Set(s.run.pins.map((e) => e.name))];
+  const pins = pinNames.flatMap((n) => { const own = s.run.pins.filter((e) => e.name === n); return own.length > 400 ? own.slice(0, 400) : own; });
+  return { ...s, run: { ...s.run, pwm, pins: pins.sort((a, b) => a.ms - b.ms), lines: s.run.lines.slice(0, 300) } };
+}
+
+const SOURCES = ["src/main.c", "src/main.cpp", "prj.conf", "CMakeLists.txt", "app.overlay", "platformio.ini"];
+/** Source text with line numbers; comments are dimmed, which is all the colouring a reader needs to find the code. */
+function listing(text: string): string {
+  const lines = (text.length > 16000 ? `${text.slice(0, 16000)}\n/* … the file goes on … */` : text).replace(/\s+$/, "").split("\n");
+  let inBlock = false;
+  return lines.map((raw, i) => {
+    const line = esc(raw);
+    let out = line;
+    if (inBlock) { out = `<i>${line}</i>`; if (raw.includes("*/")) inBlock = false; }
+    else if (/^\s*(\/\/|#\s|#$)/.test(raw)) out = `<i>${line}</i>`;
+    else if (raw.includes("/*")) { const at = line.indexOf("/*"); out = `${line.slice(0, at)}<i>${line.slice(at)}</i>`; if (!raw.includes("*/")) inBlock = true; }
+    else if (raw.includes("//")) { const at = line.indexOf("//"); out = `${line.slice(0, at)}<i>${line.slice(at)}</i>`; }
+    return `<span class="ln">${i + 1}</span>${out}`;
+  }).join("\n");
+}
+
 export async function writeResultPage(dir: string, projectName: string, checked: boolean): Promise<{ path: string; summary: string }> {
   const state = await canvasState(dir);
   const request = await readRequest(dir);
-  const signals = await readSignals(dir);
+  const signals = slim(await readSignals(dir));
   const ledger = new Map(state.evidence.map((e) => [e.id, e]));
   const onHardware = state.requirements.filter((r) => r.status === "verified" && r.level === "hardware").length;
   const passed = state.counts.verified;
+  const failed = state.counts.failing;
   const total = state.requirements.length;
   const stated = request ? parseStated(request.stated.map((x) => (/^STATED\s*:/i.test(x) ? x : `STATED: ${x}`)).join("\n")) : [];
   /** A source as the person reads it: their own words, and their answers. */
   const source = (from: string): string => {
     if (!request) return from;
-    const parts = withQuotes(from, stated, request.request).split(",").map((x) => x.trim()).filter(Boolean).map((part) => {
+    return withQuotes(from, stated, request.request).split(",").map((x) => x.trim()).filter(Boolean).map((part) => {
       const q = /^S\d+ "(.*)"$/.exec(part);
       if (q) return `your words "${q[1]}"`;
       const a = /^A(\d+)$/i.exec(part);
       const ans = a ? request.answers[Number(a[1]) - 1] : undefined;
       return ans ? `your answer "${ans.answer}"` : part;
-    });
-    return parts.join("; ");
+    }).join("; ");
   };
+
+  // ── The code ──
+  const files: { rel: string; text: string }[] = [];
+  for (const rel of SOURCES) { try { files.push({ rel, text: await readFile(path.join(dir, rel), "utf8") }); } catch { /* not in this project */ } }
+  const mainFile = files.find((f) => /main\.c(pp)?$/.test(f.rel));
+
+  // ── The stages ──
+  const builds = state.evidence.filter((e) => e.kind === "build");
+  const lastBuild = builds.at(-1);
+  const boardBuild = builds.filter((e) => e.ok && typeof e.detail.board === "string" && !/^native_/.test(String(e.detail.board))).at(-1);
+  const simulated = signals ? ledger.get(signals.evidence) : undefined;
+  type Stage = { name: string; state: "done" | "now" | "bad" | "wait"; note: string };
+  const stages: Stage[] = [
+    { name: "Request", state: request ? "done" : "now", note: request ? `${request.answers.length ? `${request.answers.length} answer${request.answers.length === 1 ? "" : "s"}` : "recorded"}` : "not recorded" },
+    { name: "Requirements", state: !total ? "wait" : checked ? "done" : "now", note: !total ? "none yet" : `${total}, ${checked ? "held to your words" : "not yet checked"}` },
+    { name: "Code", state: mainFile ? "done" : total && checked ? "now" : "wait", note: mainFile ? `${mainFile.text.split("\n").length} lines` : "not written" },
+    { name: "Run", state: signals ? (failed ? "bad" : "done") : mainFile ? "now" : "wait", note: signals ? `${signals.run.seconds} s ${simulated?.level === "hardware" ? "recorded on the board" : "on pretend pins"}` : "not run" },
+    { name: "Board build", state: boardBuild ? "done" : lastBuild && !lastBuild.ok ? "bad" : "wait", note: boardBuild ? String(boardBuild.detail.board) : lastBuild && !lastBuild.ok ? "failed" : "no board named" },
+    { name: "Real hardware", state: onHardware ? "done" : "wait", note: onHardware ? `${onHardware} shown` : "nothing shown yet" },
+  ];
+  const rail = `<ol class="rail">${stages.map((s) => `<li class="${s.state}"><span class="dot">${s.state === "done" ? "✓" : s.state === "bad" ? "!" : ""}</span><b>${s.name}</b><small>${esc(s.note)}</small></li>`).join("")}</ol>`;
+  const headline = !request ? "Waiting for a request" : !total ? "Request recorded" : !signals ? (checked ? `${total} requirement${total === 1 ? "" : "s"} ready for your approval` : `${total} requirement${total === 1 ? "" : "s"} not yet checked`) : failed ? `${failed} of ${total} requirement${total === 1 ? "" : "s"} failing` : `${passed} of ${total} requirement${total === 1 ? "" : "s"} passed`;
+  const sub = signals ? (onHardware ? `${onHardware} shown on real hardware` : "Shown in a simulated run. Nothing has been shown on real hardware yet.") : request ? "No code has been run yet." : "";
+  const summary = `${passed} of ${total} requirements passed${total ? `; ${onHardware} shown on real hardware` : ""}.`;
+
+  // ── The requirements view ──
   const cards = state.requirements.map((r) => {
     const last = r.links.at(-1);
     const ev = last ? ledger.get(last.evidence) : undefined;
     const [word, cls] = STATUS[r.status];
-    const how = !last || !ev ? "No run has shown this yet." : `Shown by ${ev.id} (${STEP_NAME[ev.kind]}), ${WHERE[ev.level]}. Decided by ${last.by === "check" ? "a rule" : last.by === "user" ? "a person" : "the agent's judgement"}.${last.note ? ` ${last.note}` : ""}`;
-    return `<div class="card"><div class="row"><h3>${esc(r.id)} · ${esc(r.title)}</h3><span class="pill ${cls}">${word}</span></div><p>${esc(r.statement)}</p>${r.from ? `<p class="muted">From ${esc(source(r.from))}</p>` : `<p class="muted">No source in the request was given for this requirement.</p>`}<p class="muted">${esc(how)}</p></div>`;
+    const how = !last || !ev ? "No run has shown this yet." : `Shown by ${ev.id} (${STEP_NAME[ev.kind]}), ${WHERE[ev.level]}. Decided by ${last.by === "check" ? "a rule" : last.by === "user" ? "a person" : "the agent's judgement"}.`;
+    const notes = last?.note ? last.note.split("; ").map((n) => `<li class="${/^FAIL/.test(n) ? "bad" : /^PASS/.test(n) ? "ok" : ""}">${esc(n.replace(/^(PASS|FAIL) /, ""))}</li>`).join("") : "";
+    return `<article class="req"><header><span class="id">${esc(r.id)}</span><h3>${esc(r.title)}</h3><span class="pill ${cls}">${word}</span></header><p>${esc(r.statement)}</p>${r.from ? `<p class="from">From ${esc(source(r.from))}</p>` : `<p class="from">No source in the request was given for this requirement.</p>`}<p class="muted">${esc(how)}</p>${notes ? `<ul class="notes">${notes}</ul>` : ""}</article>`;
   }).join("\n");
-  const used = new Set([...(signals?.run.pins ?? []).map((x) => x.name), ...(signals?.run.inputs ?? []).filter((x) => x.ms > 0).map((x) => x.name)]);
-  const shownPins = signals?.board?.pins.filter((x) => used.has(x.name)) ?? [];
-  const pins = shownPins.length ? `<section><h2>Pins used</h2><div class="card">${shownPins.map((p) => `<div class="row"><span><b>${esc(p.name)}</b>${p.label ? ` · ${esc(p.label)}` : ""}</span><span class="muted">${esc(p.port)} pin ${p.pin}${p.activeLow ? ", active low" : ""}</span></div>`).join("")}</div><p class="muted">These are the pins of the simulated board. A real board has its own.</p></section>` : "";
-  // The bench: the run played back on drawn parts. A lamp per output follows its level (or its PWM duty), a
-  // button shows when it was pressed, a dial shows an analogue input's voltage, a line moves along the timeline
-  // and the printed lines appear at their times. The data is the recorded run and nothing else. Where the page
-  // can load Wokwi's open-source drawings of parts (the @wokwi/elements library), they are used; where it
-  // cannot, plain lamps are. Wokwi's simulator takes no part: the run is Deployable's.
+  const asked = request ? `<blockquote>${esc(request.request)}</blockquote>${request.answers.length ? `<dl class="answers">${request.answers.map((a) => `<dt>${esc(a.question)}</dt><dd>${esc(a.answer)}</dd>`).join("")}</dl>` : ""}` : `<p class="muted">No request has been recorded.</p>`;
+  const reqView = `<h2>What you asked</h2>${asked}<h2>Requirements</h2>${checked || !total ? "" : `<p class="pill bad">Not yet checked against your request</p>`}${cards || `<p class="muted">No requirements yet.</p>`}`;
+
+  // ── The bench view: the run played back on drawn parts. The data is the recorded run and nothing else. Where
+  // the page can load Wokwi's open-source drawings of parts (@wokwi/elements), they are used; where it cannot,
+  // plain lamps are. Wokwi's simulator takes no part: the run is Deployable's own. ──
   const play = signals ? {
     seconds: signals.run.seconds,
     pins: signals.run.pins.map((e) => [e.name, e.ms, e.level]),
-    pwm: (signals.run.pwm ?? []).map((e) => [e.name, e.ms, e.periodUs ? e.pulseUs / e.periodUs : 0]),
+    pwm: (signals.run.pwm ?? []).map((e) => [e.name, e.ms, e.periodUs ? Math.round((1000 * e.pulseUs) / e.periodUs) / 1000 : 0]),
     inputs: signals.run.inputs.map((e) => [e.name, e.ms, e.level]),
     analog: (signals.run.analog ?? []).map((e) => [e.name, e.ms, e.mv]),
-    lines: signals.run.lines.filter((l) => l.ms !== undefined).slice(0, 400).map((l) => [l.ms, l.text]),
+    lines: signals.run.lines.filter((l) => l.ms !== undefined).slice(0, 300).map((l) => [l.ms, l.text]),
   } : undefined;
-  // A lamp's colour: the colour its board or the requirements name for it, else one of four in turn.
   const words = `${request?.request ?? ""} ${state.requirements.map((r) => `${r.title} ${r.statement}`).join(" ")}`.toLowerCase();
   const COLOURS = ["red", "green", "yellow", "blue", "orange", "white"];
   const colourOf = (name: string, i: number): string => {
@@ -79,23 +136,125 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   const outputs = play ? [...new Set([...play.pins.map((e) => e[0] as string), ...play.pwm.map((e) => e[0] as string)])].slice(0, 8) : [];
   const buttons = play ? [...new Set(play.inputs.filter((e) => (e[1] as number) > 0).map((e) => e[0] as string))].slice(0, 4) : [];
   const dials = play ? [...new Set(play.analog.map((e) => e[0] as string))].slice(0, 2) : [];
-  const part = (kind: string, n: string, extra = "") => `<div class="part" data-kind="${kind}" data-name="${esc(n)}"${extra}><span class="bulb"></span><span class="name">${esc(n)}</span><span class="val"></span></div>`;
-  const live = play && (outputs.length || play.lines.length) ? `<div class="card" id="live"><div class="bench">${outputs.map((n, i) => part("led", n, ` data-colour="${colourOf(n, i)}"`)).join("")}${buttons.map((n) => part("button", n)).join("")}${dials.map((n) => part("dial", n)).join("")}</div>${play.lines.length ? `<pre class="console" id="console" aria-live="off"></pre>` : ""}<div class="row"><button type="button" id="playpause">Pause</button><span class="muted" id="clock"></span></div></div>
-<script type="application/json" id="rundata">${JSON.stringify(play).replace(/</g, "\\u003c")}</script>
-<script src="https://cdn.jsdelivr.net/npm/@wokwi/elements@1.9.2/dist/wokwi-elements.bundle.min.js"></script>
+  const part = (kind: string, n: string, extra = "") => `<div class="part" data-kind="${kind}" data-name="${esc(n)}"${extra}><span class="bulb"></span><b>${esc(n)}</b><small class="val"></small></div>`;
+  const checks = signals?.checks.length ? `<ul class="notes checks">${signals.checks.map((c) => `<li class="${c.pass ? "ok" : "bad"}">${esc(c.text.replace(/^(PASS|FAIL) /, ""))}</li>`).join("")}</ul>` : "";
+  const benchView = play ? `<div class="board"><div class="parts">${outputs.map((n, i) => part("led", n, ` data-colour="${colourOf(n, i)}"`)).join("")}${buttons.map((n) => part("button", n)).join("")}${dials.map((n) => part("dial", n)).join("")}${outputs.length + buttons.length + dials.length ? "" : `<p class="muted">This run changed no pin.</p>`}</div>${play.lines.length ? `<pre class="console" id="console" aria-live="off"></pre>` : ""}<div class="bar"><button type="button" id="playpause">Pause</button><span class="muted" id="clock"></span></div></div>
+<div class="scope"><div id="playhead"></div>${timelineSvg(signals!.run)}</div>
+<p class="muted">${simulated?.kind === "measure" ? esc(simulated.summary) : `${signals!.run.seconds} s of simulated time on pretend pins. Times are exact to 1 ms. Nothing electrical is modelled.`}</p>${checks}` : `<div class="empty"><b>Nothing has run yet</b><p>The bench appears here after the first run: a lamp for each output, the buttons and sensors, what the program prints, and the timeline.</p></div>`;
+
+  // ── The code and log views ──
+  const codeView = files.length ? `<div class="files">${files.map((f, i) => `<button type="button" class="file${i === 0 ? " on" : ""}" data-file="${i}">${esc(f.rel)}</button>`).join("")}</div>${files.map((f, i) => `<pre class="code" data-file="${i}"${i === 0 ? "" : " hidden"}>${listing(f.text)}</pre>`).join("")}` : `<div class="empty"><b>No code yet</b><p>The firmware's files appear here once they are written.</p></div>`;
+  const tail = lastBuild ? ((await readEvidenceOutput(dir, lastBuild.id)) ?? "").trim().split("\n").filter((l) => l.length < 400).slice(-14).join("\n") : "";
+  const logView = state.evidence.length ? `<ol class="log">${state.evidence.slice(-30).reverse().map((e) => `<li class="${e.ok ? "ok" : "bad"}"><span class="id">${esc(e.id)}</span><b>${esc(STEP_NAME[e.kind])}</b><span>${esc(e.summary)}</span><time>${esc(e.at.slice(11, 19))} UTC</time></li>`).join("")}</ol>${tail ? `<h2>Last build, final lines</h2><pre class="console out">${esc(tail)}</pre>` : ""}` : `<div class="empty"><b>No builds or runs yet</b><p>Every build and run is listed here with its time and result.</p></div>`;
+
+  const first = signals ? "bench" : "reqs";
+  const tab = (id: string, label: string, count = "") => `<button type="button" role="tab" class="tab${id === first ? " on" : ""}" data-view="${id}">${label}${count ? `<span>${count}</span>` : ""}</button>`;
+  const html = `<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>${esc(projectName)} workbench</title>
+<style>
+:root { --bg:#f3f6f7; --surface:#fff; --sunk:#eaf0f2; --fg:#14212a; --muted:#52636e; --line:#d3dce1; --accent:#0a6c86; --ok:#17693f; --ok-soft:#dff2e7; --bad:#9b2f25; --bad-soft:#f9e2df; --todo:#8a5000; --todo-soft:#fbecd0; --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg:#0e161b; --surface:#172229; --sunk:#111b21; --fg:#e8eef2; --muted:#a3b3bd; --line:#2c3a43; --accent:#62c6df; --ok:#74d6a4; --ok-soft:#153a29; --bad:#f2a096; --bad-soft:#44201c; --todo:#f2bb66; --todo-soft:#40300f; color-scheme: dark } }
+:root[data-theme="dark"] { --bg:#0e161b; --surface:#172229; --sunk:#111b21; --fg:#e8eef2; --muted:#a3b3bd; --line:#2c3a43; --accent:#62c6df; --ok:#74d6a4; --ok-soft:#153a29; --bad:#f2a096; --bad-soft:#44201c; --todo:#f2bb66; --todo-soft:#40300f; color-scheme: dark }
+* { box-sizing:border-box; }
+[hidden] { display:none !important; }
+body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.55 system-ui,"Segoe UI",sans-serif; }
+.wrap { max-width:860px; margin:0 auto; padding-block:20px 56px; padding-left:max(16px, env(safe-area-inset-left, 0px)); padding-right:max(16px, env(safe-area-inset-right, 0px)); display:flex; flex-direction:column; gap:16px; }
+h1 { font-size:15px; font-weight:600; margin:0; color:var(--muted); letter-spacing:.02em; }
+h2 { font-size:13px; font-weight:600; letter-spacing:.07em; text-transform:uppercase; color:var(--muted); margin:18px 0 8px; }
+h3 { font-size:16px; margin:0; flex:1; min-width:0; }
+p { margin:0; } small { font-size:13px; }
+.muted { color:var(--muted); font-size:14px; }
+.head { display:flex; flex-direction:column; gap:2px; }
+.headline { font-size:24px; line-height:1.25; font-weight:650; text-wrap:balance; }
+.rail { list-style:none; margin:0; padding:0; display:grid; grid-template-columns:repeat(6, minmax(0, 1fr)); gap:6px; }
+.rail li { background:var(--surface); border:1px solid var(--line); border-top:3px solid var(--line); border-radius:8px; padding:8px 10px 9px; display:flex; flex-direction:column; gap:1px; min-width:0; }
+.rail b { font-size:14px; } .rail small { color:var(--muted); overflow-wrap:anywhere; line-height:1.3; }
+.rail .dot { font-size:12px; font-weight:700; height:16px; color:var(--muted); }
+.rail .done { border-top-color:var(--ok); } .rail .done .dot { color:var(--ok); }
+.rail .bad { border-top-color:var(--bad); } .rail .bad .dot { color:var(--bad); }
+.rail .now { border-top-color:var(--accent); } .rail .now .dot::before { content:""; display:inline-block; width:9px; height:9px; border-radius:50%; background:var(--accent); animation:pulse 1.4s ease-in-out infinite; }
+.rail .wait b, .rail .wait small { color:var(--muted); font-weight:500; }
+@keyframes pulse { 50% { opacity:.25; } }
+@media (prefers-reduced-motion: reduce) { .rail .now .dot::before { animation:none; } }
+.tabs { display:flex; gap:4px; border-bottom:1px solid var(--line); overflow-x:auto; }
+.tab { font:inherit; font-weight:600; font-size:15px; color:var(--muted); background:none; border:0; border-bottom:3px solid transparent; padding:9px 14px; cursor:pointer; white-space:nowrap; min-height:44px; }
+.tab.on { color:var(--fg); border-bottom-color:var(--accent); }
+.tab span { margin-left:6px; font-size:12px; background:var(--sunk); border-radius:999px; padding:1px 7px; }
+button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.view { display:flex; flex-direction:column; gap:12px; min-width:0; } .view > h2:first-child { margin-top:4px; }
+.board { background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:16px; display:flex; flex-direction:column; gap:14px; }
+.parts { display:flex; flex-wrap:wrap; gap:24px; align-items:flex-end; min-height:84px; }
+.part { display:flex; flex-direction:column; align-items:center; gap:2px; min-width:58px; }
+.part b { font:600 13px var(--mono); } .part small { color:var(--muted); }
+.bulb { width:34px; height:34px; border-radius:50%; background:var(--accent); opacity:.12; }
+.console { margin:0; min-height:7.2em; padding:10px 12px; background:var(--sunk); border:1px solid var(--line); border-radius:8px; font:13px/1.25 var(--mono); overflow-x:auto; white-space:pre; }
+.console.out { min-height:0; }
+.bar { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+#playpause { font:inherit; font-size:14px; font-weight:600; color:var(--fg); background:var(--sunk); border:1px solid var(--line); border-radius:8px; padding:6px 14px; cursor:pointer; min-height:40px; }
+.scope { position:relative; background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+.scope svg { display:block; width:100%; max-width:600px; height:auto; }
+#playhead { position:absolute; top:12px; bottom:40px; width:2px; background:var(--bad); left:0; pointer-events:none; }
+.req { background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:12px 14px; display:flex; flex-direction:column; gap:6px; }
+.req header { display:flex; align-items:baseline; gap:10px; }
+.id { font:600 12px var(--mono); color:var(--muted); }
+.from { font-size:14px; border-left:3px solid var(--accent); padding-left:10px; }
+.pill { font-size:12px; font-weight:650; padding:2px 10px; border-radius:999px; white-space:nowrap; align-self:flex-start; }
+.pill.ok { background:var(--ok-soft); color:var(--ok); } .pill.bad { background:var(--bad-soft); color:var(--bad); } .pill.todo { background:var(--todo-soft); color:var(--todo); }
+.notes { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:3px; font:13px/1.4 var(--mono); }
+.notes li::before { content:"·"; display:inline-block; width:1.3em; font-weight:700; }
+.notes .ok::before { content:"✓"; color:var(--ok); } .notes .bad::before { content:"✗"; color:var(--bad); } .notes .bad { color:var(--bad); }
+.checks { background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+blockquote { margin:0; padding:10px 14px; border-left:4px solid var(--accent); background:var(--surface); border-radius:0 8px 8px 0; }
+.answers { margin:8px 0 0; display:grid; grid-template-columns:minmax(0,1fr); gap:2px; font-size:14px; } .answers dt { color:var(--muted); } .answers dd { margin:0 0 6px; font-weight:600; }
+.files { display:flex; gap:4px; overflow-x:auto; }
+.file { font:600 13px var(--mono); color:var(--muted); background:var(--sunk); border:1px solid var(--line); border-bottom:0; border-radius:8px 8px 0 0; padding:7px 12px; cursor:pointer; white-space:nowrap; min-height:36px; }
+.file.on { color:var(--fg); background:var(--surface); }
+.code { margin:0; padding:12px 14px 14px 0; background:var(--surface); border:1px solid var(--line); border-radius:0 10px 10px 10px; font:13px/1.5 var(--mono); overflow-x:auto; tab-size:4; }
+.code .ln { display:inline-block; width:3.4em; padding-right:1em; text-align:right; color:var(--muted); opacity:.6; user-select:none; }
+.code i { font-style:normal; color:var(--muted); }
+.log { list-style:none; margin:0; padding:0; background:var(--surface); border:1px solid var(--line); border-radius:10px; }
+.log li { display:grid; grid-template-columns:3em 8.5em minmax(0,1fr) auto; gap:10px; align-items:baseline; padding:8px 14px; border-top:1px solid var(--line); font-size:14px; }
+.log li:first-child { border-top:0; } .log li.bad b { color:var(--bad); } .log time { color:var(--muted); font-size:12px; white-space:nowrap; }
+.empty { background:var(--surface); border:1px dashed var(--line); border-radius:10px; padding:26px 18px; text-align:center; display:flex; flex-direction:column; gap:4px; color:var(--muted); } .empty b { color:var(--fg); }
+footer { color:var(--muted); font-size:13px; }
+@media (max-width:640px) { .rail { grid-template-columns:repeat(3, minmax(0, 1fr)); } .log li { grid-template-columns:3em minmax(0,1fr); } .log li span:not(.id), .log time { grid-column:2; } .headline { font-size:21px; } }
+</style>
+<div class="wrap">
+<div class="head"><h1>${esc(projectName)}</h1><div class="headline">${esc(headline)}</div><p class="muted">${esc(sub)}</p></div>
+${rail}
+<div class="tabs" role="tablist">${tab("bench", "Bench")}${tab("reqs", "Requirements", total ? String(total) : "")}${tab("code", "Code", files.length ? String(files.length) : "")}${tab("log", "Log", state.evidence.length ? String(state.evidence.length) : "")}</div>
+<section class="view" data-view="bench"${first === "bench" ? "" : " hidden"}>${benchView}</section>
+<section class="view" data-view="reqs"${first === "reqs" ? "" : " hidden"}>${reqView}</section>
+<section class="view" data-view="code" hidden>${codeView}</section>
+<section class="view" data-view="log" hidden>${logView}</section>
+<footer>Written by Deployable from its record of builds and runs, ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC. "Passed" means the named run showed it, not that the firmware is proved correct.</footer>
+</div>
+${play ? `<script type="application/json" id="rundata">${JSON.stringify(play).replace(/</g, "\\u003c")}</script>
+<script src="https://cdn.jsdelivr.net/npm/@wokwi/elements@1.9.2/dist/wokwi-elements.bundle.min.js"></script>` : ""}
 <script>
 (function () {
-  var run = JSON.parse(document.getElementById("rundata").textContent), total = run.seconds * 1000;
-  var parts = [].slice.call(document.querySelectorAll(".part")), con = document.getElementById("console"), clock = document.getElementById("clock"), btn = document.getElementById("playpause"), head = null;
-  // Drawn parts where the library loaded; plain lamps where it did not.
+  function all(q) { return [].slice.call(document.querySelectorAll(q)); }
+  all(".tab").forEach(function (t) { t.addEventListener("click", function () {
+    all(".tab").forEach(function (x) { x.classList.toggle("on", x === t); });
+    all(".view").forEach(function (v) { v.hidden = v.dataset.view !== t.dataset.view; });
+  }); });
+  all(".file").forEach(function (f) { f.addEventListener("click", function () {
+    all(".file").forEach(function (x) { x.classList.toggle("on", x === f); });
+    all(".code").forEach(function (c) { c.hidden = c.dataset.file !== f.dataset.file; });
+  }); });
+  var data = document.getElementById("rundata"); if (!data) return;
+  var run = JSON.parse(data.textContent), total = run.seconds * 1000;
+  var parts = all(".part"), con = document.getElementById("console"), clock = document.getElementById("clock"), btn = document.getElementById("playpause"), head = document.getElementById("playhead");
   var drawn = !!(window.customElements && customElements.get("wokwi-led"));
   parts.forEach(function (p) {
     if (!drawn) return;
     var kind = p.dataset.kind, el = document.createElement(kind === "led" ? "wokwi-led" : kind === "button" ? "wokwi-pushbutton" : "wokwi-potentiometer");
     if (kind === "led") el.setAttribute("color", p.dataset.colour);
     if (kind === "button") el.setAttribute("color", "green");
-    if (kind === "dial") { el.setAttribute("min", "0"); el.setAttribute("max", "3300"); el.style.pointerEvents = "none"; }
-    if (kind === "button") el.style.pointerEvents = "none";
+    if (kind === "dial") { el.setAttribute("min", "0"); el.setAttribute("max", "3300"); }
+    if (kind !== "led") el.style.pointerEvents = "none";
     p.replaceChild(el, p.querySelector(".bulb")); p.el = el;
   });
   // Short runs play at their real speed; long ones are speeded up to last about 20 seconds.
@@ -103,26 +262,27 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   function at(list, name, ms, start) { var v = start, i, e; for (i = 0; i < list.length; i++) { e = list[i]; if (e[0] === name && e[1] <= ms) v = e[2]; } return v; }
   function draw() {
     parts.forEach(function (p) {
-      var n = p.dataset.name, kind = p.dataset.kind, v;
+      var n = p.dataset.name, kind = p.dataset.kind, v, val = p.querySelector(".val");
       if (kind === "led") {
         v = at(run.pins, n, t, at(run.pwm, n, t, 0));
         if (p.el) { p.el.value = v > 0.02; p.el.brightness = Math.max(0.05, v); }
         else { var b = p.querySelector(".bulb"); b.style.opacity = String(0.12 + 0.88 * v); b.style.boxShadow = v > 0.05 ? "0 0 " + Math.round(14 * v) + "px var(--accent)" : "none"; }
-        p.querySelector(".val").textContent = v > 0 && v < 1 ? Math.round(100 * v) + " %" : v ? "on" : "off";
+        val.textContent = v > 0 && v < 1 ? Math.round(100 * v) + " %" : v ? "on" : "off";
       } else if (kind === "button") {
         v = at(run.inputs, n, t, 0);
         if (p.el) p.el.pressed = !!v; else p.querySelector(".bulb").style.opacity = v ? "1" : "0.12";
-        p.querySelector(".val").textContent = v ? "pressed" : "released";
+        val.textContent = v ? "pressed" : "released";
       } else {
         v = at(run.analog, n, t, 0);
         if (p.el) p.el.value = v; else p.querySelector(".bulb").style.opacity = String(0.12 + 0.88 * v / 3300);
-        p.querySelector(".val").textContent = v + " mV";
+        val.textContent = v + " mV";
       }
     });
     if (con) con.textContent = run.lines.filter(function (l) { return l[0] <= t; }).slice(-6).map(function (l) { return l[1]; }).join("\\n");
-    head = head || document.getElementById("playhead");
-    if (head) head.style.left = (100 * (70 + 338 * (t / total)) / 420) + "%";
-    clock.textContent = (t / 1000).toFixed(1) + " s of " + run.seconds + " s" + (speed > 1 ? ", played " + Math.round(speed) + " times faster" : "");
+    // The timeline's plot starts 70 and ends 12 units from the edges of a drawing 420 wide.
+    var svg = head && head.parentNode.querySelector("svg");
+    if (svg) { var box = svg.getBoundingClientRect(), frame = head.parentNode.getBoundingClientRect(); head.style.left = (box.left - frame.left + box.width * (70 + 338 * (t / total)) / 420) + "px"; }
+    clock.textContent = (t / 1000).toFixed(1) + " s of " + run.seconds + " s" + (speed > 1 ? ", played " + Math.round(speed) + "× faster" : "");
   }
   function frame(now) {
     if (playing) { if (last !== null) t = (t + (now - last) * speed) % total; last = now; draw(); } else last = null;
@@ -132,61 +292,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   btn.addEventListener("click", function () { playing = !playing; btn.textContent = playing ? "Pause" : "Play"; });
   draw(); requestAnimationFrame(frame);
 })();
-</script>` : "";
-  // Where the work stands, in five steps.
-  const builtFor = state.evidence.filter((e) => e.kind === "build" && e.ok && typeof e.detail.board === "string" && !/^native_/.test(String(e.detail.board))).at(-1);
-  const steps: [string, boolean][] = [["Request recorded", Boolean(request)], ["Requirements checked", checked && total > 0], ["Run on pretend pins", Boolean(signals && ledger.get(signals.evidence)?.level === "simulated")], [builtFor ? `Built for ${String(builtFor.detail.board)}` : "Built for a real board", Boolean(builtFor)], ["Shown on real hardware", onHardware > 0]];
-  const strip = `<div class="steps">${steps.map(([label, done]) => `<span class="step ${done ? "done" : ""}">${done ? "✓" : "○"} ${esc(label)}</span>`).join("")}</div>`;
-  // The project's own files, as they were when the page was written.
-  const sources: string[] = [];
-  for (const rel of ["src/main.c", "prj.conf", "CMakeLists.txt", "app.overlay", "platformio.ini", "src/main.cpp"]) {
-    try { const text = await readFile(path.join(dir, rel), "utf8"); sources.push(`<details${rel === "src/main.c" ? "" : ""}><summary>${esc(rel)}</summary><pre class="code">${esc(text.length > 20000 ? `${text.slice(0, 20000)}\n…` : text)}</pre></details>`); } catch { /* not in this project */ }
-  }
-  const code = sources.length ? `<section><h2>Code</h2>${sources.join("\n")}</section>` : "";
-  const timeline = signals ? `<section><h2>The bench</h2>${live}<div class="card"><div style="position:relative">${live ? `<div id="playhead"></div>` : ""}${timelineSvg(signals.run)}</div></div>${signals.checks.length ? `<div class="card">${signals.checks.map((c) => `<div class="row"><span>${esc(c.text.replace(/^(PASS|FAIL) /, ""))}</span><span class="pill ${c.pass ? "ok" : "bad"}">${c.pass ? "Passed" : "Failed"}</span></div>`).join("")}</div>` : ""}<p class="muted">${ledger.get(signals.evidence)?.kind === "measure" ? `Run ${esc(signals.evidence)}: ${esc(ledger.get(signals.evidence)!.summary)}.` : `Run ${esc(signals.evidence)}: ${signals.run.seconds} s of simulated time with pretend pins. Times are exact to 1 ms. Nothing electrical is modelled.`}</p></section>` : "";
-  const summary = `${passed} of ${total} requirements passed${total ? `; ${onHardware} shown on real hardware` : ""}.`;
-  const html = `<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="claude:viewport-fit-sides" content="cover">
-<title>${esc(projectName)} workbench</title>
-<style>
-:root { --bg:#f4f7f8; --surface:#fff; --fg:#14212a; --muted:#4d5e69; --line:#d3dce1; --accent:#0a6c86; --ok:#17693f; --ok-soft:#dff2e7; --bad:#9b2f25; --bad-soft:#f9e2df; --todo:#8a5000; --todo-soft:#fbecd0; }
-@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg:#0f171c; --surface:#18232a; --fg:#e8eef2; --muted:#a6b6c0; --line:#2d3b44; --accent:#62c6df; --ok:#74d6a4; --ok-soft:#153a29; --bad:#f2a096; --bad-soft:#44201c; --todo:#f2bb66; --todo-soft:#40300f; color-scheme: dark } }
-:root[data-theme="dark"] { --bg:#0f171c; --surface:#18232a; --fg:#e8eef2; --muted:#a6b6c0; --line:#2d3b44; --accent:#62c6df; --ok:#74d6a4; --ok-soft:#153a29; --bad:#f2a096; --bad-soft:#44201c; --todo:#f2bb66; --todo-soft:#40300f; color-scheme: dark }
-body { margin:0; background:var(--bg); color:var(--fg); font:18px/1.6 system-ui, "Segoe UI", sans-serif; }
-.wrap { max-width:720px; margin:0 auto; padding:28px max(18px, env(safe-area-inset-right, 0px)) 64px max(18px, env(safe-area-inset-left, 0px)); display:flex; flex-direction:column; gap:36px; }
-section { display:flex; flex-direction:column; gap:12px; }
-h1 { font-size:28px; line-height:1.2; margin:0; } h2 { font-size:22px; margin:0; } h3 { font-size:18px; margin:0; } p { margin:0; }
-.muted { color:var(--muted); font-size:16px; }
-.card { background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:14px 16px; display:flex; flex-direction:column; gap:8px; min-width:0; }
-.row { display:flex; justify-content:space-between; align-items:baseline; gap:12px; }
-.pill { font-size:13px; font-weight:600; padding:1px 10px; border-radius:999px; white-space:nowrap; }
-.pill.ok { background:var(--ok-soft); color:var(--ok); } .pill.bad { background:var(--bad-soft); color:var(--bad); } .pill.todo { background:var(--todo-soft); color:var(--todo); }
-.big { font-size:22px; font-weight:600; }
-.bench { display:flex; flex-wrap:wrap; gap:22px; align-items:flex-end; }
-.part { display:flex; flex-direction:column; align-items:center; gap:4px; font-size:14px; color:var(--muted); min-width:56px; }
-.part .name { color:var(--fg); font-weight:600; }
-.bulb { width:34px; height:34px; border-radius:50%; background:var(--accent); opacity:.12; }
-.steps { display:flex; flex-wrap:wrap; gap:8px; }
-.step { font-size:14px; padding:3px 10px; border-radius:999px; border:1px solid var(--line); color:var(--muted); }
-.step.done { background:var(--ok-soft); color:var(--ok); border-color:transparent; font-weight:600; }
-details { background:var(--surface); border:1px solid var(--line); border-radius:10px; }
-summary { cursor:pointer; padding:10px 14px; font-weight:600; }
-.code { margin:0; padding:0 14px 14px; font:13px/1.45 ui-monospace, Menlo, monospace; overflow-x:auto; }
-.console { margin:0; min-height:7.5em; padding:10px 12px; background:var(--bg); border:1px solid var(--line); border-radius:8px; font:14px/1.25 ui-monospace, Menlo, monospace; overflow-x:auto; }
-#playhead { position:absolute; top:2%; bottom:14%; width:2px; background:var(--bad); left:0; pointer-events:none; }
-button { font:inherit; font-size:15px; font-weight:600; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:6px 14px; cursor:pointer; min-height:40px; }
-blockquote { margin:0; padding:10px 14px; border-left:4px solid var(--accent); background:var(--surface); border-radius:0 8px 8px 0; }
-</style>
-<div class="wrap">
-<section><h1>${esc(projectName)}</h1><p class="big">${esc(summary)}</p>${strip}</section>
-${timeline}
-<section><h2>What was asked</h2>${request ? `<blockquote>${esc(request.request)}</blockquote>${request.answers.map((a, i) => `<p class="muted">A${i + 1}. ${esc(a.question)} <b>${esc(a.answer)}</b></p>`).join("")}` : `<p class="muted">No request was recorded for this project.</p>`}</section>
-<section><h2>Requirements</h2>${cards || `<p class="muted">No requirements were recorded.</p>`}</section>
-${pins}
-${code}
-<section><p class="muted">Written by Deployable from its record of builds and runs, ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC. "Passed" means the named run showed it; it does not mean the firmware is proved correct.</p></section>
-</div>
+</script>
 `;
   const out = path.join(dir, CANVAS_DIR, "result.html");
   await mkdir(path.dirname(out), { recursive: true });

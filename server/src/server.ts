@@ -222,7 +222,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // A requirement drawn only from words that ask for nothing to be built (the platform, "no board yet") says
         // nothing the device does: it is not a requirement.
         const contextOnly = reqs.filter((r) => { const f = refsOf(r.from); return f.a.length === 0 && f.s.length > 0 && f.s.every((n) => stated.find((x) => x.n === n)?.context); });
-        for (const r of contextOnly) lines.push(`- ${r.id} (${r.title}) comes only from words listed as context, which ask for nothing to be built. Remove it: requirements say what the device does.`);
+        for (const r of contextOnly) lines.push(`- ${r.id} (${r.title}) comes only from words listed as context, which ask for nothing to be built. If those words do ask for something, list them with what they ask and not as context; otherwise remove the requirement.`);
         const notAsked = reqs.filter((r) => !r.from?.trim() || !asked(readSource(withQuotes(r.from, stated, record.request), record.request, record.answers.length)));
         for (const r of notAsked) lines.push(`- ${r.id} (${r.title}) names no words of the request and no answer as its source, so it was not asked for. Remove it, or give the words of the request it comes from.`);
         if (!lines.length) {
