@@ -242,7 +242,7 @@ blockquote { margin:0; padding:10px 14px; border-left:4px solid var(--accent); b
 .empty { background:var(--surface); border:1px dashed var(--line); border-radius:10px; padding:26px 18px; text-align:center; display:flex; flex-direction:column; gap:4px; color:var(--muted); } .empty b { color:var(--fg); }
 footer { color:var(--muted); font-size:13px; }
 .part .nm { display:none; font:600 12px var(--mono); color:var(--fg); }
-@media (max-width:560px) { .lane code { display:none; } .part .nm { display:block; } .chip { min-width:64px; max-width:92px; padding:10px 6px; } .chip small { display:none; } .part { min-width:44px; } .side wokwi-potentiometer { zoom:.62; } .board { padding:12px; } }
+@media (max-width:560px) { .lane code { display:none; } .part .nm { display:block; } .chip { min-width:64px; max-width:104px; padding:10px 4px; } .chip b { font-size:11px; } .chip small { display:none; } .part { min-width:44px; } .side wokwi-potentiometer { zoom:.62; } .board { padding:12px; } }
 @media (max-width:640px) { .log li { grid-template-columns:3em minmax(0,1fr); } .log li span:not(.id), .log time { grid-column:2; } .headline { font-size:21px; } }
 </style>
 <div class="wrap">

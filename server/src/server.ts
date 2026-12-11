@@ -14,6 +14,7 @@ import { asked, checkRequirements, parseStated, readSource, refsOf, withQuotes }
 import { checkSignals, pinsOfDts, pinsText, runSignals, timelineText, type SignalCheck } from "./signals.js";
 import { writeResultPage, writeSignals } from "./page.js";
 import { readRecording } from "./recording.js";
+import { unaskedKinds } from "./parts.js";
 import { boardDeclares, boardFileText, boardText, lessonOfBuild, noteBuildFailure, readTarget, traceText, writeTarget } from "./target.js";
 import { Engine, safeArg, type ActionResult } from "./engine.js";
 import { BOARD_PACKS } from "./packs.js";
@@ -228,6 +229,12 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         for (const r of contextOnly) lines.push(`- ${r.id} (${r.title}) comes only from words listed as context, which ask for nothing to be built. If those words do ask for something, list them with what they ask and not as context; otherwise remove the requirement.`);
         const notAsked = reqs.filter((r) => !r.from?.trim() || !asked(readSource(withQuotes(r.from, stated, record.request), record.request, record.answers.length)));
         for (const r of notAsked) lines.push(`- ${r.id} (${r.title}) names no words of the request and no answer as its source, so it was not asked for. Remove it, or give the words of the request it comes from.`);
+        // A requirement that speaks of a kind of part the person never mentioned has added it.
+        const personsWords = `${record.request} ${record.answers.map((x) => `${x.question} ${x.answer}`).join(" ")}`;
+        for (const r of reqs) {
+          const added = unaskedKinds(`${r.title} ${r.statement}`, personsWords);
+          if (added.length) lines.push(`- ${r.id} (${r.title}) speaks of ${added.join(" and ")}, and neither the request nor an answer mentions one. Ask the person whether they want it, and pass their answer; otherwise remove it.`);
+        }
         if (!lines.length) {
           await writeFile(checkedFile(dir), JSON.stringify({ key: await checkKey(dir), at: new Date().toISOString() }) + "\n");
           return { ok: true, message: `All ${reqs.length} requirements come from the request, and the request is covered. No findings. Show the list to the person for approval before writing code.` };
@@ -428,6 +435,13 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           const written = Object.keys(report.written).length;
           kept_as = (await recordEvidence(dir, { kind: "trace", level: "traced", ok: report.ran, summary: report.ran ? `register trace of ${pick}: ${written} register${written === 1 ? "" : "s"} written${report.stuck ? `, stopped in a wait on ${report.stuck.name}` : report.truncated ? ", cut short" : ""}` : `register trace of ${pick}: not traced (${report.reason ?? "no reason given"})`, command: `trace ${part} ${pick}${stimuli?.length ? ` with ${stimuli.map((x) => `${x.field} = ${x.value}`).join(", then ")} written by the tracer` : ""}`, actor: "agent", detail: { part, firmware: pick, ...(report.seconds !== undefined ? { seconds: report.seconds } : {}) } }, `${report.console !== undefined ? `Console output, read from the bytes the firmware wrote to the console's data register (no UART was modelled):\n${report.console}\n\n` : ""}Trace report:\n${JSON.stringify(kept, null, 1)}`)).id;
         }
+        // An agent pays for every character of the answer: in the plugin the answer is the account in words, the
+        // fields asked about and the image's settings, and the full record stays with the evidence.
+        if (opts.lean) {
+          const r = report as typeof report & { fields?: Record<string, number>; notWritten?: string[]; unknown?: string[]; settings?: string[] };
+          const askedFields = Object.fromEntries((asked ?? []).filter((n) => r.fields && n in r.fields).map((n) => [n, r.fields![n]]));
+          return text([traceText(part, report as Parameters<typeof traceText>[1]), asked?.length ? `Reported: ${JSON.stringify(askedFields)}${r.notWritten?.length ? `; never written (reset value): ${r.notWritten.join(", ")}` : ""}${r.unknown?.length ? `; not in the chip's description: ${r.unknown.join(", ")}` : ""}` : "", r.settings?.length ? `What the image set, last write to each register:\n${r.settings.slice(0, 40).map((x) => x.slice(0, 260)).join("\n")}` : "", kept_as ? `[Recorded as evidence ${kept_as}: register trace]` : ""].filter(Boolean).join("\n\n"), !report.ran);
+        }
         return text(JSON.stringify({ ...boundedTrace(report), ...(kept_as ? { evidence: kept_as } : {}) }), !report.ran);
       })),
   );
@@ -442,7 +456,10 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     ({ project, system, port, environment }, extra) =>
       guard(async () => {
         if (!opts.allowFlash) return text("Flashing is disabled on this bridge (started with --no-flash).", true);
-        return fromAction(await engine.flash(await dirOf(project), { system, port, environment }, { signal: extra.signal }));
+        const r = await engine.flash(await dirOf(project), { system, port, environment }, { signal: extra.signal });
+        // Where no board or programmer is on this machine (a cloud session has neither), the person does this step.
+        if (!r.ok && opts.connector) return text(`${r.report}\n\nNothing was flashed. If no board is connected to this machine, give the person the firmware file (build/zephyr/zephyr.bin for Zephyr) to copy onto the board's USB drive, and record what they then see with requirement_witness.`, true);
+        return fromAction(r);
       }),
   );
 
@@ -888,7 +905,9 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const dir = await dirOf(project);
         // Linked to the latest evidence: the build of the firmware that was on the board. A later change makes it out of date.
         const r = await linkEvidence(dir, { requirement, verdict, note: note ?? (verdict === "pass" ? "Seen to work on the board." : "Seen not to work on the board."), actor: "user" });
-        return text(`${r.requirement.id} ← ${r.evidence.id}: ${r.link.verdict}, decided by the person on the board`);
+        // The page shows what the person saw: it is written again, and published again where it was published.
+        const page = opts.connector ? await resultPage(resolve(project), false).catch(() => "") : "";
+        return text(`${r.requirement.id} ← ${r.evidence.id}: ${r.link.verdict}, decided by the person on the board${page ? `\n\n${page}\nPublish that file again once you have recorded all the person said.` : ""}`);
       }),
   );
 
@@ -975,11 +994,11 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
   const building = new Map<string, Promise<ActionResult>>();
   /** Register traces that run on after the call that started them, by project folder. */
   const tracing = new Map<string, Promise<string>>();
-  /** The account of a trace that is running or has finished, waited for up to 50 s; empty where there is none. */
+  /** The account of a trace that is running or has finished, waited for up to 55 s; empty where there is none. */
   const traceAccount = async (dir: string): Promise<string> => {
     const job = tracing.get(dir);
     if (!job) return "";
-    const done = await Promise.race([job, new Promise<undefined>((r) => setTimeout(() => r(undefined), 50_000).unref())]);
+    const done = await Promise.race([job, new Promise<undefined>((r) => setTimeout(() => r(undefined), 55_000).unref())]);
     if (done === undefined) return "\n\nThe register trace is still running. Call result_page again for its account.";
     tracing.delete(dir);
     return `\n\n${done}`;
@@ -1095,6 +1114,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const dir = await dirOf(name);
         const target = await readTarget(dir);
         const board = boardArg ?? target.board;
+        if (!(await insideProject(dir, "CMakeLists.txt")) || !(await insideProject(dir, "prj.conf"))) return text(`There is no code to run yet in ${dir}. Write CMakeLists.txt, prj.conf and src/main.c there, then call verify.`, true);
         const zephyr = await ensureZephyr(safeArg("board", board), progressOf(extra as Extra), extra.signal);
         if (zephyr) return text(zephyr, true);
         // The simulated run and the build for the board use separate build folders, so they run side by side.
@@ -1195,7 +1215,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         }
         await writeSignals(dir, { evidence: ev.id, run, checks: results });
         const picture = timelineText(run);
-        return text(`${picture ? `TIMELINE (show this block to the person exactly as it is, in a code block):\n${picture}\n\n` : ""}${words}\n\n[Recorded as evidence ${ev.id}: ${where}]${linked.length ? `\n${linked.join("\n")}` : ""}`);
+        const page = opts.connector ? await resultPage(resolve(project), false).catch(() => "") : "";
+        return text((`${picture ? `TIMELINE (show this block to the person exactly as it is, in a code block):\n${picture}\n\n` : ""}${words}\n\n[Recorded as evidence ${ev.id}: ${where}]${linked.length ? `\n${linked.join("\n")}` : ""}`) + (page ? `\n\n${page}\nPublish that file again as it is.` : ""));
       })),
   );
 

@@ -44,6 +44,7 @@ describe("a build fix that worked", () => {
   it("is kept with the settings lines that were added, and only once", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "target-"));
     await writeFile(path.join(dir, "prj.conf"), "CONFIG_GPIO=y\nCONFIG_ADC=y\n");
+    await writeFile(path.join(dir, "CMakeLists.txt"), "project(x)\n");
     await noteBuildFailure(dir, "nucleo_g431rb", REPORT);
     await mkdir(path.join(dir, "boards"));
     await writeFile(path.join(dir, "boards", "nucleo_g431rb.overlay"), "/ {\n\tzephyr,user { io-channels = <&adc1 1>; };\n};\n");
@@ -51,6 +52,12 @@ describe("a build fix that worked", () => {
     expect(lesson?.text).toContain("boards/nucleo_g431rb.overlay (new file)");
     expect(lesson?.text).toContain("io-channels = <&adc1 1>");
     expect(lesson?.text).not.toContain("CONFIG_GPIO");
+    expect(await lessonOfBuild(dir, "nucleo_g431rb")).toBeUndefined();
+  });
+  it("is not noted for a folder that has no project yet", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "target-"));
+    await noteBuildFailure(dir, "nucleo_g431rb", REPORT);
+    await writeFile(path.join(dir, "prj.conf"), "CONFIG_GPIO=y\n");
     expect(await lessonOfBuild(dir, "nucleo_g431rb")).toBeUndefined();
   });
   it("is not kept when only the program changed", () => {

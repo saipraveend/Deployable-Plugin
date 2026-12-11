@@ -115,9 +115,11 @@ interface Pending { board: string; signature: string; settings: Record<string, s
 export async function noteBuildFailure(dir: string, board: string, report: string): Promise<void> {
   if (existsSync(file(dir, "build-failure.json"))) return;
   const signature = buildSignature(report);
-  if (!signature) return;
+  const settings = await settingsOf(dir);
+  // A folder with no project in it yet failed for want of one: there is nothing to learn from that.
+  if (!signature || !("CMakeLists.txt" in settings) || !("prj.conf" in settings)) return;
   await mkdir(path.join(dir, ".deployable"), { recursive: true });
-  await writeFile(file(dir, "build-failure.json"), JSON.stringify({ board, signature, settings: await settingsOf(dir) } satisfies Pending));
+  await writeFile(file(dir, "build-failure.json"), JSON.stringify({ board, signature, settings } satisfies Pending));
 }
 
 /** After a build that succeeded: the lesson of the failure before it, where the settings changed in between. */
