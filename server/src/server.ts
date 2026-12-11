@@ -131,7 +131,7 @@ const READ = { readOnlyHint: true, openWorldHint: false } as const;
 const ACT = { readOnlyHint: false, destructiveHint: false, openWorldHint: false } as const;
 const HARDWARE = { readOnlyHint: false, destructiveHint: true, openWorldHint: false } as const;
 
-const LEAN_TOOLS = new Set(["plan", "verify", "recording", "starter", "build", "simulate", "requirement_link", "result_page", "flash", "serial_capture", "device_facts"]);
+const LEAN_TOOLS = new Set(["plan", "verify", "recording", "requirement_witness", "starter", "build", "simulate", "requirement_link", "result_page", "flash", "serial_capture", "device_facts"]);
 const LEAN_INSTRUCTIONS = "Deployable builds and runs firmware and decides what passed. For a firmware request follow the firmware skill: plan, write the code, verify. Never call a simulated run a run on hardware.";
 
 const INSTRUCTIONS = `Deployable gives you an embedded bench and a canvas for proving firmware works.

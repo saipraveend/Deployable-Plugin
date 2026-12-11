@@ -26,8 +26,21 @@ describe("the workbench page", () => {
     expect(html).toContain("No run has shown this yet.");
     // The stages: what is done is marked done, and nothing claims the real board.
     expect(html).toContain('<li class="done"><span class="dot">✓</span><b>Requirements</b><small>2, held to your words</small></li>');
-    expect(html).toContain('<li class="wait"><span class="dot"></span><b>Real hardware</b><small>nothing shown yet</small></li>');
+    // No board has been built for, so the two stages that belong to a real board are not shown.
+    expect(html).not.toContain("<b>Board build</b>");
+    expect(html).not.toContain("<b>On your board</b>");
+    expect(html).toContain('<span class="wire" data-wire="led0"></span>');
     expect(html).toContain('data-kind="led" data-name="led0" data-colour="red"');
+    // Built for a real board, and the person says what they saw on it.
+    const built = await recordEvidence(dir, { kind: "build", level: "host", ok: true, summary: "zephyr build succeeded", command: "zephyr build", actor: "agent", detail: { system: "zephyr", board: "nucleo_g431rb" } }, "ok");
+    expect(built.id).toBe("E2");
+    const withBoard = await readFile((await writeResultPage(dir, "blinky", true)).path, "utf8");
+    expect(withBoard).toContain('<li class="done"><span class="dot">✓</span><b>Board build</b><small>nucleo_g431rb, file ready</small></li>');
+    expect(withBoard).toContain('<li class="now"><span class="dot"></span><b>On your board</b><small>copy the file on, then say what you see</small></li>');
+    await linkEvidence(dir, { requirement: "R1", verdict: "pass", note: "LED blinks about twice a second", actor: "user" });
+    const afterWord = await readFile((await writeResultPage(dir, "blinky", true)).path, "utf8");
+    expect(afterWord).toContain("<b>On your board</b><small>1 seen by you</small>");
+    expect(afterWord).toContain("On the board, you said: it works (LED blinks about twice a second)");
     expect(html).not.toContain('data-name="led1"');
     expect(html).toContain("<svg");
     const unchecked = await readFile((await writeResultPage(dir, "blinky", false)).path, "utf8");

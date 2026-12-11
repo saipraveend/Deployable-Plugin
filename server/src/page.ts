@@ -95,12 +95,17 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     { name: "Requirements", state: !total ? "wait" : checked ? "done" : "now", note: !total ? "none yet" : `${total}, ${checked ? "held to your words" : "not yet checked"}` },
     { name: "Code", state: mainFile ? "done" : total && checked ? "now" : "wait", note: mainFile ? `${mainFile.text.split("\n").length} lines` : "not written" },
     { name: "Run", state: signals ? (failed ? "bad" : "done") : mainFile ? "now" : "wait", note: signals ? `${signals.run.seconds} s ${simulated?.level === "hardware" ? "recorded on the board" : "on pretend pins"}` : "not run" },
-    { name: "Board build", state: boardBuild ? "done" : lastBuild && !lastBuild.ok ? "bad" : "wait", note: boardBuild ? String(boardBuild.detail.board) : lastBuild && !lastBuild.ok ? "failed" : "no board named" },
-    { name: "Real hardware", state: onHardware ? "done" : "wait", note: onHardware ? `${onHardware} shown` : "nothing shown yet" },
   ];
+  // The last two belong to a real board: they are shown once one has been built for. A cloud session cannot reach
+  // a board, so the last stage is the person's: they copy the file on and say what they see.
+  const seen = state.requirements.filter((r) => r.links.some((l) => l.by === "user" && l.verdict === "pass")).length;
+  if (lastBuild && typeof lastBuild.detail.board === "string" && !/^native_/.test(String(lastBuild.detail.board))) {
+    stages.push({ name: "Board build", state: boardBuild ? "done" : "bad", note: boardBuild ? `${String(boardBuild.detail.board)}, file ready` : "failed" });
+    stages.push({ name: "On your board", state: onHardware || seen ? "done" : boardBuild ? "now" : "wait", note: onHardware ? `${onHardware} shown by a recording` : seen ? `${seen} seen by you` : boardBuild ? "copy the file on, then say what you see" : "after the build" });
+  }
   const rail = `<ol class="rail">${stages.map((s) => `<li class="${s.state}"><span class="dot">${s.state === "done" ? "✓" : s.state === "bad" ? "!" : ""}</span><b>${s.name}</b><small>${esc(s.note)}</small></li>`).join("")}</ol>`;
   const headline = !request ? "Waiting for a request" : !total ? "Request recorded" : !signals ? (checked ? `${total} requirement${total === 1 ? "" : "s"} ready for your approval` : `${total} requirement${total === 1 ? "" : "s"} not yet checked`) : failed ? `${failed} of ${total} requirement${total === 1 ? "" : "s"} failing` : `${passed} of ${total} requirement${total === 1 ? "" : "s"} passed`;
-  const sub = signals ? (onHardware ? `${onHardware} shown on real hardware` : "Shown in a simulated run. Nothing has been shown on real hardware yet.") : request ? "No code has been run yet." : "";
+  const sub = signals ? (onHardware ? `${onHardware} shown on real hardware by a recording.` : seen ? `Shown in a simulated run. ${seen} seen by you on the board.` : "Shown in a simulated run, not on real hardware.") : request ? "No code has been run yet." : "";
   const summary = `${passed} of ${total} requirements passed${total ? `; ${onHardware} shown on real hardware` : ""}.`;
 
   // ── The requirements view ──
@@ -109,8 +114,10 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     const ev = last ? ledger.get(last.evidence) : undefined;
     const [word, cls] = STATUS[r.status];
     const how = !last || !ev ? "No run has shown this yet." : `Shown by ${ev.id} (${STEP_NAME[ev.kind]}), ${WHERE[ev.level]}. Decided by ${last.by === "check" ? "a rule" : last.by === "user" ? "a person" : "the agent's judgement"}.`;
-    const notes = last?.note ? last.note.split("; ").map((n) => `<li class="${/^FAIL/.test(n) ? "bad" : /^PASS/.test(n) ? "ok" : ""}">${esc(n.replace(/^(PASS|FAIL) /, ""))}</li>`).join("") : "";
-    return `<article class="req"><header><span class="id">${esc(r.id)}</span><h3>${esc(r.title)}</h3><span class="pill ${cls}">${word}</span></header><p>${esc(r.statement)}</p>${r.from ? `<p class="from">From ${esc(source(r.from))}</p>` : `<p class="from">No source in the request was given for this requirement.</p>`}<p class="muted">${esc(how)}</p>${notes ? `<ul class="notes">${notes}</ul>` : ""}</article>`;
+    const byPerson = r.links.findLast((l) => l.by === "user");
+    const notes0 = byPerson ? `<p class="from">On the board, you said: ${esc(byPerson.verdict === "pass" ? "it works" : "it does not work")}${byPerson.note ? ` (${esc(byPerson.note)})` : ""}</p>` : "";
+    const notes = last?.note && last.by !== "user" ? last.note.split("; ").map((n) => `<li class="${/^FAIL/.test(n) ? "bad" : /^PASS/.test(n) ? "ok" : ""}">${esc(n.replace(/^(PASS|FAIL) /, ""))}</li>`).join("") : "";
+    return `<article class="req"><header><span class="id">${esc(r.id)}</span><h3>${esc(r.title)}</h3><span class="pill ${cls}">${word}</span></header><p>${esc(r.statement)}</p>${r.from ? `<p class="from">From ${esc(source(r.from))}</p>` : `<p class="from">No source in the request was given for this requirement.</p>`}<p class="muted">${esc(how)}</p>${notes ? `<ul class="notes">${notes}</ul>` : ""}${notes0}</article>`;
   }).join("\n");
   const asked = request ? `<blockquote>${esc(request.request)}</blockquote>${request.answers.length ? `<dl class="answers">${request.answers.map((a) => `<dt>${esc(a.question)}</dt><dd>${esc(a.answer)}</dd>`).join("")}</dl>` : ""}` : `<p class="muted">No request has been recorded.</p>`;
   const reqView = `<h2>What you asked</h2>${asked}<h2>Requirements</h2>${checked || !total ? "" : `<p class="pill bad">Not yet checked against your request</p>`}${cards || `<p class="muted">No requirements yet.</p>`}`;
@@ -136,9 +143,15 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   const outputs = play ? [...new Set([...play.pins.map((e) => e[0] as string), ...play.pwm.map((e) => e[0] as string)])].slice(0, 8) : [];
   const buttons = play ? [...new Set(play.inputs.filter((e) => (e[1] as number) > 0).map((e) => e[0] as string))].slice(0, 4) : [];
   const dials = play ? [...new Set(play.analog.map((e) => e[0] as string))].slice(0, 2) : [];
-  const part = (kind: string, n: string, extra = "") => `<div class="part" data-kind="${kind}" data-name="${esc(n)}"${extra}><span class="bulb"></span><b>${esc(n)}</b><small class="val"></small></div>`;
+  // The bench is drawn as a wiring diagram: what the program reads on the left, the chip in the middle, what it
+  // drives on the right, each joined to the chip by a line that lights while its signal is active.
+  const part = (kind: string, n: string, extra = "") => `<div class="part" data-kind="${kind}" data-name="${esc(n)}"${extra}><span class="bulb"></span><small class="nm">${esc(n)}</small><small class="val"></small></div>`;
+  const lane = (n: string, inner: string, input: boolean) => `<div class="lane">${input ? inner : ""}${input ? "" : `<code>${esc(n)}</code>`}<span class="wire" data-wire="${esc(n)}"></span>${input ? `<code>${esc(n)}</code>` : ""}${input ? "" : inner}</div>`;
+  const ins = [...buttons.map((n) => lane(n, part("button", n), true)), ...dials.map((n) => lane(n, part("dial", n), true))];
+  const outs = outputs.map((n, i) => lane(n, part("led", n, ` data-colour="${colourOf(n, i)}"`), false));
+  const chipName = boardBuild ? String(boardBuild.detail.board) : "The chip";
   const checks = signals?.checks.length ? `<ul class="notes checks">${signals.checks.map((c) => `<li class="${c.pass ? "ok" : "bad"}">${esc(c.text.replace(/^(PASS|FAIL) /, ""))}</li>`).join("")}</ul>` : "";
-  const benchView = play ? `<div class="board"><div class="parts">${outputs.map((n, i) => part("led", n, ` data-colour="${colourOf(n, i)}"`)).join("")}${buttons.map((n) => part("button", n)).join("")}${dials.map((n) => part("dial", n)).join("")}${outputs.length + buttons.length + dials.length ? "" : `<p class="muted">This run changed no pin.</p>`}</div>${play.lines.length ? `<pre class="console" id="console" aria-live="off"></pre>` : ""}<div class="bar"><button type="button" id="playpause">Pause</button><span class="muted" id="clock"></span></div></div>
+  const benchView = play ? `<div class="board"><div class="wiring${ins.length ? "" : " noin"}">${ins.length ? `<div class="side">${ins.join("")}</div>` : ""}<div class="chip"><b>${esc(chipName)}</b><small>your program, simulated</small></div><div class="side">${outs.join("") || `<p class="muted">This run changed no pin.</p>`}</div></div>${play.lines.length ? `<pre class="console" id="console" aria-live="off"></pre>` : ""}<div class="bar"><button type="button" id="playpause">Pause</button><input type="range" id="seek" min="0" max="1000" value="0" aria-label="Position in the run"><span class="muted" id="clock"></span></div></div>
 <div class="scope"><div id="playhead"></div>${timelineSvg(signals!.run)}</div>
 <p class="muted">${simulated?.kind === "measure" ? esc(simulated.summary) : `${signals!.run.seconds} s of simulated time on pretend pins. Times are exact to 1 ms. Nothing electrical is modelled.`}</p>${checks}` : `<div class="empty"><b>Nothing has run yet</b><p>The bench appears here after the first run: a lamp for each output, the buttons and sensors, what the program prints, and the timeline.</p></div>`;
 
@@ -168,7 +181,7 @@ p { margin:0; } small { font-size:13px; }
 .muted { color:var(--muted); font-size:14px; }
 .head { display:flex; flex-direction:column; gap:2px; }
 .headline { font-size:24px; line-height:1.25; font-weight:650; text-wrap:balance; }
-.rail { list-style:none; margin:0; padding:0; display:grid; grid-template-columns:repeat(6, minmax(0, 1fr)); gap:6px; }
+.rail { list-style:none; margin:0; padding:0; display:grid; grid-template-columns:repeat(auto-fit, minmax(104px, 1fr)); gap:6px; }
 .rail li { background:var(--surface); border:1px solid var(--line); border-top:3px solid var(--line); border-radius:8px; padding:8px 10px 9px; display:flex; flex-direction:column; gap:1px; min-width:0; }
 .rail b { font-size:14px; } .rail small { color:var(--muted); overflow-wrap:anywhere; line-height:1.3; }
 .rail .dot { font-size:12px; font-weight:700; height:16px; color:var(--muted); }
@@ -185,15 +198,24 @@ p { margin:0; } small { font-size:13px; }
 button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 .view { display:flex; flex-direction:column; gap:12px; min-width:0; } .view > h2:first-child { margin-top:4px; }
 .board { background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:16px; display:flex; flex-direction:column; gap:14px; }
-.parts { display:flex; flex-wrap:wrap; gap:24px; align-items:flex-end; min-height:84px; }
-.part { display:flex; flex-direction:column; align-items:center; gap:2px; min-width:58px; }
-.part b { font:600 13px var(--mono); } .part small { color:var(--muted); }
+.wiring { display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr); align-items:stretch; column-gap:6px; }
+.wiring.noin { grid-template-columns:auto minmax(0,1fr); }
+.side { display:flex; flex-direction:column; justify-content:center; gap:10px; min-width:0; }
+.lane { display:flex; align-items:center; gap:6px; min-height:64px; }
+.lane code { font:600 12px var(--mono); color:var(--muted); white-space:nowrap; }
+.wire { flex:1; min-width:14px; height:3px; border-radius:2px; background:var(--line); transition:background .08s; }
+.wire.hot { background:var(--accent); box-shadow:0 0 6px var(--accent); }
+.chip { align-self:stretch; min-width:92px; max-width:150px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; text-align:center; padding:14px 10px; background:var(--fg); color:var(--bg); border-radius:8px; }
+.chip b { font:600 13px var(--mono); overflow-wrap:anywhere; } .chip small { font-size:11px; opacity:.75; }
+.part { display:flex; flex-direction:column; align-items:center; gap:2px; min-width:54px; }
+.part small { color:var(--muted); font-size:12px; white-space:nowrap; }
+#seek { flex:1; min-width:60px; accent-color:var(--accent); }
 .bulb { width:34px; height:34px; border-radius:50%; background:var(--accent); opacity:.12; }
 .console { margin:0; min-height:7.2em; padding:10px 12px; background:var(--sunk); border:1px solid var(--line); border-radius:8px; font:13px/1.25 var(--mono); overflow-x:auto; white-space:pre; }
 .console.out { min-height:0; }
 .bar { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 #playpause { font:inherit; font-size:14px; font-weight:600; color:var(--fg); background:var(--sunk); border:1px solid var(--line); border-radius:8px; padding:6px 14px; cursor:pointer; min-height:40px; }
-.scope { position:relative; background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+.scope { cursor:pointer; position:relative; background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
 .scope svg { display:block; width:100%; max-width:600px; height:auto; }
 #playhead { position:absolute; top:12px; bottom:40px; width:2px; background:var(--bad); left:0; pointer-events:none; }
 .req { background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:12px 14px; display:flex; flex-direction:column; gap:6px; }
@@ -219,7 +241,9 @@ blockquote { margin:0; padding:10px 14px; border-left:4px solid var(--accent); b
 .log li:first-child { border-top:0; } .log li.bad b { color:var(--bad); } .log time { color:var(--muted); font-size:12px; white-space:nowrap; }
 .empty { background:var(--surface); border:1px dashed var(--line); border-radius:10px; padding:26px 18px; text-align:center; display:flex; flex-direction:column; gap:4px; color:var(--muted); } .empty b { color:var(--fg); }
 footer { color:var(--muted); font-size:13px; }
-@media (max-width:640px) { .rail { grid-template-columns:repeat(3, minmax(0, 1fr)); } .log li { grid-template-columns:3em minmax(0,1fr); } .log li span:not(.id), .log time { grid-column:2; } .headline { font-size:21px; } }
+.part .nm { display:none; font:600 12px var(--mono); color:var(--fg); }
+@media (max-width:560px) { .lane code { display:none; } .part .nm { display:block; } .chip { min-width:64px; max-width:92px; padding:10px 6px; } .chip small { display:none; } .part { min-width:44px; } .side wokwi-potentiometer { zoom:.62; } .board { padding:12px; } }
+@media (max-width:640px) { .log li { grid-template-columns:3em minmax(0,1fr); } .log li span:not(.id), .log time { grid-column:2; } .headline { font-size:21px; } }
 </style>
 <div class="wrap">
 <div class="head"><h1>${esc(projectName)}</h1><div class="headline">${esc(headline)}</div><p class="muted">${esc(sub)}</p></div>
@@ -246,6 +270,8 @@ ${play ? `<script type="application/json" id="rundata">${JSON.stringify(play).re
   }); });
   var data = document.getElementById("rundata"); if (!data) return;
   var run = JSON.parse(data.textContent), total = run.seconds * 1000;
+  var wires = {}; all(".wire").forEach(function (w) { wires[w.dataset.wire] = w; });
+  var seek = document.getElementById("seek");
   var parts = all(".part"), con = document.getElementById("console"), clock = document.getElementById("clock"), btn = document.getElementById("playpause"), head = document.getElementById("playhead");
   var drawn = !!(window.customElements && customElements.get("wokwi-led"));
   parts.forEach(function (p) {
@@ -265,15 +291,18 @@ ${play ? `<script type="application/json" id="rundata">${JSON.stringify(play).re
       var n = p.dataset.name, kind = p.dataset.kind, v, val = p.querySelector(".val");
       if (kind === "led") {
         v = at(run.pins, n, t, at(run.pwm, n, t, 0));
+        if (wires[n]) { wires[n].classList.toggle("hot", v > 0.02); wires[n].style.opacity = v > 0.02 ? String(0.35 + 0.65 * v) : "1"; }
         if (p.el) { p.el.value = v > 0.02; p.el.brightness = Math.max(0.05, v); }
         else { var b = p.querySelector(".bulb"); b.style.opacity = String(0.12 + 0.88 * v); b.style.boxShadow = v > 0.05 ? "0 0 " + Math.round(14 * v) + "px var(--accent)" : "none"; }
         val.textContent = v > 0 && v < 1 ? Math.round(100 * v) + " %" : v ? "on" : "off";
       } else if (kind === "button") {
         v = at(run.inputs, n, t, 0);
+        if (wires[n]) wires[n].classList.toggle("hot", !!v);
         if (p.el) p.el.pressed = !!v; else p.querySelector(".bulb").style.opacity = v ? "1" : "0.12";
         val.textContent = v ? "pressed" : "released";
       } else {
         v = at(run.analog, n, t, 0);
+        if (wires[n]) { wires[n].classList.toggle("hot", v > 0); wires[n].style.opacity = String(0.3 + 0.7 * v / 3300); }
         if (p.el) p.el.value = v; else p.querySelector(".bulb").style.opacity = String(0.12 + 0.88 * v / 3300);
         val.textContent = v + " mV";
       }
@@ -282,12 +311,18 @@ ${play ? `<script type="application/json" id="rundata">${JSON.stringify(play).re
     // The timeline's plot starts 70 and ends 12 units from the edges of a drawing 420 wide.
     var svg = head && head.parentNode.querySelector("svg");
     if (svg) { var box = svg.getBoundingClientRect(), frame = head.parentNode.getBoundingClientRect(); head.style.left = (box.left - frame.left + box.width * (70 + 338 * (t / total)) / 420) + "px"; }
+    if (seek && document.activeElement !== seek) seek.value = String(Math.round(1000 * t / total));
     clock.textContent = (t / 1000).toFixed(1) + " s of " + run.seconds + " s" + (speed > 1 ? ", played " + Math.round(speed) + "× faster" : "");
   }
   function frame(now) {
     if (playing) { if (last !== null) t = (t + (now - last) * speed) % total; last = now; draw(); } else last = null;
     requestAnimationFrame(frame);
   }
+  // Dragging the bar, or clicking the timeline, moves to that moment and holds there.
+  function hold(frac) { t = Math.max(0, Math.min(0.9999, frac)) * total; playing = false; btn.textContent = "Play"; draw(); }
+  if (seek) seek.addEventListener("input", function () { hold(Number(seek.value) / 1000); });
+  var scope = head && head.parentNode;
+  if (scope) scope.addEventListener("click", function (e) { var svg = scope.querySelector("svg"), box = svg.getBoundingClientRect(); hold(((e.clientX - box.left) / box.width * 420 - 70) / 338); });
   btn.textContent = playing ? "Pause" : "Play";
   btn.addEventListener("click", function () { playing = !playing; btn.textContent = playing ? "Pause" : "Play"; });
   draw(); requestAnimationFrame(frame);
