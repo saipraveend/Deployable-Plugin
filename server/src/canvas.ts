@@ -49,6 +49,8 @@ export interface Link {
   /** `check`: the bridge matched the requirement's pattern against the output. Otherwise a judgement. */
   by: "check" | Actor;
   note?: string;
+  /** The checks of a run that decided this link by rule, each with its own result, as shown to a person. */
+  checks?: { text: string; pass: boolean }[];
   at: string;
 }
 
@@ -292,7 +294,7 @@ export function testPassedOnItsOwn(output: string, expect: string): boolean {
  */
 export async function linkEvidence(
   dir: string,
-  input: { requirement: string; evidence?: string; verdict?: "pass" | "fail"; note?: string; actor: Actor; byCheck?: boolean },
+  input: { requirement: string; evidence?: string; verdict?: "pass" | "fail"; note?: string; actor: Actor; byCheck?: boolean; checks?: { text: string; pass: boolean }[] },
 ): Promise<{ requirement: Requirement; link: Link; evidence: Evidence }> {
   const all = await readRequirements(dir);
   const req = all.find((r) => r.id === input.requirement);
@@ -319,7 +321,7 @@ export async function linkEvidence(
   } else if (input.byCheck && input.verdict && evidence.kind !== "serial") {
     // A verdict worked out by a rule from this run's own figures (a timing, a count) stands as it is: the
     // requirement's output pattern is for runs that have no such check, and the figures decide more than it can.
-    link = { evidence: evidence.id, verdict: input.verdict, by: "check", note: input.note?.slice(0, 500), at };
+    link = { evidence: evidence.id, verdict: input.verdict, by: "check", note: input.note?.slice(0, 500), ...(input.checks?.length ? { checks: input.checks.slice(0, 30).map((c) => ({ text: c.text.slice(0, 300), pass: c.pass })) } : {}), at };
   } else if (req.expect && silentBoard) {
     link = { evidence: evidence.id, verdict: "inconclusive", by: "check", at, note: input.note ?? "Nothing was received from the board, so the output could not be checked. Check the port and press RESET while reading." };
   } else if (req.expect) {

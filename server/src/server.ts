@@ -271,7 +271,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           const own = results.filter((c) => c.check.requirement === id);
           const pass = own.every((c) => c.pass);
           try {
-            await linkEvidence(dir, { requirement: id, evidence: ev.id, verdict: pass ? "pass" : "fail", note: own.map((c) => c.text).join("; "), actor: "agent", byCheck: true });
+            await linkEvidence(dir, { requirement: id, evidence: ev.id, verdict: pass ? "pass" : "fail", note: own.map((c) => c.text).join("; "), checks: own.map((c) => ({ text: c.text, pass: c.pass })), actor: "agent", byCheck: true });
             linked.push(`${id}: ${pass ? "pass" : "fail"}, decided by rule`);
           } catch (err) { linked.push(`${id}: not attached (${(err as Error).message})`); }
         }
@@ -907,7 +907,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const r = await linkEvidence(dir, { requirement, verdict, note: note ?? (verdict === "pass" ? "Seen to work on the board." : "Seen not to work on the board."), actor: "user" });
         // The page shows what the person saw: it is written again, and published again where it was published.
         const page = opts.connector ? await resultPage(resolve(project), false).catch(() => "") : "";
-        return text(`${r.requirement.id} ← ${r.evidence.id}: ${r.link.verdict}, decided by the person on the board${page ? `\n\n${page}\nPublish that file again once you have recorded all the person said.` : ""}`);
+        return text(`${r.requirement.id} ← ${r.evidence.id}: ${r.link.verdict}, decided by the person on the board${page ? `\n\n${page}\n(Show it again once you have recorded all the person said.)` : ""}`);
       }),
   );
 
@@ -1003,17 +1003,30 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     tracing.delete(dir);
     return `\n\n${done}`;
   };
-  /** Writes the result page, opens it where there is a screen, and says where it is. */
+  /** Projects whose page this process has opened in the person's browser, and those whose agent was told how to show it. */
+  const pageOpened = new Set<string>();
+  const pageShown = new Set<string>();
+  /**
+   * Writes the workbench page and says how it reaches the person. On a computer with a screen it is opened in the
+   * browser once, and later writes update the same file. Elsewhere (a cloud session) the agent shows it: as an
+   * artifact beside the chat, published again to the same artifact after each run so the open page updates.
+   */
   const resultPage = async (name: string, open: boolean | undefined): Promise<string> => {
         const dir = await dirOf(name);
         const r = await writeResultPage(dir, store.isMounted(name) ? path.basename(store.projectDir(name)) : name, !opts.connector || (await isChecked(dir)));
-        // On a person's own computer the page is put in front of them; a machine with no screen has nothing to open it.
-        let opened = false;
-        if (opts.connector && open !== false) {
+        const head = `${r.summary}\nWORKBENCH PAGE: ${r.path}`;
+        if (!opts.connector) return `${head}\nIt is a complete page: publish it as it is where you can publish pages, or give the person its path.`;
+        if (open !== false && !pageOpened.has(dir)) {
           const cmd = process.platform === "darwin" ? ["open", r.path] : process.platform === "win32" ? ["cmd", "/c", "start", "", r.path] : process.env.DISPLAY || process.env.WAYLAND_DISPLAY ? ["xdg-open", r.path] : undefined;
-          if (cmd) opened = (await run(cmd[0]!, cmd.slice(1), { timeoutMs: 10_000 })).exitCode === 0;
+          if (cmd && (await run(cmd[0]!, cmd.slice(1), { timeoutMs: 10_000 })).exitCode === 0) {
+            pageOpened.add(dir);
+            return `${head}\nIt has been opened in the person's browser. It updates there after each run when they reload it; there is nothing else to do to show it.`;
+          }
         }
-        return `${r.summary}\nResult page written to ${r.path}.${opened ? " It has been opened in the person's browser." : " It is a complete page: publish it as it is where you can publish pages, or give the person its path."}`;
+        if (pageOpened.has(dir)) return `${head}\nUpdated; it is open in the person's browser and shows this when they reload it.`;
+        if (pageShown.has(dir)) return `${head}\nSHOW IT AGAIN: publish this updated file, as it is, to the same artifact as before (pass its id and latest version), so the page the person has open updates in place. Where you sent the file instead, send it again.`;
+        pageShown.add(dir);
+        return `${head}\nSHOW IT TO THE PERSON NOW, beside the chat. It is a complete HTML page (${Math.round(r.bytes / 1024)} KB) written by Deployable from its record:\n- With a tool that publishes a page from a file (an artifact), publish this file as it is, titled "${r.title}".\n- Otherwise, with a tool that sends a file for the person to view, send this file to be shown (displayed, not as a download).\n- Otherwise give the person the path.\nDo not rewrite, restyle or summarise it. After each later run, publish the updated file to that same artifact (not a new one each time).`;
   };
 
   const signalShape = {
@@ -1091,7 +1104,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const list = await replaceRequirements(dir, requirements);
         const c = await requestCheck(dir, values);
         // The page exists from the first step, so the person can follow the work in it.
-        const shown = c.ok ? `\n\n${await resultPage(resolve(undefined), false)}\nShow it to the person now, before writing code: publish that file as it is with your tool for publishing pages (an artifact), not as an attachment and not rewritten. Publish the same file again after each verify, so one page fills in.\n\nFor the code (Zephyr): CMakeLists.txt, prj.conf, src/main.c in this folder. Pins by the board's names only: DT_ALIAS(led0) to led3, DT_ALIAS(sw0), sw1; analogue inputs ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0) and 1 (ain0, ain1, 0 to 3300 mV); PWM outputs PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0)) to pwm_led3. Print with printk. Keep time with absolute deadlines (K_TIMEOUT_ABS_MS) or a periodic timer. Then call verify with one or more checks for every requirement.${about}` : "";
+        const shown = c.ok ? `\n\n${await resultPage(resolve(undefined), undefined)}\nShow the page before writing code: the person reads the requirements there and says whether they are what they want.\n\nFor the code (Zephyr): CMakeLists.txt, prj.conf, src/main.c in this folder. Pins by the board's names only: DT_ALIAS(led0) to led3, DT_ALIAS(sw0), sw1; analogue inputs ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0) and 1 (ain0, ain1, 0 to 3300 mV); PWM outputs PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0)) to pwm_led3. Print with printk. Keep time with absolute deadlines (K_TIMEOUT_ABS_MS) or a periodic timer. Then call verify with one or more checks for every requirement.${about}` : "";
         return text(`${opened}${list.map((r) => `${r.id}: ${r.title} (from ${r.from ?? "nothing"})`).join("\n")}\n\n${c.message}${shown}`, !c.ok);
       }),
   );
@@ -1174,7 +1187,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // The person cannot open a path inside this machine: once the run passes, the file itself goes to them.
         const hand = built?.ok && sim.ok && !/^FAIL /m.test(sim.message) && (await insideProject(dir, "build/zephyr/zephyr.bin")) ? `\n\nFIRMWARE FOR THE PERSON: ${path.join(dir, "build", "zephyr", "zephyr.bin")}\nSend this file to the person as an attachment in your reply now, with your tool for sending files: a path on this machine is no use to them, and on a cloud machine the file is lost when the session ends. Tell them to save it and copy it onto the board's USB drive. If you have no way to send a file, say so plainly.` : "";
         const late = builtOrLate === "late" ? `\n\nBUILD for ${board}: still running (the first build for a board is slow). Call verify again with the same arguments for its result; it will be quick.` : "";
-        return text(`${sim.message}${findings}${undecided}${forBoard}${late}${learned}${hand}${traced}${page ? `\n\n${page}${traced ? "" : "\nPublish that file again as it is (the same page updates)."}` : ""}`, !sim.ok || Boolean(built && !built.ok));
+        return text(`${sim.message}${findings}${undecided}${forBoard}${late}${learned}${hand}${traced}${page ? `\n\n${page}${traced ? "\nThe trace's account is added to the page when result_page is called." : ""}` : ""}`, !sim.ok || Boolean(built && !built.ok));
       })),
   );
 
@@ -1211,14 +1224,14 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           const own = results.filter((c) => c.check.requirement === id);
           const pass = own.every((c) => c.pass);
           try {
-            await linkEvidence(dir, { requirement: id, evidence: ev.id, verdict: pass ? "pass" : "fail", note: own.map((c) => c.text).join("; "), actor: "agent", byCheck: true });
+            await linkEvidence(dir, { requirement: id, evidence: ev.id, verdict: pass ? "pass" : "fail", note: own.map((c) => c.text).join("; "), checks: own.map((c) => ({ text: c.text, pass: c.pass })), actor: "agent", byCheck: true });
             linked.push(`${id}: ${pass ? "pass" : "fail"}, decided by rule`);
           } catch (err) { linked.push(`${id}: not attached (${(err as Error).message})`); }
         }
         await writeSignals(dir, { evidence: ev.id, run, checks: results });
         const picture = timelineText(run);
         const page = opts.connector ? await resultPage(resolve(project), false).catch(() => "") : "";
-        return text((`${picture ? `TIMELINE (show this block to the person exactly as it is, in a code block):\n${picture}\n\n` : ""}${words}\n\n[Recorded as evidence ${ev.id}: ${where}]${linked.length ? `\n${linked.join("\n")}` : ""}`) + (page ? `\n\n${page}\nPublish that file again as it is.` : ""));
+        return text((`${picture ? `TIMELINE (show this block to the person exactly as it is, in a code block):\n${picture}\n\n` : ""}${words}\n\n[Recorded as evidence ${ev.id}: ${where}]${linked.length ? `\n${linked.join("\n")}` : ""}`) + (page ? `\n\n${page}` : ""));
       })),
   );
 
