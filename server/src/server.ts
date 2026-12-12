@@ -1171,8 +1171,10 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         }
         const page = sim.ok ? await resultPage(name, open) : "";
         const forBoard = built ? `\n\nBUILD for ${board}: ${built.ok ? "succeeded" : "FAILED"}\n${built.ok ? (/Artifacts:[\s\S]*/.exec(built.report)?.[0] ?? "").split("\n").filter((l) => !/Recorded as evidence/.test(l)).join("\n").trim() : `${built.report}\nThe program built for the simulated board, so look first at what differs: the simulated board declares pretend parts (led0 to led3, sw0, sw1, two analogue inputs under zephyr,user, pwm_led0 to pwm_led3) that this board may not. A part the board lacks is declared for it in boards/${board}.overlay, on a pin the person has agreed to; the simulated run is not changed by that file.`}` : "";
+        // The person cannot open a path inside this machine: once the run passes, the file itself goes to them.
+        const hand = built?.ok && sim.ok && !/^FAIL /m.test(sim.message) && (await insideProject(dir, "build/zephyr/zephyr.bin")) ? `\n\nFIRMWARE FOR THE PERSON: ${path.join(dir, "build", "zephyr", "zephyr.bin")}\nSend this file to the person as an attachment in your reply now, with your tool for sending files: a path on this machine is no use to them, and on a cloud machine the file is lost when the session ends. Tell them to save it and copy it onto the board's USB drive. If you have no way to send a file, say so plainly.` : "";
         const late = builtOrLate === "late" ? `\n\nBUILD for ${board}: still running (the first build for a board is slow). Call verify again with the same arguments for its result; it will be quick.` : "";
-        return text(`${sim.message}${findings}${undecided}${forBoard}${late}${learned}${traced}${page ? `\n\n${page}${traced ? "" : "\nPublish that file again as it is (the same page updates)."}` : ""}`, !sim.ok || Boolean(built && !built.ok));
+        return text(`${sim.message}${findings}${undecided}${forBoard}${late}${learned}${hand}${traced}${page ? `\n\n${page}${traced ? "" : "\nPublish that file again as it is (the same page updates)."}` : ""}`, !sim.ok || Boolean(built && !built.ok));
       })),
   );
 
