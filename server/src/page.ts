@@ -15,6 +15,7 @@ import { CANVAS_DIR, STEP_NAME, canvasState, readEvidenceOutput, readRequest, ty
 import { parseStated, refsOf, type Stated } from "./rules.js";
 import { readTarget } from "./target.js";
 import type { BoardPins, CheckResult, SignalRun } from "./signals.js";
+import { lineText } from "./signals.js";
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const reEsc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -89,7 +90,7 @@ export function benchData(s: SavedSignals, words: string): { s: number; x: Serie
   for (const n of pressed) x.push({ n, k: "btn", ...binary(run.inputs.filter((p) => p.name === n), run.seconds) });
   for (const n of [...new Set((run.analog ?? []).map((a) => a.name))].slice(0, 2)) x.push({ n, k: "ain", p: steps((run.analog ?? []).filter((a) => a.name === n).map((a) => [a.ms, a.mv] as [number, number]), 120) });
   const timed = run.lines.filter((l) => l.ms !== undefined);
-  return { s: run.seconds, x, l: timed.slice(0, 200).map((l) => [l.ms!, l.text.slice(0, 160)]), untimed: run.lines.length - timed.length };
+  return { s: run.seconds, x, l: timed.slice(0, 200).map((l) => [l.ms!, lineText(l).slice(0, 160)]), untimed: run.lines.length - timed.length };
 }
 
 // ── The code ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -159,7 +160,9 @@ function howShown(r: RequirementView, last: Link | undefined, ev: Evidence | und
   if (!last || !ev) return r.method === "manual" ? "Only you can check this, at the board. Tell Claude what you see." : "No run has shown this yet.";
   if (last.by === "user") return `You checked this at the board: ${last.verdict === "pass" ? "it works" : last.verdict === "fail" ? "it does not work" : "it could not be told"}${last.note ? ` (“${last.note}”)` : ""}.`;
   const by = last.by === "check" ? "Decided by a rule from the run's own figures" : "Decided by the agent's judgement, not by a rule";
-  return `Shown by ${ev.id}, ${STEP_NAME[ev.kind]} ${WHERE[ev.level]}. ${by}.${r.status === "stale" ? " The code has changed since, so it needs running again." : ""}`;
+  const step = STEP_NAME[ev.kind];
+  const what = ev.kind === "simulate" && ev.level === "simulated" ? "a simulated run on pretend pins, not on hardware" : `${/^[aeiou]/i.test(step) ? "an" : "a"} ${step} ${WHERE[ev.level]}`;
+  return `Shown by ${ev.id}, ${what}. ${by}.${r.status === "stale" ? " The code has changed since, so it needs running again." : ""}`;
 }
 
 // ── The page ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -170,7 +173,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   const reqs = state.requirements;
   const total = reqs.length;
   const { verified: passed, failing: failed, stale, open, inconclusive } = state.counts;
-  const lastOf = (r: RequirementView) => r.links.at(-1);
+  const lastOf = (r: RequirementView) => r.decided ?? r.links.at(-1);
   const seen = reqs.filter((r) => r.status === "verified" && lastOf(r)?.by === "user").length;
   const recorded = reqs.filter((r) => r.status === "verified" && r.level === "hardware" && lastOf(r)?.by !== "user").length;
   const onHardware = reqs.filter((r) => r.status === "verified" && r.level === "hardware").length;
@@ -243,7 +246,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   const outs = shown.filter((x) => x.k === "led" || x.k === "pwm").map((x) => `<div class="lane"><span class="tr" data-n="${esc(x.n)}"></span>${part(x)}</div>`).join("");
   const chip = boardBuild?.ok ? boardName! : "your program";
   const results = saved?.checks.length ? `<ul class="checks measured">${saved.checks.map((c) => `<li class="${c.pass ? "ok" : "bad"}">${esc(c.text.replace(/^(PASS|FAIL) /, ""))}</li>`).join("")}</ul>` : "";
-  const runNote = run?.kind === "measure" ? esc(run.summary) : saved ? `${saved.run.seconds} s of simulated time on Zephyr's native_sim board. Times are exact to 1 ms; nothing electrical is modelled.` : "";
+  const runNote = run?.kind === "measure" ? esc(run.summary) : saved ? `${saved.run.seconds} s of simulated time on Zephyr's native_sim board. Times are exact to 0.1 ms; nothing electrical is modelled.` : "";
   const bench = `<section class="band pcbband" aria-label="The bench"><div class="bench${data ? "" : " idle"}">
 <div class="board"><span class="silk">${esc(run?.level === "hardware" ? "recorded on the real board" : "native_sim · pretend pins")}</span>
 <div class="pcb${ins ? "" : " noin"}">${ins ? `<div class="col">${ins}</div>` : ""}<div class="mcu"><div class="chip"><b>${esc(chip)}</b><small>${data ? "simulated" : "waiting for a run"}</small></div></div>${outs ? `<div class="col">${outs}</div>` : `<div class="col"><p class="silk-note">${data ? "This run changed no pin." : "The run plays here once the code is written and verified."}</p></div>`}</div>${data ? "" : `<p class="silk-note">The run plays here once the code is written and verified.</p>`}
@@ -291,7 +294,7 @@ p{margin:0}
 .legend{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:14px;color:var(--mute)}.legend b{color:var(--ink)}
 .legend span::before{content:"";display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px;background:var(--line)}
 .legend .ok::before{background:var(--ok)}.legend .bad::before{background:var(--bad)}.legend .todo::before{background:var(--todo)}
-.rail{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px}
+.rail{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(var(--n,4),minmax(0,1fr));gap:6px}
 .rail li{border-top:3px solid var(--line);padding:7px 2px 0;display:grid;gap:0}
 .rail b{font-size:14px}.rail small{font-size:13px;color:var(--mute);line-height:1.35}
 .rail .done{border-color:var(--ok)}.rail .bad{border-color:var(--bad)}.rail .now{border-color:var(--acc)}.rail .wait b{color:var(--mute);font-weight:500}
@@ -372,8 +375,8 @@ blockquote{margin:0;padding:4px 0 4px 16px;border-left:4px solid var(--acc);font
 .log li:first-child{border-top:0}.log li.bad b{color:var(--bad)}.log li.ok b::before{content:"✓ ";color:var(--ok)}.log li.bad b::before{content:"✗ "}
 .log time{color:var(--mute);font-size:13px;white-space:nowrap}.log em{font-style:normal;font-size:12px;color:var(--todo);background:var(--todob);border-radius:999px;padding:0 7px}
 footer{color:var(--mute);font-size:13px;padding-block:0 32px}
-@media (max-width:900px){.bench{grid-template-columns:minmax(0,1fr)}}
-@media (max-width:540px){.pcb,.pcb.noin{grid-template-columns:minmax(0,1fr)}.col{grid-auto-flow:column;justify-content:center;grid-auto-columns:68px}.tr{display:none}.lane{min-height:0}.mcu{justify-self:center}.log li{grid-template-columns:3.2em minmax(0,1fr)}.log li>span,.log time{grid-column:2}}
+@media (max-width:900px){.bench{grid-template-columns:minmax(0,1fr)}.rail.six{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (max-width:540px){.rail{grid-template-columns:repeat(2,minmax(0,1fr))}.pcb,.pcb.noin{grid-template-columns:minmax(0,1fr)}.col{grid-auto-flow:column;justify-content:center;grid-auto-columns:68px}.tr{display:none}.lane{min-height:0}.mcu{justify-self:center}.log li{grid-template-columns:3.2em minmax(0,1fr)}.log li>span,.log time{grid-column:2}}
 @media (prefers-reduced-motion:reduce){.rail .now b::after{animation:none}}
 </style>
 </head>
@@ -382,7 +385,7 @@ footer{color:var(--mute);font-size:13px;padding-block:0 32px}
 <p class="kicker">${esc(projectName)} · firmware workbench</p>
 <div><h1>${esc(headline)}</h1>${where || extra ? `<p class="sub">${esc(where)}${extra ? ` <em>${esc(extra)}</em>` : ""}</p>` : ""}</div>
 ${tally.length ? `<div><div class="tally" role="img" aria-label="${esc(tally.map(([n, , w]) => `${n} ${w}`).join(", "))}">${tally.map(([n, c]) => `<i class="${c}" style="width:${((100 * n) / total).toFixed(2)}%"></i>`).join("")}</div><p class="legend">${tally.map(([n, c, w]) => `<span class="${c}"><b>${n}</b> ${w}</span>`).join("")}</p></div>` : ""}
-<ol class="rail">${stages.map((s) => `<li class="${s.state}"><b>${s.name}</b><small>${esc(s.note)}</small></li>`).join("")}</ol>
+<ol class="rail${stages.length > 4 ? " six" : ""}" style="--n:${stages.length}">${stages.map((s) => `<li class="${s.state}"><b>${s.name}</b><small>${esc(s.note)}</small></li>`).join("")}</ol>
 ${next ? `<p class="next"><b>Next</b> · ${esc(next)}</p>` : ""}
 </header>
 ${bench}

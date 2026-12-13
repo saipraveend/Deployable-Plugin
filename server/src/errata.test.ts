@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -90,5 +91,131 @@ describe("errata from a maker's server", () => {
     const other = await st.errata("nRF52840 nrf52840dk", ["UARTE0"]);
     expect(other).toMatchObject({ status: "no-source", errata: [] });
     expect(other.reason).toMatch(/no knowledge source for the maker of the nRF52840/);
+  });
+});
+
+describe("errata from a maker's server whose back end fails for a moment", () => {
+  let dir = "";
+  let mode = "";
+  const chip = { peripherals: ["USART1", "USART2", "GPIOA", "TIM2", "RCC"], clockController: "RCC" };
+  const board = "STM32G431RB stm32g4-nucleo-g431rb";
+  /** A bench with the failing server, and its own cache: nothing is carried from one test to the next. */
+  const bench = async (name: string) => {
+    await writeFile(path.join(dir, `${name}.json`), JSON.stringify({ sources: [{ id: "st", vendor: "STMicroelectronics", appliesTo: "^stm32", command: process.execPath, args: [path.resolve("tests/fixtures/trace-knowledge/fake-errata-mcp.mjs")], env: { FAKE_ERRATA_MODE_FILE: mode } }] }));
+    return Knowledge.load(path.join(dir, `${name}.json`), path.join(dir, `cache-${name}`));
+  };
+  const cached = async (name: string) => (await readdir(path.join(dir, `cache-${name}`)).catch(() => [] as string[])).length;
+
+  beforeAll(async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), "deployable-errata-down-"));
+    mode = path.join(dir, "mode");
+  });
+  afterAll(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  it("says the list is not known when the errata query answers with an error, keeps nothing, and answers once the source is back", async () => {
+    const st = await bench("query");
+    try {
+      await writeFile(mode, "errata-error");
+      const down = await st.errata(board, ["USART2"], { chip });
+      expect(down).toMatchObject({ status: "error", errata: [], cached: false });
+      expect(down.reason).toMatch(/could not be asked.*answered with an error \(503 Service Unavailable/);
+      expect(await cached("query")).toBe(0);
+      await writeFile(mode, "ok");
+      const back = await st.errata(board, ["USART2"], { chip });
+      expect(back).toMatchObject({ status: "ok", cached: false });
+      expect(back.errata.map((e) => e.peripheral)).toEqual(["USART"]);
+    } finally { await st.close(); }
+  });
+
+  it("does not take a failed look-up of the part number for a part the tool does not know", async () => {
+    for (const failing of ["series-error", "part-error"]) {
+      const st = await bench(failing);
+      try {
+        await writeFile(mode, failing);
+        const down = await st.errata(board, ["USART2"], { chip });
+        expect(down).toMatchObject({ status: "error", errata: [] });
+        expect(down.reason).toMatch(/answered with an error/);
+        expect(await cached(failing)).toBe(0);
+        // The part number is looked up again, not taken from the failed look-up.
+        await writeFile(mode, "ok");
+        expect(await st.errata(board, ["USART2"], { chip })).toMatchObject({ status: "ok", part: "STM32G431RB", cached: false, errata: [expect.objectContaining({ peripheral: "USART", source: "st · errata STM32G431RBT6" })] });
+      } finally { await st.close(); }
+    }
+  });
+
+  it("keeps a search whose errata could not be asked only until it can be asked again", async () => {
+    const st = await bench("search");
+    try {
+      await writeFile(mode, "errata-error");
+      const down = await st.search(board, "USART transmit", { chip });
+      expect(down.snippets.length).toBeGreaterThan(0);
+      expect(down.snippets.some((s) => /errata/.test(s.source))).toBe(false);
+      expect(down.errors.join(" ")).toMatch(/errata tool answered with an error/);
+      await writeFile(mode, "ok");
+      const back = await st.search(board, "USART transmit", { chip });
+      expect(back.cached).toBe(false);
+      expect(back.errors).toEqual([]);
+      expect(back.snippets.some((s) => /errata STM32G431RBT6/.test(s.source))).toBe(true);
+      expect((await st.search(board, "USART transmit", { chip })).cached).toBe(true);
+    } finally { await st.close(); }
+  });
+
+  it("keeps a search whose document search answered with an error only until it answers", async () => {
+    const st = await bench("docs");
+    try {
+      await writeFile(mode, "search-error");
+      const down = await st.search(board, "USART transmit", { chip });
+      expect(down.snippets.some((s) => /RM0440/.test(s.source))).toBe(false);
+      expect(down.errors.join(" ")).toMatch(/search tool answered with an error \(503 Service Unavailable/);
+      await writeFile(mode, "ok");
+      const back = await st.search(board, "USART transmit", { chip });
+      expect(back).toMatchObject({ cached: false, errors: [] });
+      expect(back.snippets.some((s) => /RM0440/.test(s.source))).toBe(true);
+    } finally { await st.close(); }
+  });
+
+  it("does not serve an answer kept before errors were told from answers: it may be a failure kept as \"none listed\"", async () => {
+    const st = await bench("old");
+    try {
+      await writeFile(mode, "ok");
+      // What an earlier version kept for a week when the errata query answered with an error.
+      const key = createHash("sha256").update(JSON.stringify(["errata-v1", board.toLowerCase(), ["st"], ["USART"]])).digest("hex").slice(0, 32);
+      await mkdir(path.join(dir, "cache-old"), { recursive: true });
+      await writeFile(path.join(dir, "cache-old", `${key}.json`), JSON.stringify({ at: Date.now(), result: { status: "ok", part: "STM32G431RB", peripherals: ["USART"], errata: [], cached: false } }));
+      const r = await st.errata(board, ["USART2"], { chip });
+      expect(r).toMatchObject({ status: "ok", cached: false });
+      expect(r.errata.map((e) => e.peripheral)).toEqual(["USART"]);
+    } finally { await st.close(); }
+  });
+
+  it("lets the set-up probe go on when the errata tool answers the part look-up with an error", async () => {
+    const st = await bench("probe");
+    try {
+      await writeFile(mode, "part-error");
+      const report = (await st.probe(board)).join("\n");
+      expect(report).toMatch(/exact part number for STM32G431RB: NOT LOOKED UP: st: the errata tool answered with an error \(503/);
+      expect(report).toMatch(/What the bench would give the model/);
+    } finally { await st.close(); }
+  });
+
+  it("says which source failed: a source that could not be reached is not the errata tool, which answered", async () => {
+    await writeFile(mode, "ok");
+    await writeFile(path.join(dir, "two.json"), JSON.stringify({ sources: [
+      { id: "st", vendor: "STMicroelectronics", appliesTo: "^stm32", command: process.execPath, args: [path.resolve("tests/fixtures/trace-knowledge/fake-errata-mcp.mjs")], env: { FAKE_ERRATA_MODE_FILE: mode } },
+      { id: "notes", vendor: "STMicroelectronics", appliesTo: "^stm32", command: path.join(dir, "no-such-server") },
+    ] }));
+    const two = await Knowledge.load(path.join(dir, "two.json"), path.join(dir, "cache-two"));
+    try {
+      const none = await two.errata(board, ["TIM2"], { chip });
+      expect(none).toMatchObject({ status: "error", errata: [], cached: false });
+      expect(none.reason).toMatch(/^The maker's errata tool lists none for these peripherals, but not every knowledge source for the STM32G431RB could be reached, and one that was not may list errata \(notes: /);
+      const some = await two.errata(board, ["USART2"], { chip });
+      expect(some).toMatchObject({ status: "ok", errata: [expect.objectContaining({ peripheral: "USART" })] });
+      expect(some.reason).toMatch(/^The list may be incomplete\. Not every knowledge source/);
+      expect(await readdir(path.join(dir, "cache-two")).catch(() => [])).toEqual([]);
+      // The errata tool's own failure is said to be that.
+      await writeFile(mode, "errata-error");
+      expect((await two.errata(board, ["TIM2"], { chip })).reason).toMatch(/^The maker's errata tool could not be asked \(.*st: the errata tool answered with an error/);
+    } finally { await two.close(); }
   });
 });

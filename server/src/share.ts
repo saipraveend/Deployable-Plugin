@@ -29,7 +29,7 @@ export function renderSharePage(title: string, state: CanvasState, madeAt: Date)
   const cards = state.requirements
     .map((r) => {
       const st = STATUS[r.status] ?? STATUS.open!;
-      const last = r.links.at(-1);
+      const last = r.decided ?? r.links.at(-1);
       const ev = last ? ledger.get(last.evidence) : undefined;
       const where = r.status === "verified" && r.level ? ` ${WHERE[r.level]}` : "";
       const how = last

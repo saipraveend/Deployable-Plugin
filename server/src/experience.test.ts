@@ -1,0 +1,270 @@
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { hostname, tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { afterAll, describe, expect, it } from "vitest";
+import { experienceStats, lessonScope, lessonsFor, noteLessonsShown, readLessons, recordRun, scoreShownLessons, withFileLock, type RunRecord } from "./experience.js";
+import { findExamples, recordExamples } from "./examples.js";
+import { readGraph, recordInGraph, tagLessons } from "./graph.js";
+
+const made: string[] = [];
+const fresh = async () => {
+  const d = await mkdtemp(path.join(tmpdir(), "dp-exp-"));
+  made.push(d);
+  return d;
+};
+afterAll(async () => { for (const d of made) await rm(d, { recursive: true, force: true }); });
+
+const run = (scope: string, learned: { signature: string; text: string }[], more: Partial<RunRecord> = {}): RunRecord => ({
+  scope, stopped: "built", fixes: learned.length, modelCalls: 0, inputTokens: 0, outputTokens: 0, shown: [], failures: learned.map((l) => l.signature), learned, ...more,
+});
+const lesson = (i: number) => ({ signature: `error: thing ${i} is not declared`, text: `Declare thing ${i} in the board's overlay before using it.` });
+const xp = (root: string, f: string) => path.join(root, ".experience", f);
+
+describe("lessons kept by several processes at once", () => {
+  it("keeps every lesson, run and graph update when four processes record at the same moment", async () => {
+    const root = await fresh();
+    const src = path.dirname(fileURLToPath(import.meta.url));
+    const work = await fresh();
+    await writeFile(path.join(work, "worker.ts"), `
+      import { recordRun } from ${JSON.stringify(path.join(src, "experience.ts"))};
+      import { recordInGraph } from ${JSON.stringify(path.join(src, "graph.ts"))};
+      import { recordExamples } from ${JSON.stringify(path.join(src, "examples.ts"))};
+      const [root, who] = process.argv.slice(2);
+      const go = Date.now() + 300;
+      while (Date.now() < go) { /* start together */ }
+      await Promise.all(Array.from({ length: 5 }, async (_, i) => {
+        const l = { signature: "error: " + who + "-" + i + " undeclared", text: "Lesson " + who + "-" + i + " says what to declare." };
+        await recordRun(root, { scope: "board_a", stopped: "built", fixes: 1, modelCalls: 0, inputTokens: 0, outputTokens: 0, shown: [], failures: [l.signature], learned: [l] });
+        await recordInGraph(root, { scope: "board_a", family: "STM32G4", kinds: ["ADC"], failures: [l.signature], learned: [l] });
+        const code = "#include <stdint.h>\\nvoid adc_start(void) { ADC1->CR |= 1u; while (!(ADC1->ISR & 1u)) {} }\\n/* " + who + "-" + i + " */\\n";
+        await recordExamples(root, "owner-key-0123456789abcdef", { family: "STM32G4", scope: "board_a", files: [{ path: "src/adc_" + who + "_" + i + ".c", content: code }] });
+      }));
+    `);
+    await build({ entryPoints: [path.join(work, "worker.ts")], bundle: true, platform: "node", format: "esm", outfile: path.join(work, "worker.mjs"), logLevel: "silent", external: ["serialport"] });
+    const codes = await Promise.all([0, 1, 2, 3].map((who) => new Promise<number | null>((done) => {
+      const p = spawn(process.execPath, [path.join(work, "worker.mjs"), root, String(who)], { stdio: "inherit" });
+      p.on("exit", done);
+    })));
+    expect(codes).toEqual([0, 0, 0, 0]);
+    expect((await readLessons(root)).length).toBe(20);
+    const runs = (await readFile(xp(root, "runs.jsonl"), "utf8")).split("\n").filter(Boolean);
+    expect(runs.map((l) => JSON.parse(l)).length).toBe(20);
+    expect((await readGraph(root)).runs).toBe(20);
+    expect((await findExamples(root, "owner-key-0123456789abcdef", { family: "STM32G4", kinds: ["ADC"], budget: 16_000 })).ids.length).toBe(1);
+    const library = (await readdir(path.join(root, ".experience", "examples"))).filter((n) => n.endsWith(".json"));
+    expect(JSON.parse(await readFile(path.join(root, ".experience", "examples", library[0]!), "utf8"))).toHaveLength(20);
+    // Nothing left behind: no lock, no temporary file.
+    expect((await readdir(path.join(root, ".experience"))).sort()).toEqual(["examples", "graph.json", "lessons.json", "runs.jsonl"]);
+    expect(await readdir(path.join(root, ".experience", "examples"))).toEqual(library);
+  });
+
+  it("a read-modify-write under the lock loses nothing, even when callers interleave", async () => {
+    const root = await fresh();
+    const file = path.join(root, "count.json");
+    await writeFile(file, "0");
+    await Promise.all(Array.from({ length: 12 }, () => withFileLock(file, async () => {
+      const n = Number(await readFile(file, "utf8"));
+      await new Promise((r) => setTimeout(r, 3));
+      await writeFile(file, String(n + 1));
+    })));
+    expect(await readFile(file, "utf8")).toBe("12");
+    expect(existsSync(`${file}.lock`)).toBe(false);
+  });
+
+  it("takes over a lock left by a process that is gone, and one too old to be live, but waits for a live one", async () => {
+    const root = await fresh();
+    const file = xp(root, "lessons.json");
+    await mkdir(path.dirname(file), { recursive: true });
+    // A process on this computer that has exited.
+    const dead = await new Promise<number>((done) => { const p = spawn(process.execPath, ["-e", ""]); p.on("exit", () => done(p.pid!)); });
+    await writeFile(`${file}.lock`, `${dead}\n${hostname()}\n${Date.now() - 5000}\nabc`);
+    const before = new Date(Date.now() - 5000);
+    await utimes(`${file}.lock`, before, before);
+    let t = Date.now();
+    await recordRun(root, run("b", [lesson(1)]));
+    expect(Date.now() - t).toBeLessThan(2000);
+    expect((await readLessons(root)).length).toBe(1);
+
+    // Another computer's lock (its process cannot be asked), not touched for a minute.
+    await writeFile(`${file}.lock`, `4242\nsome-other-host\n${Date.now() - 60_000}\ndef`);
+    const old = new Date(Date.now() - 60_000);
+    await utimes(`${file}.lock`, old, old);
+    t = Date.now();
+    await recordRun(root, run("b", [lesson(2)]));
+    expect(Date.now() - t).toBeLessThan(2000);
+    expect((await readLessons(root)).length).toBe(2);
+
+    // A live holder: this test process itself, as seen from the lock file. The record waits until it lets go.
+    await writeFile(`${file}.lock`, `${process.pid}\n${hostname()}\n${Date.now()}\nghi`);
+    let done = false;
+    const pending = recordRun(root, run("b", [lesson(3)])).then(() => { done = true; });
+    await new Promise((r) => setTimeout(r, 400));
+    expect(done).toBe(false);
+    expect((await readLessons(root)).length).toBe(2);
+    await rm(`${file}.lock`);
+    await pending;
+    expect((await readLessons(root)).length).toBe(3);
+  });
+});
+
+describe("damaged files cost only what is damaged", () => {
+  it("keeps a lessons file that does not parse aside instead of writing over it", async () => {
+    const root = await fresh();
+    await mkdir(path.join(root, ".experience"), { recursive: true });
+    const torn = `[{"id":"L1","scope":"b","signature":"error: x","text":"Declare x before use, always.","wins":3,"misses":0,"at":"2026-01-01T00:00:00Z"},{"id":"L2","sco`;
+    await writeFile(xp(root, "lessons.json"), torn);
+    expect(await readLessons(root)).toEqual([]);
+    await recordRun(root, run("b", [lesson(1)]));
+    const names = await readdir(path.join(root, ".experience"));
+    const aside = names.find((n) => n.startsWith("lessons.json.damaged"));
+    expect(aside).toBeDefined();
+    expect(await readFile(xp(root, aside!), "utf8")).toBe(torn);
+    expect((await readLessons(root)).map((l) => l.signature)).toEqual([lesson(1).signature]);
+  });
+
+  it("sets a damaged graph or code library aside instead of writing over it", async () => {
+    const root = await fresh();
+    await mkdir(path.join(root, ".experience"), { recursive: true });
+    await writeFile(xp(root, "graph.json"), `{"version":1,"runs":7,"models":{`);
+    await recordInGraph(root, { scope: "b", family: "STM32G4", kinds: [], failures: ["error: x"], learned: [] });
+    expect((await readdir(path.join(root, ".experience"))).some((n) => n.startsWith("graph.json.damaged"))).toBe(true);
+    expect((await readGraph(root)).runs).toBe(1);
+
+    const owner = "owner-key-0123456789abcdef";
+    const code = "void adc_start(void) { ADC1->CR |= 1u; while (!(ADC1->ISR & 1u)) {} } /* a module that drives the ADC */\n";
+    await recordExamples(root, owner, { family: "STM32G4", scope: "b", files: [{ path: "src/adc.c", content: code }] });
+    const dir = path.join(root, ".experience", "examples");
+    const [name] = await readdir(dir);
+    await writeFile(path.join(dir, name!), `[{"id":"x","code":"`);
+    await recordExamples(root, owner, { family: "STM32G4", scope: "b", files: [{ path: "src/adc2.c", content: code }] });
+    const names = await readdir(dir);
+    expect(names.some((n) => n.startsWith(`${name}.damaged`))).toBe(true);
+    expect(await readFile(path.join(dir, names.find((n) => n.startsWith(`${name}.damaged`))!), "utf8")).toBe(`[{"id":"x","code":"`);
+  });
+
+  it("drops a malformed lesson but keeps the others", async () => {
+    const root = await fresh();
+    await mkdir(path.join(root, ".experience"), { recursive: true });
+    const good = { id: "L1", scope: "b", signature: "error: x", text: "Declare x before use, always.", wins: 2, misses: 0, at: "2026-01-01T00:00:00Z" };
+    await writeFile(xp(root, "lessons.json"), JSON.stringify([good, { id: "L2", scope: "b" }, null]));
+    expect(await lessonsFor(root, "b")).toEqual([good]);
+  });
+
+  it("counts the runs around a torn line in runs.jsonl, and says one line was damaged", async () => {
+    const root = await fresh();
+    await mkdir(path.join(root, ".experience"), { recursive: true });
+    const line = (stopped: string, fixes: number) => JSON.stringify({ at: "2026-01-01T00:00:00Z", scope: "b", stopped, fixes, modelCalls: 1, inputTokens: 10, outputTokens: 5, shown: [], failures: [], learned: 0 });
+    await writeFile(xp(root, "runs.jsonl"), `${line("verified", 0)}\n{"at":"2026-01-01T00:00:00Z","scope":"b","stopp\n${line("failing", 2)}\n`);
+    const s = await experienceStats(root);
+    expect(s).toMatchObject({ runs: 2, checked: 2, firstTimeRight: 0.5, damaged: 1 });
+  });
+
+  it("starts the next record on its own line after a torn last line", async () => {
+    const root = await fresh();
+    await mkdir(path.join(root, ".experience"), { recursive: true });
+    await writeFile(xp(root, "runs.jsonl"), `{"at":"2026-01-01T00:00:00Z","scope":"b","stopped":"verified","fixes":0,"modelCalls":1,"inputTokens":10,"outputTokens":5,"shown":[],"failures":[],"learned":0}\n{"at":"2026-01-01T00:00:00Z","sco`);
+    await recordRun(root, run("b", [], { stopped: "verified", fixes: 0 }));
+    const s = await experienceStats(root);
+    expect(s).toMatchObject({ runs: 2, checked: 2, firstTimeRight: 1, damaged: 1 });
+  });
+});
+
+describe("the experience files stay bounded", () => {
+  it("moves a full runs.jsonl to runs.1.jsonl, and the figures still count both", async () => {
+    const root = await fresh();
+    await mkdir(path.join(root, ".experience"), { recursive: true });
+    const one = JSON.stringify({ at: "2026-01-01T00:00:00Z", scope: "b", stopped: "verified", fixes: 0, modelCalls: 1, inputTokens: 10, outputTokens: 5, shown: [], failures: [], learned: 0, pad: "x".repeat(900) });
+    const n = Math.ceil((4 * 1024 * 1024) / one.length) + 1;
+    await writeFile(xp(root, "runs.jsonl"), `${one}\n`.repeat(n));
+    await recordRun(root, run("b", [], { stopped: "failing", fixes: 1 }));
+    expect(existsSync(xp(root, "runs.1.jsonl"))).toBe(true);
+    expect((await readFile(xp(root, "runs.jsonl"), "utf8")).split("\n").filter(Boolean)).toHaveLength(1);
+    const s = await experienceStats(root);
+    expect(s.runs).toBe(n + 1);
+    expect(s.recent).toMatchObject({ runs: 5, checked: 5, firstTimeRight: 0.8 });
+  });
+
+  it("does not keep a fix pair too large to be a fix", async () => {
+    const root = await fresh();
+    const files = Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`src/f${i}.c`, "x".repeat(20_000)]));
+    const small = { signature: "error: y", failure: "error: y", before: { "prj.conf": "" }, after: { "prj.conf": "CONFIG_Y=y\n" } };
+    await recordRun(root, run("b", [], { fixPairs: [{ signature: "error: x", failure: "error: x", before: files, after: files }, small] }));
+    const kept = (await readFile(xp(root, "fixes.jsonl"), "utf8")).split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    expect(kept.map((p) => p.signature)).toEqual(["error: y"]);
+  });
+
+  it("forgets where a retired lesson applied", async () => {
+    const root = await fresh();
+    const r = await recordRun(root, run("b", [lesson(1)]));
+    await tagLessons(root, r.ids, "STM32G4", ["ADC"]);
+    expect(Object.keys((await readGraph(root)).lessonTags)).toEqual(r.ids);
+    // Shown twice and the failure happened anyway: retired.
+    await recordRun(root, run("b", [], { shown: r.ids, failures: [lesson(1).signature] }));
+    await recordRun(root, run("b", [], { shown: r.ids, failures: [lesson(1).signature] }));
+    expect(await readLessons(root)).toEqual([]);
+    const r2 = await recordRun(root, run("b", [lesson(2)]));
+    await tagLessons(root, r2.ids, "STM32G4", ["ADC"]);
+    expect(Object.keys((await readGraph(root)).lessonTags)).toEqual(r2.ids);
+  });
+});
+
+describe("lessons in the lean flow (plan and verify)", () => {
+  it("keeps a board's qualifiers in its scope, so variants and CPUs are not merged", () => {
+    expect(lessonScope("mps2/an385")).not.toBe(lessonScope("mps2/an521/cpu0"));
+    expect(lessonScope("nrf5340dk/nrf5340/cpuapp")).toBe("nrf5340dk_nrf5340_cpuapp");
+    expect(lessonScope("nrf5340dk/nrf5340/cpunet")).toBe("nrf5340dk_nrf5340_cpunet");
+    expect(lessonScope("esp32_devkitc/esp32/procpu")).not.toBe(lessonScope("esp32_devkitc/esp32/appcpu"));
+    // A board with one chip and no variant keeps the name it was always kept under.
+    expect(lessonScope("nucleo_g431rb")).toBe("nucleo_g431rb");
+    expect(lessonScope(" nucleo_g431rb ")).toBe("nucleo_g431rb");
+    // The revision does not change which settings apply.
+    expect(lessonScope("nrf5340dk@0.11.0/nrf5340/cpuapp")).toBe("nrf5340dk_nrf5340_cpuapp");
+  });
+
+  it("debits a lesson plan showed when the board build fails the same way, once per showing, and retires it", async () => {
+    const root = await fresh();
+    const dir = await fresh();
+    const scope = lessonScope("mps2/an385");
+    const sig = lesson(1).signature;
+    await recordRun(root, run(scope, [lesson(1)]));
+    let shown = await lessonsFor(root, scope, 3);
+    expect(shown).toHaveLength(1);
+    await noteLessonsShown(dir, scope, shown.map((l) => l.id));
+
+    // A build that succeeds says nothing against it; a failure of another kind neither; nor one for another board.
+    expect(await scoreShownLessons(root, dir, scope, { ok: true })).toEqual({ penalised: 0 });
+    expect(await scoreShownLessons(root, dir, scope, { ok: false, signature: "error: something else" })).toEqual({ penalised: 0 });
+    expect(await scoreShownLessons(root, dir, lessonScope("mps2/an521/cpu0"), { ok: false, signature: sig })).toEqual({ penalised: 0 });
+    expect((await readLessons(root))[0]!.misses).toBe(0);
+
+    // The failure it was meant to prevent: debited, once however often the build fails again.
+    expect(await scoreShownLessons(root, dir, scope, { ok: false, signature: sig })).toEqual({ penalised: 1 });
+    expect(await scoreShownLessons(root, dir, scope, { ok: false, signature: sig })).toEqual({ penalised: 0 });
+    expect((await readLessons(root))[0]!.misses).toBe(1);
+    expect(await lessonsFor(root, scope, 3)).toEqual([]);
+
+    // Fixed the same way again: reinforced and shown again, then debited again on the next project, and retired.
+    await recordRun(root, run(scope, [lesson(1)]));
+    await recordRun(root, run(scope, [lesson(1)]));
+    shown = await lessonsFor(root, scope, 3);
+    expect(shown).toHaveLength(1);
+    await noteLessonsShown(dir, scope, shown.map((l) => l.id));
+    expect(await scoreShownLessons(root, dir, scope, { ok: false, signature: sig })).toEqual({ penalised: 1 });
+    await noteLessonsShown(dir, scope, shown.map((l) => l.id));
+    expect(await scoreShownLessons(root, dir, scope, { ok: false, signature: sig })).toEqual({ penalised: 1 });
+    expect(await readLessons(root)).toEqual([]);
+  });
+
+  it("forgets what was shown when plan shows nothing", async () => {
+    const root = await fresh();
+    const dir = await fresh();
+    const r = await recordRun(root, run("b", [lesson(1)]));
+    await noteLessonsShown(dir, "b", r.ids);
+    await noteLessonsShown(dir, "b", []);
+    expect(await scoreShownLessons(root, dir, "b", { ok: false, signature: lesson(1).signature })).toEqual({ penalised: 0 });
+  });
+});

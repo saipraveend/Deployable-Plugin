@@ -26,6 +26,7 @@ import os from "node:os";
 import path from "node:path";
 import { run } from "./exec.js";
 import type { FieldInfo } from "./device.js";
+import type { Stimulated } from "./tracestimulus.js";
 
 /** A peripheral as the tracer needs it: a subset of what parseSvd gives. */
 export interface TracePeripheral {
@@ -114,7 +115,10 @@ export interface TraceReport {
    * than the register, or into its middle, changes only those bytes.
    */
   written: Record<string, { writes: number; last: number; first: number; final?: number }>;
-  /** Device interrupts the firmware enabled in the interrupt controller, by number. */
+  /**
+   * Device interrupts enabled in the interrupt controller at the end of the run, by number: set in its set-enable
+   * registers and not cleared again in its clear-enable registers.
+   */
   irqsEnabled: number[];
   /** Addresses in a peripheral's range that the SVD names no register at. */
   unnamed: { address: number; op: "read" | "write"; pc: number }[];
@@ -122,8 +126,15 @@ export interface TraceReport {
   stuck?: { name: string; address: number; pc: number; reads: number; value: number };
   /** Status bits preset to "ready" because nothing in the run would set them (see readyBits). */
   presetReady: string[];
-  /** Enabled device interrupts whose vector is still the default handler (see defaultedInterrupts). */
+  /** Enabled device interrupts whose vector is still the default handler (see interruptHandlers). */
   irqsDefaulted?: number[];
+  /** Enabled device interrupts whose handler the image does not show either way, and why (see interruptHandlers): never a finding. */
+  irqsUnjudged?: { irq: number; reason: string }[];
+  /**
+   * True for a Zephyr image, whose vectors all lead to one routine (_isr_wrapper) that calls the handler listed in
+   * its table (_sw_isr_table): `irqsDefaulted` and `irqsUnjudged` were then judged from that table.
+   */
+  zephyrIrqTable?: true;
   /** Bits taken to clear by themselves so that a wait on them ends (see traceFirmware): assumptions, each named. */
   assumedSelfClearing?: string[];
   /**
@@ -220,6 +231,16 @@ const atWait = (w: EndedWait, pc: number) => Math.abs(pc - w.pc) <= WAIT_SPAN;
 export const firmwareWrites = (read: Pick<TraceReport, "written">): number => Object.values(read.written).reduce((n, w) => n + w.writes, 0);
 
 /**
+ * The line a hook of the tracer's puts in the log just before it writes a register itself. The emulator logs that
+ * write as the processor's, at the instruction whose read ran the hook, so nothing else tells it from a write of
+ * the firmware's own: a flag cleared right after the loop that waited for it is written a few bytes further on.
+ */
+const HOOK_MARK = /\bDEPLOYABLE-ASSUMED (0x[0-9A-Fa-f]+)\b/;
+/** Python, in a hook: log the mark for the register at `address`, then make the write. A mark that cannot be logged makes no write. */
+const hookWrite = (address: string, value: string) => `(Logger.Log(LogLevel.Info, 'DEPLOYABLE-ASSUMED ${address}'), self.WriteDoubleWord(${address}, ${value}))`;
+const HOOK_IMPORT = "from Antmicro.Renode.Logging import Logger, LogLevel; ";
+
+/**
  * The emulator hook that ends a wait. It keeps nothing between calls: the bit changed last time is read back
  * from the register, and the next one in the mask is changed instead. Reads made anywhere else are left alone,
  * so the last bit changed, the one that ended the wait, stays as hardware would have left it.
@@ -232,9 +253,15 @@ export function endedWaitHook(w: EndedWait): string {
     const single: number[] = [];
     for (let k = 0; k < 32; k++) if ((w.mask >>> k) & 1) single.push((w.base ^ (1 << k)) >>> 0);
     const list = [...single, ...w.also].map(hex).join(", ");
-    return `sysbus AddWatchpointHook ${a} DoubleWord Read "c = [${list}]; v = int(self.ReadDoubleWord(${a})); i = c.index(v) if v in c else -1; (abs(int(cpu.PC.RawValue) - ${hex(w.pc)}) <= ${WAIT_SPAN}) and self.WriteDoubleWord(${a}, c[(i + 1) % len(c)])"`;
+    return `sysbus AddWatchpointHook ${a} DoubleWord Read "${HOOK_IMPORT}c = [${list}]; v = int(self.ReadDoubleWord(${a})); i = c.index(v) if v in c else -1; (abs(int(cpu.PC.RawValue) - ${hex(w.pc)}) <= ${WAIT_SPAN}) and ${hookWrite(a, "c[(i + 1) % len(c)]")}"`;
   }
-  return `sysbus AddWatchpointHook ${a} DoubleWord Read "v = int(self.ReadDoubleWord(${a})); d = (v ^ ${b}) & ${m}; h = (${m} & ~((d << 1) - 1)) if d else ${m}; h = h or ${m}; (abs(int(cpu.PC.RawValue) - ${hex(w.pc)}) <= ${WAIT_SPAN}) and self.WriteDoubleWord(${a}, (v & ${hex(~w.mask >>> 0)}) | ((${b} ^ (h & -h)) & ${m}))"`;
+  return `sysbus AddWatchpointHook ${a} DoubleWord Read "${HOOK_IMPORT}v = int(self.ReadDoubleWord(${a})); d = (v ^ ${b}) & ${m}; h = (${m} & ~((d << 1) - 1)) if d else ${m}; h = h or ${m}; (abs(int(cpu.PC.RawValue) - ${hex(w.pc)}) <= ${WAIT_SPAN}) and ${hookWrite(a, `(v & ${hex(~w.mask >>> 0)}) | ((${b} ^ (h & -h)) & ${m})`)}"`;
+}
+
+/** The emulator hook that clears bits taken to clear by themselves, just before each read of their register. */
+export function selfClearingHook(c: SelfClearing): string {
+  const a = hex(c.address);
+  return `sysbus AddWatchpointHook ${a} DoubleWord Read "${HOOK_IMPORT}v = int(self.ReadDoubleWord(${a})); (v & ${hex(c.mask)}) and ${hookWrite(a, `v & ${hex(~c.mask >>> 0)}`)}"`;
 }
 
 /**
@@ -409,10 +436,13 @@ export interface ImageMemory { flash: Region; ram: Region }
 const up = (n: number, to: number) => Math.ceil(n / to) * to;
 const down = (n: number, to: number) => Math.floor(n / to) * to;
 
+/** The loadable segments of an image, from `readelf -lW` output: where each runs (vaddr), where it is stored (paddr), and its sizes. */
+const loadSegments = (programHeaders: string) => [...programHeaders.matchAll(/^\s*LOAD\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)\s+([RWE ]+?)\s+0x/gim)]
+  .map((m) => ({ vaddr: Number(m[1]), paddr: Number(m[2]), filesz: Number(m[3]), memsz: Number(m[4]), flags: m[5]!.replace(/\s/g, "") }));
+
 /** Reads `readelf -lW` output and the image's initial stack pointer. Undefined when the image has no loadable part. */
 export function imageMemory(programHeaders: string, initialSp: number): ImageMemory | undefined {
-  const loads = [...programHeaders.matchAll(/^\s*LOAD\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)\s+([RWE ]+?)\s+0x/gim)]
-    .map((m) => ({ vaddr: Number(m[1]), paddr: Number(m[2]), filesz: Number(m[3]), memsz: Number(m[4]), flags: m[5]!.replace(/\s/g, "") }));
+  const loads = loadSegments(programHeaders);
   const stored = loads.filter((l) => l.filesz > 0);
   if (!stored.length) return undefined;
   const flash = { start: down(Math.min(...stored.map((l) => l.paddr)), 0x1000), end: up(Math.max(...stored.map((l) => l.paddr + l.filesz)), 0x1000) };
@@ -445,6 +475,8 @@ const NVIC_BASE = 0xE000_E000;
 /**
  * Reads the emulator's access log into a report.
  * @param limit the most events to list; the counts and final values still cover every access
+ * @param clearing the bits taken to clear by themselves in this run, and `waits` the waits taken to end: a write
+ *   the hook of one of them marks (see HOOK_MARK) is the tracer's, and is not counted as the firmware's
  * @param stimuli the address of the word each stimulus of the run was written to, in order: with any, the report
  *   says what was done before and after each
  */
@@ -467,7 +499,13 @@ export function readTrace(log: string, regions: Region[], registers: TraceRegist
   let marked = 0;
   let was: number | undefined;
   let phaseLast: TraceEvent | undefined;
+  // The tracer's own writes, made by its hooks (see HOOK_MARK): the next access logged after the hook's mark, when
+  // it is a write to the register the mark names and a hook was set on that register.
+  const hooked = new Set([...clearing.map((c) => c.address), ...waits.map((w) => w.address)].map((a) => a - (a % 4)));
+  let hookAt: number | undefined;
   for (const line of log.split("\n")) {
+    const hook = line.includes("[cpu:") ? null : HOOK_MARK.exec(line);
+    if (hook) { const a = Number(hook[1]) - (Number(hook[1]) % 4); hookAt = hooked.has(a) ? a : undefined; continue; }
     if (stimuli.length && !line.includes("[cpu:")) {
       const mark = STIMULUS_MARK.exec(line);
       if (mark) { marked = Number(mark[1]); was = undefined; continue; }
@@ -497,9 +535,11 @@ export function readTrace(log: string, regions: Region[], registers: TraceRegist
     const address = base + Number(offset);
     const v = Number(value) >>> 0;
     if (where === "nvic") {
-      // Interrupt set-enable registers: one bit per device interrupt, 32 to a register, from offset 0x100.
-      const n = (address - NVIC_BASE - 0x100) / 4;
-      if (op === "Write" && Number.isInteger(n) && n >= 0 && n < 16) for (let b = 0; b < 32; b++) if ((v >>> b) & 1) irqs.add(n * 32 + b);
+      // Interrupt set-enable registers from offset 0x100, clear-enable registers from 0x180: one bit per device
+      // interrupt, 32 to a register, a written 1 enabling or disabling it. What is enabled at the end is reported.
+      const set = (address - NVIC_BASE - 0x100) / 4, clear = (address - NVIC_BASE - 0x180) / 4;
+      const bank = (n: number) => Number.isInteger(n) && n >= 0 && n < 16;
+      if (op === "Write" && (bank(set) || bank(clear))) for (let b = 0; b < 32; b++) if ((v >>> b) & 1) { if (bank(set)) irqs.add(set * 32 + b); else irqs.delete(clear * 32 + b); }
       continue;
     }
     const reg = byAddress.get(address) ?? byAddress.get(address - (address % 4));
@@ -522,17 +562,12 @@ export function readTrace(log: string, regions: Region[], registers: TraceRegist
       waiting.at.set(event.pc, seen);
       if (seen >= (waiting.at.get(waiting.pc) ?? 0)) waiting.pc = event.pc;
     } else waiting = event.op === "read" ? { address, value: v, reads: 1, pc: event.pc, name, at: new Map([[event.pc, 1]]) } : undefined;
-    // The tracer's own write, clearing a bit taken to clear by itself: it follows a read of the same register
-    // that showed the bit set, and clears exactly that. Kept in the list, marked, and not counted as the firmware's.
-    const own = clearing.find((c) => c.address === address);
-    // The tracer's own write that ends a wait: made from the loop that reads, which itself writes nothing there.
-    if (event.op === "write" && waits.some((w) => w.address === address && atWait(w, event.pc))) {
-      event.assumed = true;
-      last = event;
-      if (events.length < limit) events.push(event);
-      continue;
-    }
-    if (own && event.op === "write" && last && last.op === "read" && last.address === address && (last.value & own.mask) !== 0 && v === ((last.value & ~own.mask) >>> 0)) {
+    // The tracer's own write, clearing a bit taken to clear by itself or ending a wait: kept in the list, marked,
+    // and not counted as the firmware's. Only the write the hook's mark names is: a write the firmware makes at
+    // the same place (a flag cleared right after the loop that waited for it) is the firmware's.
+    const ownWrite = hookAt !== undefined && event.op === "write" && address - (address % 4) === hookAt;
+    hookAt = undefined;
+    if (ownWrite) {
       event.assumed = true;
       last = event;
       if (events.length < limit) events.push(event);
@@ -663,7 +698,7 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = { run
         ...regions.map((_, i) => `sysbus LogPeripheralAccess sysbus.periph${i} true`),
         "sysbus LogPeripheralAccess sysbus.nvic true",
         // A bit taken to clear by itself (see below) is cleared just before each read of its register.
-        ...clearing.map((c) => `sysbus AddWatchpointHook ${hex(c.address)} DoubleWord Read "v = self.ReadDoubleWord(${hex(c.address)}); (v & ${hex(c.mask)}) and self.WriteDoubleWord(${hex(c.address)}, v & ${hex(~c.mask >>> 0)})"`),
+        ...clearing.map(selfClearingHook),
         ...waits.map(endedWaitHook),
         `logFile @${log} true`,
         // Each stimulus: run up to it, mark the log, and write the field's bits only, the rest of the word kept.
@@ -781,8 +816,12 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = { run
     // the run was stopped first, by the limit on its log.
     const given = stimuli.map((s, i) => ({ name: s.name, value: s.value, afterMs: s.afterMs, ...(applied?.[i] ? { applied: true, ...(applied[i]!.was !== undefined ? { was: applied[i]!.was!, changed: (((applied[i]!.was! ^ applied[i]!.held) & s.mask) >>> 0) !== 0 } : {}), held: applied[i]!.held } : { applied: false, reason: read.logCut ? "the trace was cut short before it (the firmware made more register accesses than are read)" : "the emulator's log does not show the write" }) }));
     const sources = await sourceLines(req.firmware, tools, [...(read.phases ?? []).flatMap((p) => [...p.events.map((e) => e.pc), ...Object.values(p.writes).flat().map((w) => w.pc)]), ...read.events.map((e) => e.pc), ...read.unnamed.map((u) => u.pc), ...(read.stuck ? [read.stuck.pc] : []), ...waits.map((w) => w.pc)]);
+    // Whether the interrupts it left enabled have a handler: from the vectors, and for an image that calls its
+    // handlers through a table of its own (Zephyr), from that table, found by the image's own symbols.
+    const symbols = read.irqsEnabled.length ? await tools.run("arm-none-eabi-readelf", ["-sW", req.firmware], { timeoutMs: 30_000, keepBytes: 64 * 1024 * 1024 }) : undefined;
+    const handlers = interruptHandlers(first, read.irqsEnabled, symbols && !symbols.spawnError && symbols.exitCode === 0 && !symbols.truncated ? { symbols: imageSymbols(symbols.output), programHeaders: headers.output } : undefined);
     const names = clearing.map((c) => { const reg = registers.find((r) => r.address === c.address); const bits = reg?.fields.filter((f) => f.offset !== undefined && f.width === 1 && ((c.mask >>> f.offset) & 1)).map((f) => f.name) ?? []; return `${reg ? `${reg.peripheral}.${reg.register}` : hex(c.address)}${bits.length ? `.${bits.join("/")}` : ` bits ${hex(c.mask)}`}`; });
-    return { ran: true, seconds, runs, ...read, ...(stimuli.length ? { stimuli: given, instructionsPerMs: STIMULUS_MIPS * 1000 } : {}), ...(names.length ? { assumedSelfClearing: names } : {}), ...(waits.length ? { assumedWaits: waits.map((w) => { const reg = registers.find((r) => r.address === w.address); return { name: reg ? `${reg.peripheral}.${reg.register}` : hex(w.address), pc: w.pc }; }) } : {}), ...(Object.keys(sources).length ? { sources } : {}), presetReady: ready.filter((b) => inRegion(b.address)).map((b) => b.name), irqsDefaulted: defaultedInterrupts(first, read.irqsEnabled) };
+    return { ran: true, seconds, runs, ...read, ...(stimuli.length ? { stimuli: given, instructionsPerMs: STIMULUS_MIPS * 1000 } : {}), ...(names.length ? { assumedSelfClearing: names } : {}), ...(waits.length ? { assumedWaits: waits.map((w) => { const reg = registers.find((r) => r.address === w.address); return { name: reg ? `${reg.peripheral}.${reg.register}` : hex(w.address), pc: w.pc }; }) } : {}), ...(Object.keys(sources).length ? { sources } : {}), presetReady: ready.filter((b) => inRegion(b.address)).map((b) => b.name), irqsDefaulted: handlers.defaulted, ...(handlers.unjudged ? { irqsUnjudged: handlers.unjudged } : {}), ...(handlers.zephyr ? { zephyrIrqTable: true as const } : {}) };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -848,7 +887,8 @@ export async function sourceLines(firmware: string, tools: TraceTools, pcs: numb
  * - a peripheral's registers accessed before its clock gate was opened (the access does nothing on the chip);
  * - an access inside a peripheral's range where the SVD names no register;
  * - a write to a register every field of which is read-only;
- * - a device interrupt enabled in the interrupt controller while its vector is still the default handler.
+ * - a device interrupt enabled in the interrupt controller while its vector is still the default handler (for a
+ *   Zephyr image: while its entry in the image's table of handlers is still z_irq_spurious; see interruptHandlers).
  * `events` must be the complete list for the order checks to hold: a truncated trace is said to be so.
  */
 export function judgeTrace(report: TraceReport, registers: TraceRegister[], gates: TraceGate[], irqNames: Record<number, string> = {}, defaulted: number[] = []): TraceJudgement {
@@ -895,7 +935,11 @@ export function judgeTrace(report: TraceReport, registers: TraceRegister[], gate
     current.set(e.name!, e.value);
   }
 
-  for (const n of defaulted) findings.push(`Interrupt ${n}${irqNames[n] ? ` (${irqNames[n]})` : ""} is enabled in the interrupt controller, but its entry in the vector table is still the default handler: the first such interrupt stops the firmware.`);
+  const irq = (n: number) => `Interrupt ${n}${irqNames[n] ? ` (${irqNames[n]})` : ""}`;
+  for (const n of defaulted) findings.push(report.zephyrIrqTable
+    ? `${irq(n)} is enabled in the interrupt controller, but no handler is connected to it: it still goes to Zephyr's handler for unconnected interrupts (z_irq_spurious), so the first such interrupt stops the firmware with a fatal error.`
+    : `${irq(n)} is enabled in the interrupt controller, but its entry in the vector table is still the default handler: the first such interrupt stops the firmware.`);
+  for (const u of report.irqsUnjudged ?? []) notDecided.push(`${irq(u.irq)} is enabled in the interrupt controller. Whether a handler is connected to it was not decided: ${u.reason}.`);
 
   if (report.stuck) notDecided.push(`The firmware waits on ${report.stuck.name} (${report.stuck.reads} reads ${at(report.stuck.pc)}, always ${hex(report.stuck.value)}) for something hardware would change. No hardware is modelled, so the run could not go past that wait: what the firmware does after it was not traced.`);
   if (report.assumedSelfClearing?.length) notDecided.push(`The firmware waited on ${report.assumedSelfClearing.join(", ")} after setting ${report.assumedSelfClearing.length === 1 ? "it" : "them"}: taken to be ${report.assumedSelfClearing.length === 1 ? "a bit" : "bits"} that hardware clears when the action is done, so the trace could go on. That the hardware does so is an assumption of this run, not something it shows.`);
@@ -975,9 +1019,143 @@ export function consoleText(report: Pick<TraceReport, "events" | "sources">): st
   return text.replace(/\r\n?/g, "\n").slice(0, CONSOLE_CHARS);
 }
 
+/** A symbol of the image, as `readelf -sW` lists it. */
+export interface ImageSymbol { name: string; value: number; size: number; type: string }
+
+/** The symbols an image defines, from `readelf -sW` output. */
+export function imageSymbols(text: string): ImageSymbol[] {
+  const out: ImageSymbol[] = [];
+  for (const m of text.matchAll(/^\s*\d+:\s+([0-9a-f]+)\s+(0x[0-9a-f]+|\d+)\s+(\w+)\s+\w+\s+\w+\s+(\w+)\s+(\S+)\s*$/gim)) {
+    if (m[4] !== "UND") out.push({ name: m[5]!, value: Number.parseInt(m[1]!, 16) >>> 0, size: Number(m[2]), type: m[3]! });
+  }
+  return out;
+}
+
+/**
+ * Where the bytes an image keeps at `address` are in its flat binary (objcopy -O binary: from its lowest stored
+ * address on), and whether they are copied to where they run (into RAM, where the program may change them).
+ */
+function flatPlace(programHeaders: string, address: number, length: number): { offset: number; copied: boolean } | undefined {
+  const stored = loadSegments(programHeaders).filter((l) => l.filesz > 0);
+  if (!stored.length) return undefined;
+  const base = Math.min(...stored.map((l) => l.paddr));
+  const seg = stored.find((l) => address >= l.vaddr && address + length <= l.vaddr + l.filesz);
+  return seg ? { offset: seg.paddr + (address - seg.vaddr) - base, copied: seg.vaddr !== seg.paddr } : undefined;
+}
+
+/**
+ * A register field's name as a trace's report keys it, "PERIPHERAL.REGISTER.FIELD" in capitals, from the ways a
+ * caller may write it: "GPIOA->MODER.MODE5", "gpioa.moder.mode5", with spaces. An interrupt asked about ("IRQ
+ * EXTI15_10", "irq 40") keeps that form, with one space. The report keys a field asked about by this spelling of
+ * the name asked, also where the chip's description spells the field another way (MODER5 for MODE5).
+ */
+export function canonicalField(name: string): string {
+  const irq = /^\s*IRQ\s+(\S+)\s*$/i.exec(name);
+  return irq ? `IRQ ${irq[1]}` : name.replace(/\s+/g, "").replace(/->/g, ".").toUpperCase();
+}
+
+/** How many findings a short answer lists, and how long each may be. */
+const LEAN_FINDINGS = 12;
+const LEAN_CHARS = 400;
+
+/**
+ * A run's stimuli, what the firmware's writes gave each field asked about before the first and after each, and
+ * the findings, as short text for an answer that cannot carry the whole report. Empty when there is none of these.
+ * @param asked the fields asked about, in any spelling canonicalField reads; interrupts in the list are passed over
+ */
+export function leanStimulated(report: Partial<Pick<TraceJudgement, "findings">> & { stimulated?: Stimulated }, asked: string[]): string {
+  const out: string[] = [];
+  const s = report.stimulated;
+  if (s) {
+    out.push(`Stimuli, each written into its register by the tracer itself, not by a pin (an interrupt the input would raise does not fire, and no timing is modelled${s.instructionsPerMs ? `: ${s.instructionsPerMs} instructions were counted as 1 ms` : ""}):`);
+    s.steps.forEach((st, i) => out.push(`${i + 1}. ${st.field} = ${st.value}: ${st.applied
+      ? `written${st.changed === false ? ", but the field already held that value, so there was nothing to answer" : ""}; the firmware read its register ${st.reads} time${st.reads === 1 ? "" : "s"} in the ${st.ms} ms after it${st.readsBefore !== undefined ? ` and ${st.readsBefore} in the stretch before` : ""}.`
+      : `not written: ${st.reason ?? "no reason given"}.`}`));
+    const stretch = (n: number) => (n === 0 ? "before the first stimulus" : `after stimulus ${n}`);
+    const fields = [...new Set(asked.filter((a) => !/^\s*IRQ\s/i.test(a)).map(canonicalField))];
+    // A run given no stimulus (one could not be placed, or the image was not run) keeps no stretches: an empty one
+    // would read as "not written" for a field the firmware did write. A run cut short before its first keeps one.
+    const split = s.cut || s.steps.some((st) => st.applied);
+    if (fields.length && !split) out.push("No stimulus was made, so the firmware's writes are not split into stretches before and after one.");
+    if (fields.length && split) out.push("What the firmware's own writes gave each field asked about (value, how often, where first):");
+    for (const f of split ? fields.slice(0, 30) : []) {
+      const w = s.writes[f];
+      if (!w) { out.push(`${f}: not a field of the chip's description, so not followed.`); continue; }
+      const parts = w.stretches.map((st, n) => `${stretch(n)}: ${st.values.length ? st.values.slice(0, 6).map((v) => `${v.value} (${v.times}x${v.at ? ` at ${v.at}` : ""})`).join(", ") : "not written"}${st.more || st.values.length > 6 ? ", and other values" : ""}`);
+      out.push(`${f}${w.kind ? ` (${w.kind})` : ""}: ${parts.join("; ")}.`);
+    }
+    if (s.cut) out.push("The run's log was cut short: what is shown of the last stretch is only its beginning.");
+  }
+  const findings = report.findings ?? [];
+  if (findings.length) out.push(`Findings, certain from the run:\n${findings.slice(0, LEAN_FINDINGS).map((f) => `- ${f.length > LEAN_CHARS ? `${f.slice(0, LEAN_CHARS)}…` : f}`).join("\n")}${findings.length > LEAN_FINDINGS ? `\n(and ${findings.length - LEAN_FINDINGS} more)` : ""}`);
+  return out.join("\n");
+}
+
+/**
+ * Which enabled device interrupts still have no handler, as far as the image shows.
+ *
+ * Most images point an interrupt's vector at its handler, and every interrupt nobody handles at one default routine:
+ * see defaultedInterrupts. A Zephyr image does not: every device vector leads to one routine (_isr_wrapper), which
+ * calls the handler its table lists for the interrupt (_sw_isr_table: an argument and a handler per interrupt), and
+ * an interrupt nothing was connected to is listed with z_irq_spurious, which stops the firmware with a fatal error.
+ * Its shared vector is therefore no default handler, and each interrupt is judged from its entry in that table.
+ * What cannot be read from the image is reported as not judged, never as a fault.
+ * @param image the firmware as a flat binary, starting with its vector table
+ * @param elf the image's symbols and program headers (`readelf -lW`); without them only the vectors are looked at
+ */
+export function interruptHandlers(image: Uint8Array, enabled: number[], elf?: { symbols: ImageSymbol[]; programHeaders: string }): { defaulted: number[]; unjudged?: { irq: number; reason: string }[]; zephyr?: true } {
+  const find = (...names: string[]) => elf?.symbols.find((s) => names.includes(s.name));
+  const wrapper = find("_isr_wrapper"), table = find("_sw_isr_table");
+  if (!elf || (!wrapper && !table)) return { defaulted: defaultedInterrupts(image, enabled) };
+  const view = new DataView(image.buffer, image.byteOffset, image.byteLength);
+  const word = (offset: number) => (offset >= 0 && offset + 4 <= view.byteLength ? view.getUint32(offset, true) : undefined);
+  // Code addresses carry the Thumb bit: compared without it.
+  const code = (a: number) => (a & ~1) >>> 0;
+  // The device vectors: Zephyr's own table of them where the image names it, else after the 16 of the core.
+  const vectors = find("_irq_vector_table");
+  const vectorsAt = vectors && vectors.size >= 4 ? flatPlace(elf.programHeaders, vectors.value, vectors.size) : undefined;
+  const vector = (irq: number) => (vectorsAt ? (irq * 4 < vectors!.size ? word(vectorsAt.offset + irq * 4) : undefined) : word((16 + irq) * 4));
+  const spurious = find("z_irq_spurious", "_irq_spurious");
+  // The table as the image stores it. Every handler in it must be a routine of the image: anything else means it
+  // was not found where it was looked for, and nothing is concluded from it.
+  let handlers: number[] | undefined;
+  let why = "the image's table of interrupt handlers (_sw_isr_table) could not be read";
+  const place = table && table.size >= 8 ? flatPlace(elf.programHeaders, table.value, table.size) : undefined;
+  if (!table) why = "the image routes its interrupts through _isr_wrapper but has no _sw_isr_table to read the handler from";
+  else if (place && place.offset + table.size <= view.byteLength) {
+    // Routines only: a file's or a section's symbol is at 0, which a table read in the wrong place may well hold.
+    const routines = new Set(elf.symbols.filter((s) => (s.type === "FUNC" || s.type === "NOTYPE") && s.value !== 0).map((s) => code(s.value)));
+    const list = Array.from({ length: Math.floor(table.size / 8) }, (_, i) => code(view.getUint32(place.offset + i * 8 + 4, true)));
+    if (list.every((h) => routines.has(h))) handlers = list;
+  }
+  // A table the image copies into RAM, or an image that can connect handlers while it runs, may hold another
+  // handler by the time the interrupt comes: what it starts with is then no verdict.
+  const changes = find("arch_irq_connect_dynamic", "z_isr_install")
+    ? "this image can connect handlers while it runs (dynamic interrupts)"
+    : place?.copied ? "the image copies that table into RAM at start-up, where the program can change it" : undefined;
+  const defaulted: number[] = [];
+  const unjudged: { irq: number; reason: string }[] = [];
+  for (const irq of enabled) {
+    const v = vector(irq);
+    if (v === undefined) { unjudged.push({ irq, reason: "its vector is outside the image's vector table" }); continue; }
+    if (v === 0 || (spurious && code(v) === code(spurious.value))) { defaulted.push(irq); continue; }
+    // A vector of its own (a direct interrupt): its handler is that routine.
+    if (!wrapper || code(v) !== code(wrapper.value)) continue;
+    const h = handlers?.[irq];
+    if (!handlers) unjudged.push({ irq, reason: why });
+    else if (h === undefined) unjudged.push({ irq, reason: "the image's table of interrupt handlers (_sw_isr_table) has no entry for it" });
+    else if (!spurious) unjudged.push({ irq, reason: "the image has no z_irq_spurious to tell an unconnected entry of _sw_isr_table by" });
+    else if (h !== code(spurious.value)) continue;
+    else if (changes) unjudged.push({ irq, reason: `its entry in _sw_isr_table is z_irq_spurious as the image starts, and ${changes}, which the trace does not show` });
+    else defaulted.push(irq);
+  }
+  return { defaulted, ...(unjudged.length ? { unjudged } : {}), zephyr: true };
+}
+
 /**
  * Device interrupts whose vector is the default handler, among those enabled. The default handler is the address
- * most device vectors share (a start-up file points every interrupt nobody handles at one routine).
+ * most device vectors share (a start-up file points every interrupt nobody handles at one routine). Not for a
+ * Zephyr image, whose vectors all share one routine that is no default handler: see interruptHandlers.
  * @param image the firmware as a flat binary, starting with its vector table
  */
 export function defaultedInterrupts(image: Uint8Array, enabled: number[]): number[] {

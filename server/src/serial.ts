@@ -1,5 +1,7 @@
-import { createReadStream, createWriteStream } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { closeSync, constants, openSync, writeSync } from "node:fs";
+import { readdir, realpath } from "node:fs/promises";
+import path from "node:path";
+import { isatty, ReadStream } from "node:tty";
 import { run } from "./exec.js";
 
 /**
@@ -14,6 +16,8 @@ export interface PortInfo {
   vendorId?: string;
   productId?: string;
   serialNumber?: string;
+  /** The name the system gives the device where it has one (Linux's /dev/serial/by-id), which usually names its maker and model. */
+  label?: string;
 }
 
 export interface CaptureOptions {
@@ -21,8 +25,15 @@ export interface CaptureOptions {
   baud: number;
   seconds: number;
   send?: string;
+  /**
+   * How long after the port opens the text is sent. Opening a port resets many boards, so text sent at once goes to
+   * a board that is still starting. Default 1000 ms, or half the capture when that is shorter.
+   */
+  sendAfterMs?: number;
   signal?: AbortSignal;
 }
+
+const sendDelay = (opts: CaptureOptions) => Math.max(0, Math.min(opts.sendAfterMs ?? 1000, opts.seconds * 1000 / 2));
 
 const WINDOWS_PORT = /^COM\d{1,3}$/i;
 const POSIX_PORT = /^\/dev\/[A-Za-z0-9._\/-]{1,120}$/;
@@ -54,8 +65,14 @@ export async function listSerialPorts(): Promise<PortInfo[]> {
     return r.output.trim().split(",").map((p) => p.trim()).filter((p) => WINDOWS_PORT.test(p)).map((p) => ({ path: p }));
   }
   const names = await readdir("/dev").catch(() => [] as string[]);
-  const wanted = process.platform === "darwin" ? /^cu\.(usb|SLAB|wch)/i : /^tty(ACM|USB)\d+$/;
-  return names.filter((n) => wanted.test(n)).sort().map((n) => ({ path: `/dev/${n}` }));
+  const wanted = process.platform === "darwin" ? /^cu\.(usb|SLAB|wch)/i : /^tty(ACM|USB|AMA)\d+$/;
+  // Linux names each USB serial device by its maker, model and serial number here: what tells two boards apart.
+  const labels = new Map<string, string>();
+  for (const id of await readdir("/dev/serial/by-id").catch(() => [] as string[])) {
+    const target = await realpath(path.join("/dev/serial/by-id", id)).catch(() => undefined);
+    if (target) labels.set(target, id);
+  }
+  return names.filter((n) => wanted.test(n)).sort().map((n) => ({ path: `/dev/${n}`, ...(labels.has(`/dev/${n}`) ? { label: labels.get(`/dev/${n}`)! } : {}) }));
 }
 
 async function captureWithLibrary(lib: any, opts: CaptureOptions): Promise<string> {
@@ -83,7 +100,7 @@ async function captureWithLibrary(lib: any, opts: CaptureOptions): Promise<strin
     port.on("error", (e: Error) => finish(e));
     port.open((e: Error | null) => {
       if (e) return finish(new Error(`Could not open ${opts.port}: ${e.message}`));
-      if (opts.send) port.write(opts.send);
+      if (opts.send) setTimeout(() => { if (!done) port.write(opts.send); }, sendDelay(opts));
     });
   });
 }
@@ -93,13 +110,14 @@ async function captureWithPowerShell(opts: CaptureOptions): Promise<string> {
   const script = [
     `$p = New-Object System.IO.Ports.SerialPort '${opts.port}',${opts.baud},'None',8,'One'`,
     "$p.ReadTimeout = 200; $p.DtrEnable = $true; $p.Open()",
-    "if ($env:DEPLOYABLE_SERIAL_SEND) { $p.Write($env:DEPLOYABLE_SERIAL_SEND) }",
+    `$send = (Get-Date).AddMilliseconds(${Math.round(sendDelay(opts))}); $sent = -not $env:DEPLOYABLE_SERIAL_SEND`,
     `$end = (Get-Date).AddMilliseconds(${Math.round(opts.seconds * 1000)})`,
-    "while ((Get-Date) -lt $end) { try { $s = $p.ReadExisting(); if ($s) { [Console]::Out.Write($s) } } catch {} ; Start-Sleep -Milliseconds 40 }",
+    "while ((Get-Date) -lt $end) { if (-not $sent -and (Get-Date) -ge $send) { $p.Write($env:DEPLOYABLE_SERIAL_SEND); $sent = $true }; try { $s = $p.ReadExisting(); if ($s) { [Console]::Out.Write($s) } } catch {} ; Start-Sleep -Milliseconds 40 }",
     "$p.Close()",
   ].join("; ");
   const r = await run("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], {
     timeoutMs: opts.seconds * 1000 + 15_000,
+    keepBytes: MAX_CAPTURE,
     signal: opts.signal,
     env: { ...process.env, DEPLOYABLE_SERIAL_SEND: opts.send ?? "" },
   });
@@ -108,38 +126,61 @@ async function captureWithPowerShell(opts: CaptureOptions): Promise<string> {
   return r.output;
 }
 
-/** Linux and macOS: put the line in raw mode with stty, then read the device file. */
+/**
+ * Linux and macOS: put the line in raw mode with stty, then read it the way a terminal is read. Read through the
+ * file functions (fs streams), a quiet port holds one of the four threads every file operation of this process
+ * shares until a byte arrives, and stopping the capture does not free it: four quiet captures stopped every file
+ * operation of the server. Opened without blocking, the port is read with no thread held, and closing it ends the read.
+ */
 async function captureWithStty(opts: CaptureOptions): Promise<string> {
   const flag = process.platform === "darwin" ? "-f" : "-F";
-  const mode = await run("stty", [flag, opts.port, String(opts.baud), "raw", "-echo"], { timeoutMs: 8000 });
+  // clocal: the port opens and reads without waiting for a modem line that a board's USB serial never raises.
+  const mode = await run("stty", [flag, opts.port, String(opts.baud), "raw", "-echo", "clocal"], { timeoutMs: 8000 });
   if (mode.spawnError || mode.exitCode !== 0) throw new Error(`Could not open ${opts.port}: ${(mode.spawnError ?? mode.output).trim() || "stty failed"}`);
+  const open = (flags: number) => openSync(opts.port, flags | constants.O_NOCTTY | constants.O_NONBLOCK);
+  let fd: number;
+  try { fd = open(constants.O_RDONLY); } catch (err) { throw new Error(`Could not open ${opts.port}: ${(err as Error).message}`); }
+  if (!isatty(fd)) { closeSync(fd); throw new Error(`${opts.port} is not a serial port.`); }
+  let stream: ReadStream;
+  try { stream = new ReadStream(fd); } catch (err) { closeSync(fd); throw new Error(`Could not read ${opts.port}: ${(err as Error).message}`); }
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
-    const stream = createReadStream(opts.port);
     let done = false;
+    let sendTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (err?: Error) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      clearTimeout(sendTimer);
+      opts.signal?.removeEventListener("abort", stop);
       stream.destroy();
       if (err) reject(new Error(`Could not read ${opts.port}: ${err.message}`));
       else resolve(Buffer.concat(chunks).toString("utf8"));
     };
-    const timer = setTimeout(() => finish(), opts.seconds * 1000);
-    opts.signal?.addEventListener("abort", () => finish(), { once: true });
-    stream.on("data", (d) => {
-      chunks.push(d as Buffer);
-      size += (d as Buffer).length;
+    const stop = () => finish();
+    const timer = setTimeout(stop, opts.seconds * 1000);
+    if (opts.signal?.aborted) return finish();
+    opts.signal?.addEventListener("abort", stop, { once: true });
+    stream.on("data", (d: Buffer) => {
+      chunks.push(d);
+      size += d.length;
       if (size > MAX_CAPTURE) finish();
     });
     stream.on("error", (e) => finish(e));
-    stream.on("open", () => {
-      if (!opts.send) return;
-      const w = createWriteStream(opts.port, { flags: "w" });
-      w.on("error", () => {});
-      w.end(opts.send);
-    });
+    if (opts.send) {
+      // Written without blocking too, a piece at a time as the port takes it, until the capture ends.
+      let rest = Buffer.from(opts.send, "utf8");
+      const write = () => {
+        if (done || !rest.length) return;
+        try {
+          const w = open(constants.O_WRONLY);
+          try { rest = rest.subarray(writeSync(w, rest)); } catch (err) { if ((err as NodeJS.ErrnoException).code !== "EAGAIN") rest = Buffer.alloc(0); } finally { closeSync(w); }
+        } catch { rest = Buffer.alloc(0); }
+        if (rest.length) sendTimer = setTimeout(write, 20);
+      };
+      sendTimer = setTimeout(write, sendDelay(opts));
+    }
   });
 }
 

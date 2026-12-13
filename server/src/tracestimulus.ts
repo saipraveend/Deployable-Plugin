@@ -15,14 +15,14 @@
  *
  * Everything is looked up in the chip's SVD as the register map gives it; no name is known here.
  */
-import { MAX_STIMULI, STIMULUS_GAP_MS, peripheralRegions, type TraceRegister, type TraceReport, type TraceStimulus } from "./trace.js";
+import { MAX_STIMULI, STIMULUS_GAP_MS, canonicalField, peripheralRegions, type TraceRegister, type TraceReport, type TraceStimulus } from "./trace.js";
 import { fieldOf } from "./tracefields.js";
 
 /** A stimulus as a caller states it. */
 export interface StimulusAsked { field: string; value: number; afterMs?: number }
 
 const mask = (width: number) => (width >= 32 ? 0xFFFF_FFFF : ((1 << width) - 1) >>> 0);
-const key = (ref: string) => ref.replace(/\s+/g, "").replace(/->/g, ".").toUpperCase();
+const key = canonicalField;
 
 /**
  * The stimuli as the tracer needs them, or what is wrong with them: a name the SVD does not have, a value the

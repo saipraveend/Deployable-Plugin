@@ -36,6 +36,19 @@ export interface BoardPack {
   clocks?: string[];
   /** Emulators that can run this pack, and how. `tested` is false where the mapping has not been confirmed by a run. */
   emulators: { qemu?: { machine: string }; renode?: { platform: string; uart: string; tested: boolean } };
+  /** Bare-metal packs: what the application calls on, for the short brief (leanBrief). */
+  api?: {
+    /** The user LED, as board.h describes it. */
+    led: string;
+    /** Interrupt handlers the board package defines itself: the application must not. */
+    owned: string[];
+    /** A device handler the application could define, to show the names. */
+    example: string;
+    /** The vendor's CMSIS device header, where the pack fetches the vendor's headers. */
+    cmsisHeader?: string;
+    /** The debug-probe tools "make flash" tries. */
+    flashTools?: string[];
+  };
 }
 
 const BOARD_H = (chip: string, clock: string, led: string) => `#ifndef BOARD_H
@@ -70,6 +83,32 @@ void     board_idle(void);        /* sleep until the next interrupt; time spent 
 uint32_t board_cpu_load_permille(void); /* time outside board_idle() over the last second, 0..1000, cycle-accurate */
 
 void     app_tick(void);          /* optional: define it to run code every 1 ms in the tick interrupt; it is called from the first tick after board_init() */
+
+/* Interrupt masking for data shared with an interrupt handler, the same on every pack and needing no vendor header:
+ *     uint32_t m = board_irq_save(); ... ; board_irq_restore(m);
+ * puts the mask back as it was, so it is also right where interrupts were already off. board_irq_enable(n) enables
+ * device interrupt n (its position in bsp/startup.c's vector table) in the NVIC. In unit tests built on the build
+ * computer (HOST_TEST) there are no interrupts, and they do nothing. */
+#if defined(__arm__) && !defined(HOST_TEST)
+static inline uint32_t board_irq_save(void)
+{
+    uint32_t m;
+    __asm__ volatile ("mrs %0, primask\\n\\tcpsid i" : "=r" (m) :: "memory");
+    return m;
+}
+static inline void board_irq_restore(uint32_t m)
+{
+    __asm__ volatile ("msr primask, %0" :: "r" (m) : "memory");
+}
+static inline void board_irq_enable(uint32_t n)
+{
+    *(volatile uint32_t *)(0xE000E100u + 4u * (n / 32u)) = 1u << (n % 32u);    /* NVIC_ISER */
+}
+#else
+static inline uint32_t board_irq_save(void)      { return 0u; }
+static inline void board_irq_restore(uint32_t m) { (void)m; }
+static inline void board_irq_enable(uint32_t n)  { (void)n; }
+#endif
 
 #endif
 `;
@@ -322,7 +361,8 @@ static uint32_t apb_clock(uint32_t ppre)
 /** Start-up code: the vector table, memory initialisation, then main(). `irqs` names device interrupt handlers by number. */
 const STARTUP_C = (irqs: Record<number, string> = {}) => {
   const count = Math.max(-1, ...Object.keys(irqs).map(Number)) + 1;
-  const device = Array.from({ length: count }, (_, i) => `    ${irqs[i] ?? "Default_Handler"},`).join("\n");
+  // Each device entry carries its interrupt number: the number NVIC calls take.
+  const device = Array.from({ length: count }, (_, i) => `    ${`${irqs[i] ?? "Default_Handler"},`.padEnd(36)}/* ${i} */`).join("\n");
   // Every device handler is weak: the application defines only those it uses, by their usual names.
   const decls = Object.values(irqs).map((n) => `void ${n}(void) __attribute__((weak, alias("Default_Handler")));`).join("\n");
   return `#include <stdint.h>
@@ -566,11 +606,23 @@ const STM32F100XB_IRQS: Record<number, string> = {
   54: "TIM6_DAC_IRQHandler", 55: "TIM7_IRQHandler",
 };
 
-/** LM3S6965 device interrupts, by position, as Zephyr's device tree for the chip gives them (dts/arm/ti/lm3s6965.dtsi). */
+/**
+ * LM3S6965 device interrupts, by position: every interrupt the chip's datasheet assigns (0 to 43, Hibernation last).
+ * TI's own start-up code points every slot at one default handler, so the names are TI's interrupt names from
+ * StellarisWare's inc/hw_ints.h without the INT_ (INT_TIMER0A: TIMER0A_IRQHandler). The positions Zephyr's device tree
+ * also gives (dts/arm/ti/lm3s6965.dtsi: GPIO A-G, UART0-2, Ethernet) agree. 27, 32, 34 and 39-41 are for peripherals
+ * this part does not have (a third comparator, GPIO port H, SSI1, CAN) and stay on the default handler.
+ */
 const LM3S6965_IRQS: Record<number, string> = {
   0: "GPIOA_IRQHandler", 1: "GPIOB_IRQHandler", 2: "GPIOC_IRQHandler", 3: "GPIOD_IRQHandler", 4: "GPIOE_IRQHandler",
-  5: "UART0_IRQHandler", 6: "UART1_IRQHandler", 30: "GPIOF_IRQHandler", 31: "GPIOG_IRQHandler", 33: "UART2_IRQHandler",
-  42: "ETH_IRQHandler",
+  5: "UART0_IRQHandler", 6: "UART1_IRQHandler", 7: "SSI0_IRQHandler", 8: "I2C0_IRQHandler", 9: "PWM0_FAULT_IRQHandler",
+  10: "PWM0_0_IRQHandler", 11: "PWM0_1_IRQHandler", 12: "PWM0_2_IRQHandler", 13: "QEI0_IRQHandler",
+  14: "ADC0SS0_IRQHandler", 15: "ADC0SS1_IRQHandler", 16: "ADC0SS2_IRQHandler", 17: "ADC0SS3_IRQHandler",
+  18: "WATCHDOG_IRQHandler", 19: "TIMER0A_IRQHandler", 20: "TIMER0B_IRQHandler", 21: "TIMER1A_IRQHandler",
+  22: "TIMER1B_IRQHandler", 23: "TIMER2A_IRQHandler", 24: "TIMER2B_IRQHandler", 25: "COMP0_IRQHandler",
+  26: "COMP1_IRQHandler", 28: "SYSCTL_IRQHandler", 29: "FLASH_IRQHandler", 30: "GPIOF_IRQHandler", 31: "GPIOG_IRQHandler",
+  33: "UART2_IRQHandler", 35: "TIMER3A_IRQHandler", 36: "TIMER3B_IRQHandler", 37: "I2C1_IRQHandler", 38: "QEI1_IRQHandler",
+  42: "ETH_IRQHandler", 43: "HIBERNATE_IRQHandler",
 };
 
 /** nRF51 device interrupts, by position, with the handler names of Nordic's nRF51 start-up code (nrfx MDK). */
@@ -624,17 +676,21 @@ export const SOFTWARE_ARITHMETIC = "__aeabi_u?[il]divmod|__aeabi_u?idiv|__u?divm
 export const CONSOLE_USE = "(^|[^A-Za-z0-9_])(v?f?printf|f?puts|f?putc|putchar|f?getc|getchar|v?f?scanf|fgets|fwrite|fread|perror|uart_write|uart_getc)[[:space:]]*[()]";
 
 const MAKEFILE = (chip: string, cpu: string, cmsis?: Cmsis, flash: string[] = []) => `# Builds every .c file in src/ and bsp/ into firmware.elf for the ${chip}.
+# Written for GNU make 3.81 and later (3.81 is the make macOS has).
 .DEFAULT_GOAL := all
 CC      = arm-none-eabi-gcc
 CFLAGS  = ${cpu} -mthumb -Os -g -Wall -Wextra${/-mfpu/.test(cpu) ? " -Wdouble-promotion" : ""} -Werror=implicit-function-declaration -Werror=int-conversion -ffunction-sections -fdata-sections -Ibsp -Isrc -Ibuild/gen
 LDFLAGS = -nostartfiles --specs=nano.specs -Wl,--gc-sections -T bsp/link.ld
 SRCS    = $(wildcard src/*.c) $(wildcard bsp/*.c)
+# A "#" for use inside $(...): make before 4.3 takes a bare one there for the start of a comment.
+HASH   := \\#
 
 # The small C library leaves floating point out of printf and scanf, so "%.2f" would print nothing.
-# It is linked in (about 10 KB) only when the code formats or reads floating-point numbers.
-# A conversion as it is written in a format string ("%f", "%6.2f", "%lf", "%g"), followed by something that is not
-# a letter: a percent sign in ordinary text ("100% full", "0% and 100%") is not one.
-ifneq ($(shell grep -lsE '%[-+#0]*[0-9*]*(\\.[0-9*]+)?[lL]?[fFeEgG]([^A-Za-z]|$$)' src/*.c),)
+# It is linked in (20 to 30 KB of flash) only when the code formats or reads floating-point numbers.
+# A conversion as it is written in a format string ("%f", "%6.2f", "% .1f", "%lf", "%g"), in a .c file or in a format
+# kept in a header, followed by something that is not a letter: a percent sign in ordinary text ("100% full",
+# "0% and 100%") is not one.
+ifneq ($(shell grep -lsE '%[-+ $(HASH)0]*[0-9*]*(\\.[0-9*]+)?[lL]?[fFeEgG]([^A-Za-z]|$$)' src/*.c src/*.h),)
 LDFLAGS += -u _printf_float -u _scanf_float
 endif
 
@@ -734,10 +790,18 @@ firmware.elf: $(NEED_CMSIS) $(NEED_DSP) $(GEN) $(SRCS) $(wildcard src/*.h) bsp/b
 TESTS   = $(wildcard tests/test_*.c)
 HOSTCC ?= gcc
 HOSTFLAGS = -std=c11 -g -O1 -Wall -Wextra -fno-sanitize-recover=all -DHOST_TEST -Isrc -Itests -Ibuild/gen -Ibsp
+# A test that runs on is stopped after TEST_SECONDS: by GNU timeout where there is one (macOS has it only from
+# Homebrew's coreutils, as gtimeout), else by perl's alarm, which outlives the exec into the test. With neither,
+# the test runs without a limit rather than being reported as failing.
+TEST_SECONDS ?= 20
+TEST_LIMIT = $(shell if command -v timeout >/dev/null 2>&1; then echo "timeout $(TEST_SECONDS)"; elif command -v gtimeout >/dev/null 2>&1; then echo "gtimeout $(TEST_SECONDS)"; elif command -v perl >/dev/null 2>&1; then echo "perl -e 'alarm shift; exec @ARGV or exit 127' $(TEST_SECONDS)"; fi)
 # One run of a test. On some build computers the memory checker cannot start: it then prints DEADLYSIGNAL over and
 # over with no report, whatever the test does. That is the computer, not the code, so it is told apart here (254)
 # from a test that fails: a real fault prints the line once, followed by a report.
-RUNTEST = { ASAN_OPTIONS=detect_leaks=0 timeout 20 ./build/tests/$$n 2>&1; echo "@@rc $$?"; } | awk '/^@@rc /{rc=$$2; next} /^AddressSanitizer:DEADLYSIGNAL/{d++; if(!real && d>=3){rc=254; exit} held=held $$0 "\\n"; next} /ERROR: AddressSanitizer/{real=1} {printf "%s", held; held=""; print} END{exit rc+0}'
+# The exit status comes last, as "@@rc N". A test whose output does not end in a line end leaves it at the end of
+# its last line, so it is looked for there and not only at the start of a line; with no status at all the run counts
+# as failed (99).
+RUNTEST = { ASAN_OPTIONS=detect_leaks=0 $(TEST_LIMIT) ./build/tests/$$n 2>&1; echo "@@rc $$?"; } | awk 'match($$0, /@@rc [0-9]+$$/){if(RSTART>1){printf "%s", held; held=""; print substr($$0, 1, RSTART-1)} rc=substr($$0, RSTART+5)+0; seen=1; next} /^AddressSanitizer:DEADLYSIGNAL/{d++; if(!real && d>=3){rc=254; seen=1; exit} held=held $$0 "\\n"; next} /ERROR: AddressSanitizer/{real=1} {printf "%s", held; held=""; print} END{exit (seen ? rc : 99)}'
 
 test: $(NEED_CMSIS) $(GEN)
 \t@[ -n "$(TESTS)" ] || { echo "No unit tests: add tests/test_NAME.c"; exit 1; }
@@ -745,9 +809,10 @@ test: $(NEED_CMSIS) $(GEN)
 \t  if $(HOSTCC) $(HOSTFLAGS) -fsanitize=address,undefined -o build/tests/$$n $$t -lm; then \\
 \t    tries=0; while :; do $(RUNTEST) > build/tests/$$n.out; rc=$$?; [ $$rc -eq 254 ] && [ $$tries -lt 3 ] || break; tries=$$((tries+1)); done; \\
 \t    if [ $$rc -eq 254 ] && $(HOSTCC) $(HOSTFLAGS) -w -fsanitize=undefined -o build/tests/$$n $$t -lm; then \\
-\t      timeout 20 ./build/tests/$$n > build/tests/$$n.out 2>&1; rc=$$?; \\
+\t      $(TEST_LIMIT) ./build/tests/$$n > build/tests/$$n.out 2>&1; rc=$$?; \\
 \t      echo "note: the memory checker could not start on this build computer, so $$t ran with the overflow and undefined-behaviour checks only"; fi; \\
-\t    cat build/tests/$$n.out; [ $$rc -eq 0 ] || { echo "FAIL $$t exited with $$rc"; fail=1; }; \\
+\t    cat build/tests/$$n.out; [ -z "$$(tail -c 1 build/tests/$$n.out)" ] || echo; \\
+\t    if [ $$rc -ne 0 ]; then why=""; if [ $$rc -eq 124 ] || [ $$rc -eq 142 ]; then why=": it ran longer than $(TEST_SECONDS) s and was stopped"; fi; echo "FAIL $$t exited with $$rc$$why"; fail=1; fi; \\
 \t    if [ $$rc -eq 0 ] && grep -q '^FAIL' build/tests/$$n.out; then echo "FAIL $$t printed FAIL and still returned 0: a test must return non-zero when a check fails"; fail=1; fi; \\
 \t  else echo "FAIL $$t did not compile"; fail=1; fi; done; exit $$fail
 
@@ -756,26 +821,42 @@ ${flash.length ? `# Programs the board through its debug probe, with whichever o
 flash: firmware.elf firmware.bin
 \t@${flash.map((f) => `if command -v ${f.split(" ")[0]} >/dev/null 2>&1; then echo '${f}'; ${f}; el`).join("")}se echo "No flashing tool found. Install one of: ${flash.map((f) => f.split(" ")[0]).join(", ")}."; exit 1; fi
 
-` : ""}.PHONY: all test clean cmsis${flash.length ? " flash" : ""}
+` : ""}.PHONY: all test clean${cmsis ? " cmsis" : ""}${flash.length ? " flash" : ""}
 
 clean:
 \trm -f firmware.elf firmware.bin build/compile_commands.json build/predefined.h build/gen/* build/tests/*
 `;
 
-const BRIEF = (chip: string, ramK: number, boardH: string, cmsis?: Cmsis, reserved?: Record<string, string>, owned: string[] = ["SysTick_Handler"], fpu = false, flash = "", probe = false) => `The project already contains a verified board support package in bsp/ (start-up code, vector table, linker script, 1 ms tick, console UART with buffered input, idle and CPU-load accounting) and a Makefile for the ${chip}. Do not write or change them, and do not write your own start-up code, vector table, linker script, or the interrupt handlers the board package owns (${owned.join(", ")}): the build would fail on duplicate definitions.
+/** What the full brief says about one pack. */
+interface BriefFacts {
+  chip: string; ramK: number; boardH: string; cmsis?: Cmsis; reserved?: Record<string, string>;
+  /** The interrupt handlers the board package defines itself. */
+  owned: string[];
+  /** A device handler the application could define, as an example of the names. */
+  example: string;
+  fpu: boolean; flash: string; probe: boolean;
+}
+
+/** How code masks interrupts and enables one: CMSIS-Core where the pack has the vendor's headers, board.h's helpers where it does not. */
+const IRQ_API = (cmsis: boolean) => cmsis
+  ? { save: "uint32_t m = __get_PRIMASK(); __disable_irq(); ...; __set_PRIMASK(m);", bare: "__enable_irq()", enable: "NVIC_EnableIRQ" }
+  : { save: "uint32_t m = board_irq_save(); ...; board_irq_restore(m);", bare: "enable (cpsie i)", enable: "board_irq_enable(n), n being its number in bsp/startup.c" };
+
+const BRIEF = ({ chip, ramK, boardH, cmsis, reserved, owned, example, fpu, flash, probe }: BriefFacts) => `The project already contains a fixed board support package in bsp/ (start-up code, vector table, linker script, 1 ms tick, console UART with buffered input, idle and CPU-load accounting) and a Makefile for the ${chip}. Do not write or change them, and do not write your own start-up code, vector table, linker script, or the interrupt handlers the board package owns (${owned.join(", ")}): the build would fail on duplicate definitions.
 Write the application in src/main.c (add more .c and .h files directly under src/ if useful; sub-folders are not compiled). The Makefile compiles every src/*.c. To stop using a file you wrote earlier, delete it (see the reply format) rather than leaving it in place.
 
-Start main() with board_init(). After that:
-- printf() from <stdio.h> prints on the console UART; output appears when a line ends with \\n. printf brings in the C library's stdio, which uses a heap buffer and several KB of flash: where memory is tight or dynamic memory is not allowed, print with uart_write() instead. Print only what the requirements ask for. Floating-point formats (%f) work but add about 20 KB of flash; on small chips print scaled integers instead.
+Start main() with board_init() (after setting up anything app_tick() uses, see below). After that:
+- printf() from <stdio.h> prints on the console UART; output appears when a line ends with \\n. printf brings in the C library's stdio, which uses a heap buffer and several KB of flash: where memory is tight or dynamic memory is not allowed, print with uart_write() instead. Print only what the requirements ask for. Floating-point formats (%f) work but add 20 to 30 KB of flash; on small chips print scaled integers instead.
 - The console is built in only when the code calls it (printf, puts, getchar, scanf, uart_write, uart_getc). A project that calls none of them is built without it, and the board package then leaves the console UART, its pins, its clock and its interrupt untouched: write no console call "just in case" where the requirements ask for no output.
 - Read console input with uart_getc() (or getchar/scanf, which block), never from the UART's registers. Input is received by interrupt into a 256-byte buffer: take bytes out at least as fast as they can arrive (do not send long output while more input is expected), and where losing input matters, check uart_dropped(), which counts bytes lost to a full buffer. When there is nothing to do, call board_idle(); for any CPU-load figure use board_cpu_load_permille().
 - uart_write() and printf() return while the last byte is still being shifted out. Before the firmware stops or changes the clock, or enters a low-power mode, call uart_flush(), which returns when the transmitter has sent everything; otherwise the end of the line is lost.
 - The chip starts on its reset clock. To change it, follow the reference manual's sequence with the registers given with the task, within the datasheet's limits (frequency for the voltage range, flash wait states, any intermediate step), then set SystemCoreClock and call board_clock_changed().
 - app_tick(), if you define it, is called every millisecond from the tick interrupt, starting inside board_init(): it can run before the next line of main(). Set up everything it uses (clocks, pins, the state of its logic) before board_init(), or have it return at once until a volatile flag that main() sets when set-up is complete.
-- Device interrupt handlers already exist as weak defaults with the vendor's names (for example TIM2_IRQHandler): define the ones you use, and enable the interrupt in the NVIC. A fault or an interrupt with no handler stops the firmware in the board package's Default_Handler, which first records what happened (exception number, program counter, fault status) in board_fault for a debugger: do not write your own HardFault_Handler unless a requirement asks for one.
-- Write interrupt code the way it is reviewed: a handler is short, checks and clears its peripheral's flag, and never delays, prints or allocates (set a flag or fill a buffer; the main loop does the work). Every variable a handler shares with the rest of the program is volatile. In the main loop, mask interrupts around reading shared data wider than 32 bits and around any read-modify-write of shared data, and put the mask back the way it was: save it first (uint32_t m = __get_PRIMASK(); __disable_irq(); ...; __set_PRIMASK(m);), never a bare __enable_irq(), which would switch interrupts on for a caller that had them off. Do not mask interrupts where nothing needs it. Each interrupt you enable has its handler, and each handler its NVIC_EnableIRQ.${cmsis ? `
+- Device interrupt handlers already exist as weak defaults with the vendor's names (for example ${example}; bsp/startup.c lists them with their numbers): define the ones you use, and enable the interrupt in the NVIC. A fault or an interrupt with no handler stops the firmware in the board package's Default_Handler, which first records what happened (exception number, program counter, fault status) in board_fault for a debugger: do not write your own HardFault_Handler unless a requirement asks for one.
+- Write interrupt code the way it is reviewed: a handler is short, checks and clears its peripheral's flag, and never delays, prints or allocates (set a flag or fill a buffer; the main loop does the work). Every variable a handler shares with the rest of the program is volatile. In the main loop, mask interrupts around reading shared data wider than 32 bits and around any read-modify-write of shared data, and put the mask back the way it was: save it first (${IRQ_API(Boolean(cmsis)).save}), never a bare ${IRQ_API(Boolean(cmsis)).bare}, which would switch interrupts on for a caller that had them off. Do not mask interrupts where nothing needs it. Each interrupt you enable has its handler, and each handler its ${IRQ_API(Boolean(cmsis)).enable}.${cmsis ? `
 - Arm's CMSIS-DSP library is available for signal and control work, optimized for this core: #include "arm_math.h" and use it instead of hand-written loops (arm_sin_f32, arm_cos_f32, arm_sqrt_f32; filters arm_fir_f32 and arm_biquad_cascade_df2T_f32; arm_pid_f32; arm_rfft_fast_f32; statistics such as arm_mean_f32 and arm_rms_f32; q15 and q31 fixed-point forms where there is no FPU). It is linked only when used. Code that calls it runs on the chip: keep it out of the modules the unit tests include.
-- Arm's CMSIS-Core functions come with the device header: use them rather than loops or inline assembly (__disable_irq, __enable_irq, __WFI, NVIC_EnableIRQ, NVIC_SetPriority, __CLZ, __REV, __RBIT, __SSAT, __USAT).` : ""}${fpu ? "\n- The single-precision FPU is on: use float and 0.5f-style constants, not double." : ""}
+- Arm's CMSIS-Core functions come with the device header: use them rather than loops or inline assembly (__disable_irq, __enable_irq, __WFI, NVIC_EnableIRQ, NVIC_SetPriority, __CLZ, __REV, __RBIT, __SSAT, __USAT).` : `
+- There are no CMSIS headers for this chip here, so __disable_irq, __get_PRIMASK, NVIC_EnableIRQ and the like do not exist and would not compile: use board.h's board_irq_save(), board_irq_restore() and board_irq_enable() instead.`}${fpu ? "\n- The single-precision FPU is on: use float and 0.5f-style constants, not double." : ""}
 - The standard C library is available (stdio, string, stdlib). There is no operating system and no file system.${ramK <= 16 ? `\n- This chip has only ${ramK} KB of RAM: keep buffers small and avoid large local arrays and recursion.` : ""}
 ${cmsis
   ? `- For peripherals, #include "${cmsis.header}" (ST's CMSIS device header, ${cmsis.device} is defined by the Makefile) and use its register structures, bit names and interrupt numbers, such as TIM2->CCR1, RCC_AHB2ENR_GPIOAEN and TIM2_IRQn. Never write register addresses or bit positions by hand. SystemCoreClock is defined by the board package.`
@@ -783,7 +864,7 @@ ${cmsis
 - Where a datasheet limit stops a requirement being met exactly (an output that cannot reach the rails, a minimum pulse), handle it and explain it in a comment and the README.
 - Never type out tables of computed numbers (sine, gamma, CRC, lookup tables). Write a Python 3 script tools/gen_NAME.py that prints a C header; the build runs it before compiling, and the code includes the result as "gen_NAME.h". Use only the Python standard library. Do not write gen_NAME.h yourself.
 - The code must compile without warnings under -Wall -Wextra.
-- Keep README.md up to date: wiring, build (make; vendor headers are fetched on first build if missing), flash${flash ? ` (${flash})` : ""}, and what a person will see on the board when it works. Do not write a section on how each requirement is checked: Deployable adds that section itself, from the requirements. The Makefile's targets are all, test, clean${probe ? ", cmsis and flash (which programs the board through its debug probe)" : " and cmsis"}, and the build writes firmware.elf and firmware.bin in the project folder. The README describes; it never reports results: no test output, measured figures (CPU load, timing) or "verified" claims, since nothing has run when you write it. Deployable writes what it actually ran, and the results, into VERIFICATION.md.
+- Keep README.md up to date: wiring, build (make${cmsis ? "; vendor headers are fetched on first build if missing" : ""}), flash${flash ? ` (${flash})` : ""}, and what a person will see on the board when it works. Do not write a section on how each requirement is checked: Deployable adds that section itself, from the requirements. The Makefile's targets are ${["all", "test", "clean", ...(cmsis ? ["cmsis"] : []), ...(probe ? ["flash (which programs the board through its debug probe)"] : [])].join(", ").replace(/, ([^,]*)$/, " and $1")}, and the build writes firmware.elf and firmware.bin in the project folder. The README describes; it never reports results: no test output, measured figures (CPU load, timing) or "verified" claims, since nothing has run when you write it. Deployable writes what it actually ran, and the results, into VERIFICATION.md.
 - Every comment must say what the code does: where a comment names a mode, clock rate, trigger source or channel, the register value beside it must give exactly that, by the vendor's description.${reserved ? `\n- Pins the board package already uses (do not give them another job): ${Object.entries(reserved).map(([p, u]) => `${p} ${u}`).join("; ")}.` : ""}
 
 Here is bsp/board.h:
@@ -1250,6 +1331,10 @@ const LM3S_BOARD_C = `
 #define UART0_ICR    REG(0x4000C044u)
 
 #define CPU_HZ 12000000u                         /* the internal oscillator, the clock after reset */
+/* QEMU's model always runs the core at 200 MHz / (SYSDIV + 1), whatever RCC selects: 12.5 MHz with its reset value,
+ * 0x078E3AC0, so the tick is timed from that there. The chip resets to 0x078E3AD1 (internal oscillator, no divider). */
+#define SYSCTL_RCC   REG(0x400FE060u)
+#define TICK_HZ      (SYSCTL_RCC == 0x078E3AC0u ? 12500000u : SystemCoreClock)
 ${SYSTICK_C}
 #ifndef BOARD_NO_CONSOLE
 static void uart_putc(char c)
@@ -1370,9 +1455,16 @@ function irqNumber(irqs: Record<number, string> | undefined, name: string, pack:
   return Number(hit[0]);
 }
 
+/** A device handler to name as an example: a plain timer's that the board package does not own, else the first free one. */
+function exampleHandler(irqs: Record<number, string> | undefined, owned: string[]): string {
+  const free = Object.values(irqs ?? {}).filter((n) => !owned.includes(n));
+  return free.find((n) => /^TIM(ER)?\d+A?_IRQHandler$/.test(n)) ?? free[0] ?? "TIM2_IRQHandler";
+}
+
 function pack(s: Spec): BoardPack {
   const boardH = BOARD_H(s.chip, s.clock, s.led);
   const irqDefs = `\n#define CONSOLE_IRQN ${irqNumber(s.irqs, s.consoleIrq, s.id)}u                /* ${s.consoleIrq} */${s.tickIrq ? `\n#define TICK_IRQN    ${irqNumber(s.irqs, s.tickIrq, s.id)}u                 /* ${s.tickIrq} */` : ""}\n`;
+  const owned = [s.consoleIrq, ...(s.tickIrq ? [s.tickIrq] : ["SysTick_Handler"])];
   return {
     id: s.id,
     name: s.name,
@@ -1381,7 +1473,16 @@ function pack(s: Spec): BoardPack {
     entry: "src/main.c",
     emulators: s.emulators,
     ...(s.hardware ? { hardware: s.hardware } : {}),
-    brief: BRIEF(s.chip, s.ramK, boardH, s.cmsis, s.reserved, [s.consoleIrq, ...(s.tickIrq ? [s.tickIrq] : ["SysTick_Handler"])], /fpu/.test(s.cpuFlags), s.hardware ? `copy ${s.hardware.firmware} onto the ${s.hardware.drive} drive the board shows over USB; the console is the ${s.hardware.console} at 115200 8N1` : "", Boolean(s.flash?.length)),
+    api: {
+      led: s.led, owned, example: exampleHandler(s.irqs, owned),
+      ...(s.cmsis ? { cmsisHeader: s.cmsis.header } : {}),
+      ...(s.flash?.length ? { flashTools: [...new Set(s.flash.map((f) => f.split(" ")[0]!))] } : {}),
+    },
+    brief: BRIEF({
+      chip: s.chip, ramK: s.ramK, boardH, cmsis: s.cmsis, reserved: s.reserved, owned, example: exampleHandler(s.irqs, owned), fpu: /fpu/.test(s.cpuFlags),
+      flash: s.hardware ? `copy ${s.hardware.firmware} onto the ${s.hardware.drive} drive the board shows over USB; the console is the ${s.hardware.console} at 115200 8N1` : "",
+      probe: Boolean(s.flash?.length),
+    }),
     ...(s.reserved ? { reserved: s.reserved } : {}),
     ...(s.clocks ? { clocks: s.clocks } : {}),
     files: {
@@ -1411,13 +1512,17 @@ CONFIG_UART_CONSOLE=y
 CONFIG_BOOT_BANNER=n
 `;
 
-const ZEPHYR_BRIEF = (board: string, chip: string) => `This is a Zephyr RTOS application for the Zephyr board "${board}" (${chip}). The project already contains CMakeLists.txt and prj.conf. Do not write or change them.
+/** Pins on a Zephyr board, by the board's own devicetree names: the same names plan gives and verify drives. */
+const ZEPHYR_PINS = "LEDs and buttons with GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios) (led0 to led3, sw0, sw1) and gpio_pin_configure_dt, gpio_pin_set_dt, gpio_pin_get_dt; analogue inputs with ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0) and 1; PWM outputs with PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0)) to pwm_led3";
+
+const ZEPHYR_BRIEF = (board: string, chip: string) => `This is a Zephyr RTOS application for the Zephyr board "${board}" (${chip}). The project already contains CMakeLists.txt, which compiles every src/*.c (do not change it), and prj.conf, which sets up the console.
 Write the application in src/main.c (add more .c and .h files under src/ if useful). Every src/*.c is compiled.
 
 - Include <zephyr/kernel.h>. main() is "int main(void)" and may return.
 - printk() from <zephyr/sys/printk.h> prints on the console UART that is captured as the device's output. End lines with \\n. printk does not print floating point: print integers.
 - k_msleep(ms) sleeps; k_uptime_get_32() returns milliseconds since start. Threads (K_THREAD_DEFINE), timers, semaphores, mutexes, message queues and work queues from the Zephyr kernel are available.
-- Only the kernel and the console are enabled in prj.conf. Do not use drivers or subsystems that need other options (GPIO, I2C, SPI, sensors, logging, shell, networking).
+- prj.conf: keep its console lines, and add the options the code needs, one per line (CONFIG_GPIO=y for pins, CONFIG_ADC=y, CONFIG_PWM=y and so on). Enable nothing the code does not use.
+- Reach pins only through the board's devicetree names, never by port and number: ${ZEPHYR_PINS}.
 - Use only APIs that exist in Zephyr 4.1.`;
 
 interface ZephyrSpec {
@@ -1541,6 +1646,46 @@ export const BOARD_PACKS: BoardPack[] = [
 
 export function findPack(targetId: string | undefined): BoardPack | undefined {
   return targetId ? BOARD_PACKS.find((p) => p.targets.includes(targetId)) : undefined;
+}
+
+/** Where a pack runs without the board: the simulate arguments, or that it runs on the board only. */
+function runsOn(p: BoardPack): string {
+  const { qemu, renode } = p.emulators;
+  const runs = [qemu ? `engine qemu, machine ${qemu.machine}` : "", renode ? `engine renode, machine ${renode.platform}, uart ${renode.uart}${renode.tested ? "" : " (not yet confirmed by a run)"}` : ""].filter(Boolean);
+  return runs.length ? runs.join("; or ") : "";
+}
+
+/**
+ * The brief for an agent working on its own (Claude Code with Deployable's tools), about a tenth of `brief`, which is
+ * written for the studio: what the starter does, where the application goes, the pins it uses, how to build and run.
+ * The details are in the files it wrote (bsp/board.h, bsp/startup.c), which the agent can read.
+ */
+export function leanBrief(p: BoardPack): string {
+  const board = p.hardware ? `On the board: copy ${p.hardware.firmware} onto the ${p.hardware.drive} drive it shows over USB; its console is the ${p.hardware.console} (serial_capture).` : "";
+  const pins = p.reserved ? `Pins in use (give them no other job): ${Object.entries(p.reserved).map(([k, v]) => `${k} ${v}`).join("; ")}.` : "";
+  if (p.buildSystem === "zephyr") {
+    return [
+      `Zephyr project files for the board ${p.board} (${p.name}) are in place: CMakeLists.txt, which compiles every src/*.c (leave it as it is), and prj.conf, which sets up the console for printk.`,
+      `Write the application in ${p.entry}: int main(void), #include <zephyr/kernel.h>, print with printk (integers only: it has no floating point).`,
+      `prj.conf: keep its console lines; add what the code uses (CONFIG_GPIO=y, CONFIG_ADC=y, CONFIG_PWM=y).`,
+      `Pins by the board's devicetree names only: ${ZEPHYR_PINS}.`,
+      `Build and check: verify, with checks for the requirements. It runs the code on Zephyr's native_sim board with pretend pins, decides each check, and builds it for ${p.board} too (build with system zephyr, board ${p.board}, builds it alone).`,
+      board,
+    ].filter(Boolean).join("\n");
+  }
+  const api = p.api;
+  const irq = IRQ_API(Boolean(api?.cmsisHeader));
+  return [
+    `Starter code for the ${p.name} is in place: bsp/ (start-up, vector table, linker script, 1 ms tick, console UART 115200 8N1 with buffered input, LED) and a Makefile. Do not edit them; bsp/board.h is the API.`,
+    `Write the application in ${p.entry} (more .c/.h directly under src/). Start main() with board_init(); then printf()/uart_write() print on the console, uart_getc() reads it, millis()/delay_ms() keep time${api ? `, led_set()/led_toggle() drive the ${api.led}` : ""}, board_idle() waits for an interrupt.`,
+    api ? `Interrupts: define a handler by its name in bsp/startup.c (e.g. ${api.example}), enable it with ${irq.enable}; mask with ${irq.save} The starter owns ${api.owned.join(" and ")}.` : "",
+    api?.cmsisHeader ? `Peripherals: #include "${api.cmsisHeader}" (the vendor's CMSIS header, fetched on the first build that needs it; git required) and use its register names, never typed addresses.` : "Peripherals: there is no vendor header here; write register-level code from the reference manual.",
+    pins,
+    `Build: build with system make (action test runs tests/test_NAME.c on this computer).`,
+    runsOn(p) ? `Run: simulate with ${runsOn(p)}. That is an emulated chip, not the board.` : "Run: no emulator models this chip; it runs on the board only.",
+    "Each build, test and simulate run is kept as evidence (E1, E2...) for requirement_link.",
+    [board, api?.flashTools ? `Or make flash (${api.flashTools.join(" or ")}).` : ""].filter(Boolean).join(" "),
+  ].filter(Boolean).join("\n");
 }
 
 /** A small application that exercises a pack: start-up, printf, the tick, a delay and the LED. Used to verify packs. */

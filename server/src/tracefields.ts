@@ -9,7 +9,7 @@
  *
  * Everything is looked up in the chip's SVD as the register map gives it; no name is known here.
  */
-import type { TraceRegister, TraceReport } from "./trace.js";
+import { canonicalField, type TraceRegister, type TraceReport } from "./trace.js";
 
 export interface TraceFields {
   /** The final value of each field, by "PERIPHERAL.REGISTER.FIELD": every field of every register written, and every field asked about. */
@@ -28,8 +28,8 @@ export interface TraceFields {
 }
 
 const mask = (width: number) => (width >= 32 ? 0xFFFF_FFFF : ((1 << width) - 1) >>> 0);
-/** The spelling a name is compared in: capitals, "." between the parts. */
-const key = (ref: string) => ref.replace(/\s+/g, "").replace(/->/g, ".").toUpperCase();
+/** The spelling a name is compared in, and the report is keyed by: capitals, "." between the parts (see canonicalField). */
+const key = canonicalField;
 /** An interrupt's name without the endings code gives it ("X_IRQn", "X_IRQHandler"). */
 const irqKey = (name: string) => name.toUpperCase().replace(/_?IRQ(?:N|HANDLER)?$/, "");
 

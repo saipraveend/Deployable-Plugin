@@ -1,10 +1,11 @@
 import path from "node:path";
 import { analyze, pickAnalyzer, type Analyzer } from "./analyze.js";
-import { detectBuildSystem, detectToolchains, ensureZephyr, planBuild, planFlash, runSteps, safeArg, type BuildAction, type BuildSystem } from "./build.js";
+import { boardFilesChanged, detectBuildSystem, detectToolchains, ensureToolchain, ensureZephyr, installsFinished, planBuild, planFlash, renodeOnPath, runSteps, safeArg, type BuildAction, type BuildSystem } from "./build.js";
 import { STEP_NAME, recordEvidence, type Actor, type Evidence, type EvidenceKind, type EvidenceLevel } from "./canvas.js";
 import { scpiExchange, type Instrument } from "./scpi.js";
 import { captureSerial } from "./serial.js";
 import { simulate, type SimEngine } from "./simulate.js";
+import { readTarget } from "./target.js";
 import { artifactsIn, insideProject } from "./workspace.js";
 
 /**
@@ -25,6 +26,11 @@ export interface ActionContext {
   onOutput?: (chunk: string) => void;
   /** Who asked: recorded in the ledger. */
   actor?: Actor;
+  /**
+   * The sources the action started from. A build takes a while, and the code can change under it: its evidence is
+   * to say what it was built from, not what the folder holds when it ends.
+   */
+  fingerprint?: string;
 }
 
 export interface ActionResult {
@@ -36,8 +42,44 @@ export interface ActionResult {
 export interface BuildParams {
   system?: BuildSystem;
   action?: BuildAction;
+  /** Zephyr: the board; defaults to the one given to plan. */
   board?: string;
   environment?: string;
+}
+
+export interface FlashParams {
+  system?: BuildSystem;
+  port?: string;
+  environment?: string;
+  /** Zephyr: which of the board's flash runners to use (openocd, jlink, pyocd, ...), and which probe by its serial number, where there is a choice. */
+  runner?: string;
+  probeId?: string;
+}
+
+/** The program a flash runner needs on this machine, and where to get it. */
+const HOST_TOOLS: [RegExp, string][] = [
+  [/STM32_Programmer_CLI/, "STM32CubeProgrammer, from st.com (its STM32_Programmer_CLI must be on the PATH)"],
+  [/\bopenocd\b/i, "OpenOCD (apt install openocd, or brew install openocd)"],
+  [/\bnrfjprog\b/, "the nRF Command Line Tools, from nordicsemi.com"],
+  [/\bnrfutil\b/, "nrfutil, from nordicsemi.com"],
+  [/JLink/, "the SEGGER J-Link Software, from segger.com"],
+  [/\bpyocd\b/i, "pyOCD (pip install pyocd)"],
+  [/esptool/, "esptool (pip install esptool)"],
+  [/\bbossac\b/, "BOSSA (apt install bossa-cli, or brew install bossa)"],
+  [/dfu-util/, "dfu-util (apt install dfu-util, or brew install dfu-util)"],
+  [/picotool/, "picotool, from the Raspberry Pi pico-sdk tools"],
+  [/teensy_loader_cli/, "teensy_loader_cli, from pjrc.com"],
+  [/LinkServer/, "LinkServer, from nxp.com"],
+];
+
+/** Where a flash failed for want of a program on this machine: which, and how to get it. */
+export function missingFlashTool(output: string): string | undefined {
+  // As west says it ("required program X not found"), or as Python does when it starts a program that is not there.
+  const named = /required program ([\w.+-]+) not found|No such file or directory: '([\w.+-]+)'/.exec(output);
+  const program = named?.[1] ?? named?.[2];
+  if (!program) return undefined;
+  const hint = HOST_TOOLS.find(([re]) => re.test(program))?.[1];
+  return `Flashing needs ${program}, which is not installed on this machine${hint ? `: install ${hint}` : ""}. Then flash again. To use another way the board can be programmed, pass runner (Zephyr's name for it, as listed for this board in build/zephyr/runners.yaml).`;
 }
 
 export interface SimulateParams {
@@ -63,11 +105,59 @@ const TOOLS_FOR: Partial<Record<EvidenceKind, string[]>> = {
 
 export class Engine {
   private versions?: Promise<Map<string, string>>;
+  private versionsAfter = -1;
+  /** Work on a folder still running in the background (verify's build for the board), by folder. */
+  private pending = new Map<string, Promise<void>>();
 
   constructor(readonly opts: EngineOptions) {}
 
-  /** Versions of the installed tools, looked up once. A result is only reproducible if you know what produced it. */
+  /**
+   * Registers work on a folder that runs on after the call that started it (a build for the board that outlives
+   * verify). Until it settles, build, flash and simulate of that folder wait for it rather than work in the same
+   * build folder at the same time, or program an image that is half written.
+   */
+  track(dir: string, job: Promise<unknown>): void {
+    const key = path.resolve(dir);
+    // Taken off as the job settles, before whoever awaits the job goes on: busy() is then already false for them.
+    const clear = () => { if (this.pending.get(key) === settled) this.pending.delete(key); };
+    const settled: Promise<void> = job.then(clear, clear);
+    this.pending.set(key, settled);
+  }
+
+  /**
+   * A build of the folder that runs in the background: build, registered with track. It never rejects (a build
+   * that cannot start, such as for a board name that is refused, is a failed result): a background job's rejection
+   * that nothing awaits in time would stop this process.
+   */
+  buildInBackground(dir: string, p: BuildParams, ctx: ActionContext = {}): Promise<ActionResult> {
+    const job = this.build(dir, p, ctx).catch((e: unknown): ActionResult => ({ ok: false, report: e instanceof Error ? e.message : String(e) }));
+    this.track(dir, job);
+    return job;
+  }
+
+  /** Whether background work on the folder is still running. */
+  busy(dir: string): boolean {
+    return this.pending.has(path.resolve(dir));
+  }
+
+  /** Waits for background work on the folder. False when the caller stopped waiting first. */
+  private async idle(dir: string, ctx: ActionContext): Promise<boolean> {
+    const job = this.pending.get(path.resolve(dir));
+    if (!job) return true;
+    ctx.onOutput?.("Waiting for the build of this folder that is still running…\n");
+    if (ctx.signal?.aborted) return false;
+    let stop: (() => void) | undefined;
+    const stopped = new Promise<false>((resolve) => { stop = () => resolve(false); ctx.signal?.addEventListener("abort", stop, { once: true }); });
+    const done = await Promise.race([job.then(() => true as const), stopped]);
+    if (stop) ctx.signal?.removeEventListener("abort", stop);
+    return done;
+  }
+
+  private static readonly BUSY: ActionResult = { ok: false, report: "A build of this folder started earlier (by verify) is still running, and this call stopped waiting for it. Nothing was done; call again in a minute." };
+
+  /** Versions of the installed tools, looked up again after an install. A result is only reproducible if you know what produced it. */
   private toolVersions(kind: EvidenceKind, detail: Evidence["detail"]): Promise<string> {
+    if (this.versionsAfter !== installsFinished()) { this.versions = undefined; this.versionsAfter = installsFinished(); }
     this.versions ??= detectToolchains().then((tools) => new Map(tools.filter((t) => t.version).map((t) => [t.command, t.version!])));
     return this.versions.then((map) => {
       let wanted = TOOLS_FOR[kind] ?? [];
@@ -95,7 +185,7 @@ export class Engine {
     const shown = result.brief ?? result.report;
     if (!dir) return { ok: result.ok, report: shown };
     const tools = await this.toolVersions(kind, detail).catch(() => "");
-    const evidence = await recordEvidence(dir, { kind, level, ok: result.ok, summary, command, actor: ctx.actor ?? "agent", detail: tools ? { ...detail, tools } : detail }, result.report);
+    const evidence = await recordEvidence(dir, { kind, level, ok: result.ok, summary, command, actor: ctx.actor ?? "agent", ...(ctx.fingerprint ? { fingerprint: ctx.fingerprint } : {}), detail: tools ? { ...detail, tools } : detail }, result.report);
     return { ok: result.ok, evidence, report: `${shown}\n\n[Recorded as evidence ${evidence.id}: ${STEP_NAME[kind]}, ${result.ok ? "passed" : "failed"}]` };
   }
 
@@ -106,13 +196,20 @@ export class Engine {
   }
 
   async build(dir: string, p: BuildParams, ctx: ActionContext = {}): Promise<ActionResult> {
+    if (!(await this.idle(dir, ctx))) return Engine.BUSY;
     const system = this.system(dir, p.system);
     const action = p.action ?? "build";
+    const board = p.board ?? (system === "zephyr" && action === "build" ? (await readTarget(dir)).board : undefined);
     if (system === "zephyr" && action === "build") {
-      const problem = await ensureZephyr(p.board, ctx.onOutput, ctx.signal);
+      const problem = await ensureZephyr(board, ctx.onOutput, ctx.signal);
       if (problem) return { ok: false, report: problem };
+      // A missing compiler says nothing about the code, so it is not recorded as a failed build.
+      const compiler = board ? await ensureToolchain(board, ctx.onOutput, ctx.signal) : undefined;
+      if (compiler) return { ok: false, report: compiler };
     }
-    const result = await runSteps(planBuild(action, { system, board: p.board, environment: p.environment }), dir, ctx.signal, undefined, ctx.onOutput);
+    // An overlay or settings file added for the board since the build folder was set up is read only by a fresh one.
+    const pristine = system === "zephyr" && action === "build" && board ? boardFilesChanged(dir, board) : false;
+    const result = await runSteps(planBuild(action, { system, board, environment: p.environment, ...(pristine ? { pristine } : {}) }), dir, ctx.signal, undefined, ctx.onOutput);
     if (action === "clean") return { ok: result.ok, report: result.brief };
     let extra = "";
     if (result.ok && action === "build") {
@@ -120,7 +217,7 @@ export class Engine {
       extra = artifacts.length ? `\n\nArtifacts:\n${artifacts.map((a) => `  ${a.path}  (${a.bytes} bytes)`).join("\n")}` : "\n\nNo .elf/.bin/.hex/.uf2 artifacts found.";
     }
     const summary = result.ok ? `${system} ${action} succeeded` : `${system} ${action} failed`;
-    return this.finish(dir, ctx, action === "test" ? "test" : "build", "host", { ok: result.ok, report: result.report + extra, brief: result.brief + extra }, summary, `${system} ${action}`, { system, ...(p.board ? { board: p.board } : {}) });
+    return this.finish(dir, ctx, action === "test" ? "test" : "build", "host", { ok: result.ok, report: result.report + extra, brief: result.brief + extra }, summary, `${system} ${action}`, { system, ...(board ? { board } : {}) });
   }
 
   async analyze(dir: string, p: { analyzer?: Analyzer }, ctx: ActionContext = {}): Promise<ActionResult> {
@@ -132,13 +229,16 @@ export class Engine {
   }
 
   async simulate(dir: string, p: SimulateParams, ctx: ActionContext = {}): Promise<ActionResult> {
+    if (!(await this.idle(dir, ctx))) return Engine.BUSY;
     let rel = p.firmware;
     if (!rel) {
       // Zephyr leaves intermediate link stages (zephyr_pre0.elf) next to the final image.
       const elf = (await artifactsIn(dir)).find((a) => /\.(elf|axf)$/i.test(a.path) && !/_pre\d+\.elf$/i.test(a.path));
       if (!elf) return { ok: false, report: "No .elf found in the project. Build it first." };
-      rel = elf.path;
+      // Written with / on every system: the check below and the emulator's script take that form.
+      rel = elf.path.split(path.sep).join("/");
     }
+    if (p.engine === "renode") renodeOnPath();
     // The path goes into the emulator's command line and script: plain path characters only, and a file that is
     // really inside the project (a link that leads out of it is refused).
     if (!/^[A-Za-z0-9_][A-Za-z0-9_./+-]{0,200}$/.test(rel) || rel.includes("..")) return { ok: false, report: "Invalid firmware path." };
@@ -149,25 +249,30 @@ export class Engine {
     return this.finish(dir, ctx, "simulate", "simulated", r, r.ok ? `${p.engine} ${p.machine}: ran ${seconds} s` : `${p.engine} ${p.machine}: failed`, `${p.engine} ${p.machine} ${rel}`, { engine: p.engine, machine: p.machine, firmware: rel, seconds });
   }
 
-  async flash(dir: string, p: { system?: BuildSystem; port?: string; environment?: string }, ctx: ActionContext = {}): Promise<ActionResult> {
+  async flash(dir: string, p: FlashParams, ctx: ActionContext = {}): Promise<ActionResult> {
     if (!this.opts.allowFlash) return { ok: false, report: "Flashing is disabled here." };
+    // An image still being built is not programmed half written.
+    if (!(await this.idle(dir, ctx))) return Engine.BUSY;
     const system = this.system(dir, p.system);
-    const result = await runSteps(planFlash({ system, port: p.port, environment: p.environment }), dir, ctx.signal, 5 * 60_000, ctx.onOutput);
-    return this.finish(dir, ctx, "flash", "hardware", result, result.ok ? `${system}: board programmed` : `${system}: flashing failed`, `${system} flash`, { system, ...(p.port ? { port: p.port } : {}) });
+    const result = await runSteps(planFlash({ system, port: p.port, environment: p.environment, runner: p.runner, probeId: p.probeId }), dir, ctx.signal, 5 * 60_000, ctx.onOutput);
+    // A flash tool this machine lacks is no fact about the board: said, with where to get it, and not recorded.
+    const missing = result.ok ? undefined : missingFlashTool(result.report);
+    if (missing) return { ok: false, report: `${result.brief}\n\n${missing}` };
+    return this.finish(dir, ctx, "flash", "hardware", result, result.ok ? `${system}: board programmed` : `${system}: flashing failed`, `${system} flash`, { system, ...(p.port ? { port: p.port } : {}), ...(p.runner ? { runner: p.runner } : {}) });
   }
 
-  async serial(dir: string | undefined, p: { port: string; baud?: number; seconds?: number; send?: string }, ctx: ActionContext = {}): Promise<ActionResult> {
+  async serial(dir: string | undefined, p: { port: string; baud?: number; seconds?: number; send?: string; sendAfterMs?: number }, ctx: ActionContext = {}): Promise<ActionResult> {
     const baud = p.baud ?? 115200;
     const seconds = p.seconds ?? 5;
     let text: string;
     try {
-      text = await captureSerial({ port: p.port, baud, seconds, send: p.send, signal: ctx.signal });
+      text = await captureSerial({ port: p.port, baud, seconds, send: p.send, ...(p.sendAfterMs !== undefined ? { sendAfterMs: p.sendAfterMs } : {}), signal: ctx.signal });
     } catch (err) {
       // Failing to open the port says nothing about the firmware, so it is not recorded.
       return { ok: false, report: (err as Error).message };
     }
     ctx.onOutput?.(text);
-    const report = `$ serial ${p.port} @ ${baud} baud, ${seconds} s\n${text || "(nothing received)"}`;
+    const report = `$ serial ${p.port} @ ${baud} baud, ${seconds} s\n${text || `(nothing received)\nLikely causes: the firmware prints at another baud rate than ${baud}; this is not the board's port; or the board printed before the port was opened and then nothing more (capture again while pressing its reset button, or for longer).`}`;
     return this.finish(dir, ctx, "serial", "hardware", { ok: true, report }, text ? `${p.port}: ${text.length} bytes — ${firstLine(text)}` : `${p.port}: nothing received`, `serial ${p.port} ${baud}`, { port: p.port, baud, seconds, bytes: text.length });
   }
 
@@ -190,8 +295,9 @@ export class Engine {
 
   async scpiQuery(dir: string | undefined, p: { instrument: string; command: string; timeoutMs?: number }, ctx: ActionContext = {}): Promise<ActionResult> {
     const inst = this.instrument(p.instrument);
-    if (!/\?(\s|$)/.test(p.command.trim().split(/\s+/)[0] ?? "")) {
-      return { ok: false, report: "scpi_query only sends queries (the header must end in '?'). Use scpi_write to change settings." };
+    // Every command of a compound one (joined with ;) must be a query: "*RST;*IDN?" would reset the instrument.
+    if (!p.command.split(";").every((part) => /\?$/.test(part.trim().split(/\s+/)[0] ?? ""))) {
+      return { ok: false, report: "scpi_query only sends queries (each header, including each part joined with ';', must end in '?'). Use scpi_write to change settings." };
     }
     let reply: string;
     try {

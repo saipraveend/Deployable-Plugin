@@ -1,5 +1,20 @@
 {
   "name": "deployable",
+  "version": "0.3.0",
   "description": "Write, build, run and check firmware from inside your coding agent. Requirements are held to your own words, the code is built and run on simulated pins or an emulated chip, and each requirement is reported with what showed it.",
-  "author": { "name": "Deployable" }
+  "author": {
+    "name": "Deployable"
+  },
+  "homepage": "https://github.com/saipraveend/deployable-plugin",
+  "repository": "https://github.com/saipraveend/deployable-plugin",
+  "license": "Apache-2.0",
+  "keywords": [
+    "firmware",
+    "embedded",
+    "zephyr",
+    "microcontroller",
+    "requirements",
+    "simulation",
+    "mcp"
+  ]
 }

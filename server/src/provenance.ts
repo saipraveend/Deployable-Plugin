@@ -4,11 +4,13 @@
  * that names only a detail somebody settled, or nothing, is not a requirement: it is set aside, shown to the person,
  * and built only if they make it one. This is decided here, from data, not left to the wording of a prompt.
  */
+import { refsIn, tokensOf } from "./reqengine.js";
 
 /** Words that say nothing about what a sentence is about. A quote made only of these points at nothing. */
 const SMALL = new Set(["a", "an", "the", "to", "of", "and", "or", "on", "in", "at", "it", "is", "be", "my", "me", "i", "with", "for", "by", "as", "that", "this", "then"]);
 
-const wordsOf = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}%]+/gu, " ").trim().split(" ").filter(Boolean);
+/** The words of a text as the statement rules read them, so that a quote they place is one read here as words of the request. */
+const wordsOf = tokensOf;
 
 /**
  * Whether quoted words are words of the request. Copied exactly they always are; a quote that changes a small
@@ -38,16 +40,17 @@ export interface Source {
 /** Reads a source field: `"words of the request", A2` or `D1` or `own`. */
 export function readSource(from: string, request: string, answers: number): Source {
   const out: Source = { quotes: [], answers: [], details: [] };
-  const quoted = /["“”«»]([^"“”«»]{1,300})["“”«»]/g;
+  // A statement quoted whole is as long as the request makes it: no length is cut off here.
+  const quoted = /["“”«»]([^"“”«»]+)["“”«»]/g;
   for (const m of from.matchAll(quoted)) if (saysWordsOf(m[1]!, request)) out.quotes.push(m[1]!.trim());
   const rest = from.replace(quoted, " ");
-  for (const m of rest.matchAll(/\b([AD])\s?(\d{1,2})\b/gi)) {
-    const n = Number(m[2]);
-    if (m[1]!.toUpperCase() === "A") { if (n >= 1 && n <= answers) out.answers.push(n); } else out.details.push(n);
+  // A2, a2, A1-A3; a lower-case letter only with its digit right after it ("a 2 Hz blink" names no answer).
+  for (const r of refsIn(rest)) for (const n of r.ns) {
+    if (r.letter === "A") { if (n >= 1 && n <= answers) out.answers.push(n); } else if (r.letter === "D") out.details.push(n);
   }
   // Words of the request given without quotation marks.
   if (!out.quotes.length && !/["“”«»]/.test(from)) {
-    const plain = rest.replace(/\b(?:[AD]\s?\d{1,2}|request|answer|detail|own|none|and)\b/gi, " ").replace(/[,;:]/g, " ").trim();
+    const plain = rest.replace(/(?<![\p{L}\p{N}])(?:[AD]\s?\d{1,3}|[ad]\d{1,3}|request|answer|detail|own|none|and)(?![\p{L}\p{N}])/giu, " ").replace(/[,;:]/g, " ").trim();
     if (plain && saysWordsOf(plain, request)) out.quotes.push(plain);
   }
   return out;

@@ -180,12 +180,13 @@ describe("a sequence of different durations", () => {
       { pin: "led0", measure: "pattern_ms", pattern, expect: 1 },
       { pin: "led0", measure: "pattern_ms", pattern, expect: 2 },
       { pin: "led0", measure: "pattern_ms", pattern: [200, 200, 200, 200, 200, 200, 600, 200, 600, 200], expect: 1 },
-      { pin: "led0", measure: "pattern_ms", pattern: [200, 200, 200], expect: 1 },
+      // An odd number of steps cannot repeat (it would start its second round on an off step).
+      { pin: "led0", measure: "pattern_ms", pattern: [200, 200, 200], expect: 2 },
     ]);
     expect(ok!.pass).toBe(true);
     expect(short!.pass).toBe(false);
     expect(wrong!.text).toContain("duration 6 was 601 ms where the pattern has 200");
-    expect(odd!.text).toContain("even number of durations");
+    expect(odd!.text).toBe("FAIL pin led0 pattern_ms: a pattern that repeats needs an even number of durations: on, off, on, off…");
   });
 });
 

@@ -10,6 +10,13 @@ export interface RunResult {
   timedOut: boolean;
   /** Set when the executable could not be started at all (usually: not installed). */
   spawnError?: string;
+  /**
+   * Set when the program printed more than is kept: `output` is then only the end of what it printed, starting at a
+   * line, and `droppedBytes` says how much came before it. Output read as a whole run (counts, first times) is
+   * wrong when cut, so such a reader must refuse it or say so.
+   */
+  truncated?: boolean;
+  droppedBytes?: number;
 }
 
 export interface RunOptions {
@@ -21,9 +28,23 @@ export interface RunOptions {
   onOutput?: (chunk: string) => void;
   /** Text written to the program's standard input once it has run for `afterMs`. Without it the program has no input. */
   input?: { text: string; afterMs: number };
+  /** How much of the end of the output to keep; default 256 KB. A reader that needs a whole long run asks for more. */
+  keepBytes?: number;
 }
 
 const KEEP_BYTES = 256 * 1024;
+
+/**
+ * The process groups of the programs still running. They are started in groups of their own, so they would
+ * outlive this process; when it exits they are stopped with it.
+ */
+const live = new Set<number>();
+let stopOnExit = false;
+/** Stops every program run() started that is still running, and what each started. For a shutdown handler. */
+export function stopAllRuns(): void {
+  for (const pid of live) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
+  live.clear();
+}
 
 /**
  * The environment for the tools the bridge runs: its own, without its secrets. Builds compile and
@@ -83,13 +104,15 @@ export function run(cmd: string, args: string[], opts: RunOptions = {}): Promise
     if (target.viaShell && argv.some((a) => !CMD_SAFE.test(a))) {
       return fail(`"${cmd}" is a .cmd launcher and one of its arguments contains characters that are unsafe to pass to it.`);
     }
+    // A caller's own environment is cleaned the same way: it is usually this process's with a few settings added.
+    const env = toolEnv(opts.env ?? process.env);
     let child;
     try {
       child = target.viaShell
-        ? spawn(`"${target.file}"`, argv, { cwd: opts.cwd, env: opts.env ?? toolEnv(), stdio: ["ignore", "pipe", "pipe"], shell: true, windowsHide: true })
+        ? spawn(`"${target.file}"`, argv, { cwd: opts.cwd, env, stdio: ["ignore", "pipe", "pipe"], shell: true, windowsHide: true })
         // Its own process group (not on Windows), so stopping it stops everything it started: make's compilers,
         // a generator script, a test program that never returns.
-        : spawn(target.file, argv, { cwd: opts.cwd, env: opts.env ?? toolEnv(), stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"] as ["pipe", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" });
+        : spawn(target.file, argv, { cwd: opts.cwd, env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"] as ["pipe", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" });
     } catch (err) {
       return fail(String(err));
     }
@@ -102,14 +125,32 @@ export function run(cmd: string, args: string[], opts: RunOptions = {}): Promise
       feed = setTimeout(() => { if (!stdin.destroyed) stdin.write(opts.input!.text); }, Math.max(0, opts.input.afterMs));
       child.on("close", () => clearTimeout(feed));
     }
-    const append = (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
+    const keep = Math.max(1024, opts.keepBytes ?? KEEP_BYTES);
+    let received = 0;
+    let cut = false;
+    // Only the end is kept, from the start of a line: a line cut in two would read as a line the program printed.
+    const trim = () => {
+      const from = output.length - keep;
+      const line = output.indexOf("\n", from);
+      output = output.slice(line >= 0 && line < output.length - 1 ? line + 1 : from);
+      cut = true;
+    };
+    const append = (text: string) => {
+      received += Buffer.byteLength(text);
       output += text;
-      if (output.length > KEEP_BYTES * 2) output = output.slice(-KEEP_BYTES);
+      if (output.length > keep * 2) trim();
       opts.onOutput?.(text);
     };
+    // Decoded as a stream, so a character split between two reads is not broken into two.
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
     child.stdout.on("data", append);
     child.stderr.on("data", append);
+    const group = !target.viaShell && process.platform !== "win32" ? child.pid : undefined;
+    if (group) {
+      live.add(group);
+      if (!stopOnExit) { stopOnExit = true; process.once("exit", stopAllRuns); }
+    }
     const signalAll = (sig: NodeJS.Signals) => {
       try {
         if (process.platform !== "win32" && !target.viaShell && child.pid) process.kill(-child.pid, sig);
@@ -128,14 +169,18 @@ export function run(cmd: string, args: string[], opts: RunOptions = {}): Promise
     opts.signal?.addEventListener("abort", kill, { once: true });
     child.on("error", (err) => {
       clearTimeout(timer);
+      if (group) live.delete(group);
       fail(err.message);
     });
     child.on("close", (code) => {
       clearTimeout(timer);
       // Anything the tool left running in the background goes with it.
       if (timedOut || opts.signal?.aborted) signalAll("SIGKILL");
+      if (group) live.delete(group);
       opts.signal?.removeEventListener("abort", kill);
-      resolve({ command, exitCode: code, output: output.slice(-KEEP_BYTES), durationMs: Date.now() - started, timedOut });
+      if (output.length > keep) trim();
+      const droppedBytes = received - Buffer.byteLength(output);
+      resolve({ command, exitCode: code, output, durationMs: Date.now() - started, timedOut, ...(cut ? { truncated: true, droppedBytes } : {}) });
     });
   });
 }

@@ -12,12 +12,14 @@ describe("the request record of a project used through the connector", () => {
   it("keeps the person's words, their answers and the statements", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "request-"));
     expect(await readRequest(dir)).toBeUndefined();
-    await writeRequest(dir, { request: `  ${REQUEST}  `, answers: [{ question: "Which LED?", answer: "green" }, { question: "x", answer: " " }], stated: STATED });
+    await writeRequest(dir, { request: `  ${REQUEST}  `, answers: [{ question: "Which LED?", answer: "green" }], stated: STATED });
     const r = await readRequest(dir);
     expect(r?.request).toBe(REQUEST);
     expect(r?.answers).toEqual([{ question: "Which LED?", answer: "green" }]);
     expect(r?.stated).toEqual(STATED);
     await expect(writeRequest(dir, { request: "   " })).rejects.toThrow(/empty/);
+    // An empty answer would renumber the ones after it, so it is refused rather than dropped.
+    await expect(writeRequest(dir, { request: REQUEST, answers: [{ question: "Which LED?", answer: "green" }, { question: "x", answer: " " }] })).rejects.toThrow(/A2 is empty/);
   });
 
   it("keeps each requirement's source, so the rules can hold the cards to the request", async () => {
@@ -28,7 +30,8 @@ describe("the request record of a project used through the connector", () => {
     expect(reqs.map((r) => r.from)).toEqual(["S1", "own"]);
     const stated = parseStated(STATED.map((s) => `STATED: ${s}`).join("\n"));
     const findings = checkRequirements({ request: REQUEST, stated, requirements: reqs, values: [{ name: "BLINK_PERIOD_MS", value: "500", unit: "ms", from: "S1" }] });
-    expect(findings.map((f) => f.kind).sort()).toEqual(["figure-lost", "no-requirement"]);
+    // S2's figure reaches no value, S2 has no requirement, and the watchdog's "2 s" is a figure nobody gave.
+    expect(findings.map((f) => f.kind).sort()).toEqual(["figure-literal", "figure-lost", "no-requirement"]);
     const isAsked = (from: string) => asked(readSource(withQuotes(from, stated, REQUEST), REQUEST, 0));
     expect(isAsked("S1")).toBe(true);
     expect(isAsked("own")).toBe(false);

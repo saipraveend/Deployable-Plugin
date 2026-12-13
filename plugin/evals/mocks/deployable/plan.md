@@ -1,0 +1,16 @@
+Project "{{input.folder}}" is the project the other tools now use when no project is named.
+R1: Blink (from S2)
+R2: Tick line (from S3)
+Set aside as context, with nothing to build: S1 "Zephyr, no board yet".
+No board named: verify runs the code with pretend pins only.
+
+All 2 requirements come from the request, and the request is covered. No findings. Show the list to the person for approval before writing code.
+
+NEXT:
+1. Show the workbench page to the person now (below): it lists these requirements with the words each comes from.
+2. Ask them whether this is what they want, and wait for their answer. If they change anything, call plan again.
+3. Once they agree, write the code and call verify.
+
+WORKBENCH PAGE: {{input.folder}}/.deployable/result.html
+
+For the code (Zephyr): CMakeLists.txt, prj.conf, src/main.c in this folder. Pins by the board's names only: DT_ALIAS(led0). Print with printk. Keep time with absolute deadlines (K_TIMEOUT_ABS_MS) or a periodic timer. Then call verify with one or more checks for every requirement.

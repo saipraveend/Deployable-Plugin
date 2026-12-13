@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { appendFile, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { appendFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 /**
@@ -73,9 +73,12 @@ export interface Requirement {
 /** What the person asked for, kept as they wrote it, with their answers and the statements an agent listed from it. */
 export interface RequestRecord {
   request: string;
-  answers: { question: string; answer: string }[];
+  /** context: the answer asks for nothing to be built (a plain no, no preference, which board), so it needs no requirement. */
+  answers: { question: string; answer: string; context?: boolean }[];
   /** STATED lines: `S1 | "exact words" | figure-or-context`. */
   stated: string[];
+  /** Named values the requirements use (PERIOD_MS = 500 ms), each with its source, as the plan gave them. */
+  values?: { name: string; value: string; unit?: string; from?: string }[];
   at: string;
 }
 
@@ -83,8 +86,10 @@ export type RequirementStatus = "open" | "verified" | "failing" | "inconclusive"
 
 export interface RequirementView extends Requirement {
   status: RequirementStatus;
-  /** Level of the evidence behind a `verified` status. */
+  /** Level of the evidence behind the status. A person's word on the board is `hardware`. */
   level?: EvidenceLevel;
+  /** The result the status comes from: not always the latest, since a later simulated pass does not hide a failure seen on the board. */
+  decided?: Link;
 }
 
 export interface StageView {
@@ -117,7 +122,10 @@ export const STEP_NAME: Record<EvidenceKind, string> = {
 
 // Captures from a logic analyser (.vcd, .sr, .sal, .csv) are measurements, not source: putting one in the folder changes nothing that ran.
 const SKIP_DIRS = new Set([CANVAS_DIR, ".git", ".pio", ".vscode", ".idea", "build", "target", "node_modules", "dist", "out", "managed_components", "twister-out", "__pycache__", "CMakeFiles"]);
-const SKIP_EXT = new Set([".elf", ".axf", ".bin", ".hex", ".uf2", ".s19", ".o", ".obj", ".a", ".d", ".map", ".lst", ".log", ".pyc", ".vcd", ".sr", ".sal", ".csv"]);
+const SKIP_EXT = new Set([".elf", ".axf", ".bin", ".hex", ".uf2", ".s19", ".o", ".obj", ".a", ".d", ".map", ".lst", ".log", ".pyc", ".vcd", ".sr", ".sal", ".csv",
+  // Words and pictures about the firmware are not built into it: writing a README must not put every result out of date.
+  ".md", ".markdown", ".rst", ".adoc", ".txt", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".html", ".htm", ".docx"]);
+const SKIP_NAMES = /^(?:readme|license|licence|changelog|copying|authors|notice)(?:\.|$)|^\.git(?:ignore|attributes|modules)$|^\.ds_store$/i;
 const MAX_FILES = 20_000;
 const MAX_HASHED_BYTES = 2 * 1024 * 1024;
 const MAX_LOG_BYTES = 256 * 1024;
@@ -135,9 +143,11 @@ export async function fingerprint(dir: string): Promise<string> {
       const full = path.join(d, item.name);
       if (item.isDirectory()) {
         if (!SKIP_DIRS.has(item.name)) await walk(full, r);
-      } else if (item.isFile() && !SKIP_EXT.has(path.extname(item.name).toLowerCase())) {
+      } else if ((item.isFile() || item.isSymbolicLink()) && !SKIP_EXT.has(path.extname(item.name).toLowerCase()) && !SKIP_NAMES.test(item.name)) {
         if (entries.length >= MAX_FILES) return;
-        const s = await stat(full);
+        // A linked file is built like any other, so what it leads to counts; a linked folder is not followed (it could loop).
+        const s = await stat(full).catch(() => undefined);
+        if (!s?.isFile()) continue;
         // Very large files are identified by size and time rather than read in full.
         const digest = s.size > MAX_HASHED_BYTES ? `big:${s.size}:${Math.floor(s.mtimeMs)}` : createHash("sha256").update(await readFile(full)).digest("hex");
         entries.push(`${r}\0${digest}`);
@@ -149,6 +159,39 @@ export async function fingerprint(dir: string): Promise<string> {
 }
 
 const file = (dir: string, ...parts: string[]) => path.join(dir, CANVAS_DIR, ...parts);
+
+/**
+ * One writer at a time per project: tools run side by side (a person's two verdicts given at once, the static
+ * analysis finishing with the run), and a read-change-write of the list or a new evidence number must not be lost
+ * or given twice. Not re-entrant: nothing called inside takes it again.
+ */
+const locks = new Map<string, Promise<void>>();
+export async function canvasLock<T>(dir: string, fn: () => Promise<T>): Promise<T> {
+  const key = path.resolve(dir);
+  const before = locks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const mine = before.then(() => new Promise<void>((r) => (release = r)));
+  locks.set(key, mine);
+  await before;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (locks.get(key) === mine) locks.delete(key);
+  }
+}
+
+/** Written whole or not at all, so a reader never sees half a file. */
+async function writeWhole(target: string, data: string): Promise<void> {
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    await writeFile(tmp, data);
+    await rename(tmp, target);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
 
 export async function readEvidence(dir: string): Promise<Evidence[]> {
   let raw: string;
@@ -166,18 +209,37 @@ export async function readEvidenceOutput(dir: string, id: string): Promise<strin
   try { return await readFile(file(dir, "evidence", `${id}.log`), "utf8"); } catch { return undefined; }
 }
 
+/**
+ * What the program itself printed in a run, where the bench kept it apart from its own report. A requirement's
+ * output pattern is matched against this: the report quotes the checks ("FAIL lines matching /hello/"), and a
+ * pattern must not pass on that echo.
+ */
+export async function readProgramOutput(dir: string, id: string): Promise<string | undefined> {
+  if (!/^E\d+$/.test(id)) return undefined;
+  try { return await readFile(file(dir, "evidence", `${id}.out`), "utf8"); } catch { return undefined; }
+}
+
 export async function recordEvidence(
   dir: string,
   entry: Omit<Evidence, "id" | "at" | "fingerprint"> & { fingerprint?: string },
   output: string,
+  /** What the program itself printed, kept apart from the bench's report (see readProgramOutput). */
+  own?: string,
 ): Promise<Evidence> {
-  await mkdir(file(dir, "evidence"), { recursive: true });
-  const existing = await readEvidence(dir);
-  const next = existing.reduce((n, e) => Math.max(n, Number(e.id.slice(1)) || 0), 0) + 1;
-  const evidence: Evidence = { ...entry, id: `E${next}`, at: new Date().toISOString(), fingerprint: entry.fingerprint ?? (await fingerprint(dir)) };
-  await writeFile(file(dir, "evidence", `${evidence.id}.log`), output.length > MAX_LOG_BYTES ? output.slice(-MAX_LOG_BYTES) : output);
-  await appendFile(file(dir, "evidence.jsonl"), JSON.stringify(evidence) + "\n");
-  return evidence;
+  // A step that ran a while should pass the fingerprint taken when it started (the sources it really used).
+  const print = entry.fingerprint ?? (await fingerprint(dir));
+  return canvasLock(dir, async () => {
+    await mkdir(file(dir, "evidence"), { recursive: true });
+    const existing = await readEvidence(dir);
+    const next = existing.reduce((n, e) => Math.max(n, Number(e.id.slice(1)) || 0), 0) + 1;
+    const evidence: Evidence = { ...entry, id: `E${next}`, at: new Date().toISOString(), fingerprint: print };
+    // The start of a long output says what ran and the end says how it ended; the middle is what is dropped.
+    const kept = output.length > MAX_LOG_BYTES ? `${output.slice(0, 16 * 1024)}\n… (${output.length - MAX_LOG_BYTES} characters left out) …\n${output.slice(-(MAX_LOG_BYTES - 16 * 1024))}` : output;
+    await writeFile(file(dir, "evidence", `${evidence.id}.log`), kept);
+    if (own !== undefined) await writeFile(file(dir, "evidence", `${evidence.id}.out`), own.length > MAX_LOG_BYTES ? own.slice(-MAX_LOG_BYTES) : own);
+    await appendFile(file(dir, "evidence.jsonl"), JSON.stringify(evidence) + "\n");
+    return evidence;
+  });
 }
 
 export async function readRequirements(dir: string): Promise<Requirement[]> {
@@ -191,30 +253,57 @@ export async function readRequirements(dir: string): Promise<Requirement[]> {
 
 async function writeRequirements(dir: string, requirements: Requirement[]) {
   await mkdir(file(dir), { recursive: true });
-  await writeFile(file(dir, "requirements.json"), JSON.stringify({ version: 1, requirements }, null, 2) + "\n");
+  await writeWhole(file(dir, "requirements.json"), JSON.stringify({ version: 1, requirements }, null, 2) + "\n");
 }
 
 export async function readRequest(dir: string): Promise<RequestRecord | undefined> {
   try {
     const r = JSON.parse(await readFile(file(dir, "request.json"), "utf8")) as RequestRecord;
-    return typeof r.request === "string" && r.request.trim() ? { request: r.request, answers: Array.isArray(r.answers) ? r.answers : [], stated: Array.isArray(r.stated) ? r.stated : [], at: String(r.at ?? "") } : undefined;
+    return typeof r.request === "string" && r.request.trim() ? { request: r.request, answers: Array.isArray(r.answers) ? r.answers : [], stated: Array.isArray(r.stated) ? r.stated : [], ...(Array.isArray(r.values) && r.values.length ? { values: r.values } : {}), at: String(r.at ?? "") } : undefined;
   } catch {
     return undefined;
   }
 }
 
-export async function writeRequest(dir: string, input: { request: string; answers?: { question: string; answer: string }[]; stated?: string[] }): Promise<RequestRecord> {
+type Values = { name: string; value: string; unit?: string; from?: string }[];
+/** The longest each part of a request may be. A part over its limit is refused, never cut: a statement cut short drops its figure. */
+const LIMITS = { request: 20_000, answer: 2000, stated: 2000, valueName: 80, value: 80, unit: 20, from: 400 } as const;
+
+export async function writeRequest(dir: string, input: { request: string; answers?: { question: string; answer: string; context?: boolean }[]; stated?: string[]; values?: Values }): Promise<RequestRecord> {
   const request = input.request.trim();
   if (!request) throw new Error("The request is empty. Pass the person's own words.");
+  // Answers are numbered A1, A2… in order, and requirements name them by number: dropping an empty one would
+  // renumber the rest, so it is refused instead.
+  const empty = (input.answers ?? []).findIndex((a) => !a.answer.trim());
+  if (empty >= 0) throw new Error(`Answer A${empty + 1} is empty. Pass what the person answered, or leave that question out (the answers after it are then numbered one lower).`);
+  const over = (what: string, text: string, most: number) => { if (text.length > most) throw new Error(`${what} is ${text.length} characters; the most is ${most}. ${what.startsWith("S") ? "Split the statement in two." : "Shorten it, keeping the person's words that matter."}`); return text; };
+  over("The request", request, LIMITS.request);
+  (input.answers ?? []).forEach((a, i) => { over(`Answer A${i + 1}`, a.answer.trim(), LIMITS.answer); over(`The question of A${i + 1}`, a.question.trim(), LIMITS.answer); });
+  const stated = (input.stated ?? []).map((s) => s.trim()).filter(Boolean);
+  stated.forEach((s, i) => over(`${/^S\d+/.exec(s)?.[0] ?? `Statement ${i + 1}`}'s line`, s, LIMITS.stated));
+  if ((input.values ?? []).length > 60) throw new Error(`${input.values!.length} values were given; the most is 60.`);
+  const values = (input.values ?? []).map((v) => ({
+    name: over(`The value name ${v.name.trim().slice(0, 30)}`, v.name.trim(), LIMITS.valueName),
+    value: over(`The value of ${v.name.trim()}`, String(v.value).trim(), LIMITS.value),
+    ...(v.unit?.trim() ? { unit: over(`The unit of ${v.name.trim()}`, v.unit.trim(), LIMITS.unit) } : {}),
+    ...(v.from?.trim() ? { from: over(`The source of ${v.name.trim()}`, v.from.trim(), LIMITS.from) } : {}),
+  })).filter((v) => v.name);
   const record: RequestRecord = {
-    request: request.slice(0, 8000),
-    answers: (input.answers ?? []).map((a) => ({ question: a.question.trim().slice(0, 600), answer: a.answer.trim().slice(0, 600) })).filter((a) => a.answer),
-    stated: (input.stated ?? []).map((s) => s.trim().slice(0, 600)).filter(Boolean),
+    request,
+    answers: (input.answers ?? []).map((a) => ({ question: a.question.trim(), answer: a.answer.trim(), ...(a.context ? { context: true } : {}) })),
+    stated,
+    ...(values.length ? { values } : {}),
     at: new Date().toISOString(),
   };
   await mkdir(file(dir), { recursive: true });
-  await writeFile(file(dir, "request.json"), JSON.stringify(record, null, 2) + "\n");
+  await canvasLock(dir, () => writeWhole(file(dir, "request.json"), JSON.stringify(record, null, 2) + "\n"));
   return record;
+}
+
+/** Whether two records ask for the same thing: the words, the answers, the statements and the values. */
+export function sameRequest(a: RequestRecord | undefined, b: RequestRecord | undefined): boolean {
+  const key = (r: RequestRecord | undefined) => (r ? JSON.stringify([r.request, r.answers, r.stated, r.values ?? []]) : "");
+  return key(a) === key(b);
 }
 
 const METHODS: Method[] = [...STAGE_ORDER, "trace", "manual"];
@@ -231,6 +320,7 @@ export async function addRequirement(dir: string, input: { title: string; statem
   const title = input.title.trim();
   if (!title) throw new Error("A requirement needs a title.");
   if (!METHODS.includes(input.method)) throw new Error(`Unknown verification method "${input.method}".`);
+  return canvasLock(dir, async () => {
   const all = await readRequirements(dir);
   const next = all.reduce((n, r) => Math.max(n, Number(r.id.slice(1)) || 0), 0) + 1;
   const req: Requirement = {
@@ -246,14 +336,17 @@ export async function addRequirement(dir: string, input: { title: string; statem
   };
   await writeRequirements(dir, [...all, req]);
   return req;
+  });
 }
 
 /**
  * Sets the whole requirement list at once, numbered R1… in order. A requirement that is word for word one of the
- * old list keeps its results; any other starts with none.
+ * old list keeps its results; any other starts with none. With `keepResults` false none keeps them: the request
+ * itself changed, so the same words may now ask for something else ("twice a second" became "four times").
  */
-export async function replaceRequirements(dir: string, inputs: { title: string; statement: string; method: Method; expect?: string; from?: string }[]): Promise<Requirement[]> {
-  const old = await readRequirements(dir);
+export async function replaceRequirements(dir: string, inputs: { title: string; statement: string; method: Method; expect?: string; from?: string }[], keepResults = true): Promise<Requirement[]> {
+  return canvasLock(dir, async () => {
+  const old = keepResults ? await readRequirements(dir) : [];
   const out: Requirement[] = inputs.map((input, i) => {
     const title = input.title.trim().slice(0, 120);
     if (!title) throw new Error("A requirement needs a title.");
@@ -266,12 +359,15 @@ export async function replaceRequirements(dir: string, inputs: { title: string; 
   });
   await writeRequirements(dir, out);
   return out;
+  });
 }
 
 export async function removeRequirement(dir: string, id: string): Promise<void> {
-  const all = await readRequirements(dir);
-  if (!all.some((r) => r.id === id)) throw new Error(`No requirement ${id}.`);
-  await writeRequirements(dir, all.filter((r) => r.id !== id));
+  await canvasLock(dir, async () => {
+    const all = await readRequirements(dir);
+    if (!all.some((r) => r.id === id)) throw new Error(`No requirement ${id}.`);
+    await writeRequirements(dir, all.filter((r) => r.id !== id));
+  });
 }
 
 /** In a failed unit-test run: did the requirement this pattern stands for ("^PASS R3\\b") pass in its own test program? */
@@ -286,38 +382,82 @@ export function testPassedOnItsOwn(output: string, expect: string): boolean {
   return !mine.some((sec) => /runtime error:|ERROR: AddressSanitizer|did not compile|exited with 1(?:24|3\d)\b/.test(sec));
 }
 
+/** Boards that are not real hardware: a build for one of them is no image a person can have on their desk. */
+const NOT_A_BOARD = /^(?:native_sim|native_posix|qemu_|unit_testing)/;
+
 /**
- * Attaches evidence to a requirement. When the requirement has an `expect` pattern the
- * verdict is decided here, by matching the captured output — not by whoever asks.
- * Without a pattern the caller's verdict is recorded as a judgement, and a pass is
- * refused when the evidence itself failed.
+ * The firmware a person can have seen working or not on their board: the latest image built for a real board, or
+ * programmed onto one. Failing that, the latest run with pretend pins, which at least ran the code they have.
+ */
+function onTheBoard(ledger: Evidence[]): Evidence | undefined {
+  return ledger.findLast((e) => e.ok && ((e.kind === "build" && typeof e.detail.board === "string" && !NOT_A_BOARD.test(e.detail.board)) || e.kind === "flash"))
+    ?? ledger.findLast((e) => e.ok && e.kind === "simulate");
+}
+
+/** Evidence whose ok says only that the step ran, not that what a requirement asks for happened. */
+const RAN_ONLY = new Set<EvidenceKind>(["simulate", "measure", "serial", "flash", "trace"]);
+
+/**
+ * Attaches evidence to a requirement.
+ *
+ * - A person's verdict (`actor: "user"`) is recorded as they gave it, against the firmware they can have on the board.
+ *   No pattern overrules what a person saw.
+ * - A verdict a rule worked out from a run's own figures (`byCheck`, set only by Deployable's own code, never from a
+ *   tool argument an agent fills) stands as it is.
+ * - With an `expect` pattern the verdict is decided here by matching the captured output, not by whoever asks.
+ * - Otherwise the caller's verdict is a judgement. A pass is refused on a failed step, and on a requirement a rule
+ *   found failing for the same code: a judgement does not overrule a measurement.
  */
 export async function linkEvidence(
   dir: string,
   input: { requirement: string; evidence?: string; verdict?: "pass" | "fail"; note?: string; actor: Actor; byCheck?: boolean; checks?: { text: string; pass: boolean }[] },
 ): Promise<{ requirement: Requirement; link: Link; evidence: Evidence }> {
+  return canvasLock(dir, async () => {
   const all = await readRequirements(dir);
   const req = all.find((r) => r.id === input.requirement);
   if (!req) throw new Error(`No requirement ${input.requirement}.`);
   const ledger = await readEvidence(dir);
-  const evidence = input.evidence
+  const at = new Date().toISOString();
+  let link: Link;
+  let evidence: Evidence | undefined;
+
+  if (input.actor === "user" && !input.byCheck) {
+    if (!input.verdict) throw new Error(`Give the person's verdict on ${req.id}: pass or fail, as they said it.`);
+    evidence = input.evidence ? ledger.find((e) => e.id === input.evidence) : onTheBoard(ledger);
+    if (!evidence) throw new Error(input.evidence ? `No evidence ${input.evidence}.` : "Nothing has been built or run for this project yet, so there is no firmware the person can have tried. Run verify first, then give them the file.");
+    if (input.verdict === "pass" && !evidence.ok) throw new Error(`${evidence.id} is a failed ${STEP_NAME[evidence.kind]}, so it is not firmware that can have worked on the board. Link the person's word to the build they flashed.`);
+    link = { evidence: evidence.id, verdict: input.verdict, by: "user", note: input.note?.slice(0, 500), at };
+    req.links.push(link);
+    await writeRequirements(dir, all);
+    return { requirement: req, link, evidence };
+  }
+
+  evidence = input.evidence
     ? ledger.find((e) => e.id === input.evidence)
     : ledger.findLast((e) => req.method === "manual" || e.kind === req.method);
   if (!evidence) {
     throw new Error(input.evidence ? `No evidence ${input.evidence}.` : `No ${req.method} evidence has been recorded yet. Run that step first.`);
   }
 
-  let link: Link;
-  const at = new Date().toISOString();
   // A reading of the real board that received nothing says nothing about the firmware: the port may be wrong,
   // or the board was not reset. That is recorded as inconclusive, never as a pass and not as a failure.
   const silentBoard = evidence.kind === "serial" && evidence.ok && evidence.detail.bytes === 0;
+  // A rule's failure on these very sources stands until the code (or the check) changes and the run is made again.
+  const ruledFail = req.links.findLast((l) => l.by === "check" && l.verdict === "fail" && ledger.find((e) => e.id === l.evidence)?.fingerprint === evidence!.fingerprint);
+  const judged = (verdict: "pass" | "fail"): Link => {
+    if (verdict === "pass" && !evidence!.ok) throw new Error(`${evidence!.id} is a failed ${STEP_NAME[evidence!.kind]}; it cannot be recorded as passing ${req.id}.`);
+    if (verdict === "pass" && ruledFail) throw new Error(`${req.id} failed its check in ${ruledFail.evidence} on this same code${ruledFail.note ? ` (${ruledFail.note.slice(0, 200)})` : ""}. A judgement does not overrule a measurement: fix the code, or the check if it asked for the wrong figure, and run verify again.`);
+    return { evidence: evidence!.id, verdict, by: input.actor, note: input.note?.slice(0, 500), at };
+  };
+
   if (req.method === "trace") {
-    // Decided from the register values a trace reports, by whoever holds the claims and the trace: only a verdict
-    // worked out that way is recorded, never a judgement, and never a pass on a trace that did not run.
-    if (!input.verdict || !input.byCheck) throw new Error(`${req.id} is decided by the register trace: record the verdict worked out from the trace's values (computed), not a judgement.`);
-    if (input.verdict === "pass" && !evidence.ok) throw new Error(`${evidence.id} is a trace that did not run; it cannot be recorded as passing ${req.id}.`);
-    link = { evidence: evidence.id, verdict: input.verdict, by: "check", note: input.note?.slice(0, 500), at };
+    // Decided from the register values a trace reports, by whoever holds the claims and the trace; never a pass on
+    // a trace that did not run. Only Deployable's own checks are recorded as decided by rule.
+    if (!input.verdict) throw new Error(`${req.id} is decided by the register trace: give the verdict worked out from the trace's values.`);
+    if (evidence.kind !== "trace") throw new Error(`${evidence.id} is a ${STEP_NAME[evidence.kind]}, not a register trace. Run trace with report naming the fields ${req.id} is about, and link that.`);
+    link = input.byCheck
+      ? (input.verdict === "pass" && !evidence.ok ? judged("pass") : { evidence: evidence.id, verdict: input.verdict, by: "check", note: input.note?.slice(0, 500), at })
+      : judged(input.verdict);
   } else if (input.byCheck && input.verdict && evidence.kind !== "serial") {
     // A verdict worked out by a rule from this run's own figures (a timing, a count) stands as it is: the
     // requirement's output pattern is for runs that have no such check, and the figures decide more than it can.
@@ -325,7 +465,7 @@ export async function linkEvidence(
   } else if (req.expect && silentBoard) {
     link = { evidence: evidence.id, verdict: "inconclusive", by: "check", at, note: input.note ?? "Nothing was received from the board, so the output could not be checked. Check the port and press RESET while reading." };
   } else if (req.expect) {
-    const output = (await readEvidenceOutput(dir, evidence.id)) ?? "";
+    const output = (await readProgramOutput(dir, evidence.id)) ?? (await readEvidenceOutput(dir, evidence.id)) ?? "";
     // Case does not decide a requirement: "Heartbeat 1" meets /^heartbeat \d+/. A model fix for a capital letter wastes a run.
     const matched = new RegExp(req.expect, "mi").test(output);
     // A unit-test run fails as a whole when any one test fails. A requirement whose own test printed PASS is not
@@ -340,6 +480,9 @@ export async function linkEvidence(
       note: input.note ?? (matched ? (evidence.ok || ownPass ? undefined : "Output matched, but the step itself failed.") : `Output did not match /${req.expect}/`),
     };
   } else if (!input.verdict && req.method !== "manual") {
+    // That a run ran says nothing about what a requirement asks of it: only a build, an analysis or a test run
+    // decides by succeeding.
+    if (RAN_ONLY.has(evidence.kind)) throw new Error(`${evidence.id} is ${STEP_NAME[evidence.kind] === "emulated run" ? "a run" : `a ${STEP_NAME[evidence.kind]}`}: that it ran says nothing about whether ${req.id} holds. Decide it with a check (verify with a check naming ${req.id}), or give a verdict with a note of what in the output shows it.`);
     link = {
       evidence: evidence.id,
       verdict: evidence.ok ? "pass" : "fail",
@@ -349,22 +492,34 @@ export async function linkEvidence(
     };
   } else {
     if (!input.verdict) throw new Error(`${req.id} is checked by hand, so a verdict (pass or fail) is required.`);
-    if (input.verdict === "pass" && !evidence.ok) throw new Error(`${evidence.id} is a failed ${evidence.kind}; it cannot be recorded as passing ${req.id}.`);
-    link = { evidence: evidence.id, verdict: input.verdict, by: input.byCheck ? "check" : input.actor, note: input.note?.slice(0, 500), at };
+    link = judged(input.verdict);
   }
   req.links.push(link);
   await writeRequirements(dir, all);
   return { requirement: req, link, evidence };
+  });
 }
 
+/**
+ * A requirement's status from its results on the current sources. The latest word from the real board (a person,
+ * or a capture from it) and the latest from anything else are both kept: a failure on either is a failure, so a
+ * later simulated pass does not hide what a person saw fail on the board with the same code.
+ */
 export function viewRequirement(req: Requirement, ledger: Map<string, Evidence>, current: string): RequirementView {
-  const last = req.links.at(-1);
-  const evidence = last ? ledger.get(last.evidence) : undefined;
-  if (!last || !evidence) return { ...req, status: "open" };
-  // A person's verdict on a hand check was made on the real board, whatever evidence it is linked to.
-  const level = req.method === "manual" && last.by === "user" ? "hardware" : evidence.level;
-  if (evidence.fingerprint !== current) return { ...req, status: "stale", level };
-  return { ...req, status: last.verdict === "pass" ? "verified" : last.verdict === "inconclusive" ? "inconclusive" : "failing", level };
+  const linked = req.links.flatMap((l) => { const e = ledger.get(l.evidence); return e ? [{ l, e }] : []; });
+  if (!linked.length) return { ...req, status: "open" };
+  // A person's verdict was made on the real board, whatever evidence it is linked to.
+  const levelOf = (x: { l: Link; e: Evidence }): EvidenceLevel => (x.l.by === "user" ? "hardware" : x.e.level);
+  const now = linked.filter((x) => x.e.fingerprint === current);
+  if (!now.length) {
+    const last = linked.at(-1)!;
+    return { ...req, status: "stale", level: levelOf(last), decided: last.l };
+  }
+  const board = now.filter((x) => levelOf(x) === "hardware").at(-1);
+  const other = now.filter((x) => levelOf(x) !== "hardware").at(-1);
+  const pick = [board, other].find((x) => x?.l.verdict === "fail") ?? [board, other].find((x) => x?.l.verdict === "pass") ?? now.at(-1)!;
+  const status: RequirementStatus = pick.l.verdict === "pass" ? "verified" : pick.l.verdict === "fail" ? "failing" : "inconclusive";
+  return { ...req, status, level: levelOf(pick), decided: pick.l };
 }
 
 export async function canvasState(dir: string): Promise<CanvasState> {
@@ -404,10 +559,10 @@ export async function writeReport(dir: string, projectName: string): Promise<{ p
   else {
     lines.push("| ID | Requirement | Status | Evidence | Where | Decided by |", "|---|---|---|---|---|---|");
     for (const r of state.requirements) {
-      const last = r.links.at(-1);
+      const last = r.decided ?? r.links.at(-1);
       const ev = last ? ledger.get(last.evidence) : undefined;
       lines.push(
-        `| ${r.id} | ${cell(r.title)} | ${r.status === "stale" ? "out of date" : r.status === "open" ? "not verified" : r.status} | ${ev ? `${ev.id} (${STEP_NAME[ev.kind]})` : "—"} | ${ev ? LEVEL_TEXT[ev.level] : "—"} | ${last ? (last.by === "check" ? "automatic check" : `${last.by} judgement`) : "—"} |`,
+        `| ${r.id} | ${cell(r.title)} | ${r.status === "stale" ? "out of date" : r.status === "open" ? "not verified" : r.status} | ${ev ? `${ev.id} (${STEP_NAME[ev.kind]})` : "—"} | ${ev ? (last?.by === "user" ? "seen by the person on the board" : LEVEL_TEXT[ev.level]) : "—"} | ${last ? (last.by === "check" ? "automatic check" : last.by === "user" ? "the person" : "agent judgement") : "—"} |`,
       );
     }
     lines.push("");

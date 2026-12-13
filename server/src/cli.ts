@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { stopAllRuns } from "./exec.js";
 import { Knowledge } from "./knowledge.js";
 import { parseInstrument, type Instrument } from "./scpi.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -144,6 +145,13 @@ async function main() {
     const server = buildMcp({ ...o, defaultProject: names.length === 1 ? names[0] : undefined, noSync: true, connector: true });
     await server.connect(new StdioServerTransport());
     console.error(`deployable-bridge ${BRIDGE_VERSION} on stdio; projects: ${names.map((n) => `${n}=${o.mounts[n]}`).join(", ")}`);
+    // When the session that started this process ends, the builds, simulations and emulators it started end with
+    // it: a background build or a native_sim run left behind would keep a core busy for nothing.
+    const quit = () => { stopAllRuns(); process.exit(0); };
+    process.stdin.on("end", quit);
+    process.stdin.on("close", quit);
+    process.on("SIGINT", quit);
+    process.on("SIGTERM", quit);
     return;
   }
 
@@ -196,7 +204,7 @@ async function main() {
     else if (o.host !== "127.0.0.1" && o.host !== "localhost") lines.push("  Warning: listening beyond loopback. Anyone who can reach this port and has the token can run builds here.", "");
     console.log(lines.join("\n"));
   });
-  const stop = () => server.close(() => process.exit(0));
+  const stop = () => { stopAllRuns(); server.close(() => process.exit(0)); };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
 }

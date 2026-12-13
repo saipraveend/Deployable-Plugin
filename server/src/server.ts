@@ -1,30 +1,30 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { readFileSync, statSync } from "node:fs";
+import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { BUILD_SYSTEMS, detectToolchains, ensureRenode, ensureZephyr, findZephyr } from "./build.js";
-import { Devices, registersBlock } from "./device.js";
+import { BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, findZephyr, renodeOnPath, toolchainProblem } from "./build.js";
+import { Devices, type DeviceFacts } from "./device.js";
 import { findExamples, recordExamples, scoreExamples } from "./examples.js";
-import { STEP_NAME, addRequirement, canvasState, linkEvidence, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeRequirement, replaceRequirements, writeReport, writeRequest } from "./canvas.js";
-import { asked, checkRequirements, parseStated, readSource, refsOf, withQuotes } from "./rules.js";
-import { checkSignals, pinsOfDts, pinsText, runSignals, timelineText, type SignalCheck } from "./signals.js";
+import { STEP_NAME, addRequirement, canvasState, fingerprint, linkEvidence, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeRequirement, replaceRequirements, sameRequest, writeReport, writeRequest, type Link } from "./canvas.js";
+import { asked, carries, checkRequirements, figureOfValue, parseStated, readSource, sourceRefs, withQuotes } from "./rules.js";
+import { checkSignals, lineText, missingSignals, pinsOfDts, pinsText, runPinNames, runSignals, signalLines, timelineText, type CheckResult, type SignalCheck } from "./signals.js";
 import { writeResultPage, writeSignals } from "./page.js";
-import { readRecording } from "./recording.js";
-import { unaskedKinds } from "./parts.js";
-import { boardDeclares, boardFileText, boardText, lessonOfBuild, noteBuildFailure, readTarget, traceText, writeTarget } from "./target.js";
+import { readRecording, recordingSignals } from "./recording.js";
+import { personsWords, unaskedKinds } from "./parts.js";
+import { boardAbout, buildSignature, firmwareFor, lessonOfBuild, noteBuildFailure, overlayFile, readTarget, traceText, writeTarget } from "./target.js";
 import { Engine, safeArg, type ActionResult } from "./engine.js";
 import { BOARD_PACKS } from "./packs.js";
 import { run } from "./exec.js";
 import type { Instrument } from "./scpi.js";
 import { listSerialPorts } from "./serial.js";
-import { experienceStats, lessonsFor, readLessons, recordRun } from "./experience.js";
+import { experienceStats, lessonScope, lessonsFor, noteLessonsShown, readLessons, recordRun, scoreShownLessons } from "./experience.js";
 import { advise, recordInGraph, tagLessons } from "./graph.js";
 import { QUERY_CHARS, shortQuery, type Knowledge } from "./knowledge.js";
-import { boundedTrace } from "./trace.js";
+import { boundedTrace, canonicalField, leanStimulated } from "./trace.js";
 import { paidModels, relayChat, stepModels } from "./llm.js";
 import { SESSION_PREFIX, sessionOk, sessionExpired } from "./session.js";
 import { createShare, readShare } from "./share.js";
@@ -33,7 +33,7 @@ import { artifactsIn, insideProject } from "./workspace.js";
 import { qemuMachines } from "./simulate.js";
 import { WorkspaceStore } from "./workspace.js";
 
-export const BRIDGE_VERSION = "0.2.0";
+export const BRIDGE_VERSION = "0.3.0";
 /**
  * The protocol this bench speaks. A studio states the number it needs (REQUIRED_BENCH_PROTOCOL in the core) and
  * does not start a run on a bench below it. Raise both together whenever the conductor comes to rely on
@@ -106,9 +106,18 @@ const fromAction = (r: ActionResult) => text(r.report, !r.ok);
  * once a second, so a person can see that a long step is working and what it is doing.
  */
 type Extra = { _meta?: { progressToken?: string | number }; sendNotification: (n: { method: "notifications/progress"; params: { progressToken: string | number; progress: number; message?: string } }) => Promise<void> };
+const progressFns = new WeakMap<object, (chunk: string) => void>();
 function progressOf(extra: Extra): ((chunk: string) => void) | undefined {
   const token = extra._meta?.progressToken;
   if (token === undefined) return undefined;
+  // One counter per call: a client may drop progress that does not rise, and one call can have several steps.
+  const known = progressFns.get(extra);
+  if (known) return known;
+  const fn = progressCounter(extra, token);
+  progressFns.set(extra, fn);
+  return fn;
+}
+function progressCounter(extra: Extra, token: string | number): (chunk: string) => void {
   let n = 0;
   let last = 0;
   let pending = "";
@@ -132,8 +141,71 @@ const guard = async (fn: () => Promise<ReturnType<typeof text>>) => {
 const READ = { readOnlyHint: true, openWorldHint: false } as const;
 const ACT = { readOnlyHint: false, destructiveHint: false, openWorldHint: false } as const;
 const HARDWARE = { readOnlyHint: false, destructiveHint: true, openWorldHint: false } as const;
+/** Writes evidence and may download and install what it needs (Zephyr's modules, Renode, a chip's pack) the first time. */
+const FETCHES = { readOnlyHint: false, destructiveHint: false, openWorldHint: true } as const;
 
-const LEAN_TOOLS = new Set(["plan", "verify", "recording", "requirement_witness", "starter", "build", "simulate", "requirement_link", "result_page", "flash", "serial_capture", "device_facts", "device_registers", "device_settings_check", "trace"]);
+/**
+ * Work that outlives the tool call that started it, and what this process told the agent about the page, by project
+ * folder. Module-wide, so a bench that builds a server per request (HTTP) still finds them.
+ */
+const building = new Map<string, { job: Promise<ActionResult>; board: string; fingerprint: string; result?: ActionResult }>();
+const tracing = new Map<string, { job: Promise<string>; image: string }>();
+const pageOpened = new Set<string>();
+const pageShown = new Set<string>();
+/** Where the open project of each starting directory is remembered, so a resumed session finds it. */
+const openFile = (workspaceDir: string) => path.join(path.dirname(workspaceDir), "open-projects.json");
+/** The first compiler and linker errors of a build log, for the top of a reply: the cause is rarely at the end. */
+function firstErrors(log: string): string {
+  const lines = log.split("\n").filter((l) => /(?:\berror\b:|fatal error|undefined reference|No such file|Error \d+$|CMake Error)/.test(l)).map((l) => l.trim().slice(0, 300));
+  const unique = [...new Set(lines)].slice(0, 8);
+  return unique.length ? `\nFIRST ERRORS:\n${unique.join("\n")}` : "";
+}
+/**
+ * The facts of a chip cut down to the peripherals and pins asked about: a whole chip is some 15 KB of text, most of
+ * it pins and peripherals the code never touches. What was asked for and is not there is said in `missing`.
+ */
+export function narrowFacts(facts: DeviceFacts, only?: string[]): DeviceFacts {
+  if (!only?.length) return facts;
+  const asked = only.map((n) => n.trim().toUpperCase());
+  const periph = new Set(facts.peripherals.filter((p) => asked.includes(p.toUpperCase())).map((p) => p.toUpperCase()));
+  const pinNames = new Set(Object.keys(facts.pins ?? {}).filter((p) => asked.includes(p.toUpperCase())));
+  const carries = (signals: string[]) => signals.some((sig) => periph.has(sig.toUpperCase().split("_")[0]!));
+  const pins = facts.pins ? Object.fromEntries(Object.entries(facts.pins).filter(([p, sigs]) => pinNames.has(p) || carries(sigs)).map(([p, sigs]) => [p, pinNames.has(p) ? sigs : sigs.filter((sig) => periph.has(sig.toUpperCase().split("_")[0]!))])) : undefined;
+  const ofPeriph = <T,>(rec?: Record<string, T>) => rec ? Object.fromEntries(Object.entries(rec).filter(([k]) => periph.has(k.split(".")[0]!.toUpperCase()))) : undefined;
+  const unknown = asked.filter((n) => !periph.has(n) && ![...pinNames].some((p) => p.toUpperCase() === n));
+  return {
+    ...facts,
+    peripherals: facts.peripherals.filter((p) => periph.has(p.toUpperCase())),
+    ...(pins ? { pins } : {}),
+    ...(facts.af ? { af: Object.fromEntries(Object.entries(facts.af).filter(([p]) => pins && p in pins)) } : {}),
+    ...(facts.widths ? { widths: ofPeriph(facts.widths) } : {}),
+    ...(facts.enables ? { enables: ofPeriph(facts.enables) } : {}),
+    ...(facts.clockSelects ? { clockSelects: ofPeriph(facts.clockSelects) } : {}),
+    ...(facts.bases ? { bases: ofPeriph(facts.bases) } : {}),
+    ...(facts.clockLimits ? { clockLimits: facts.clockLimits.filter((l) => l.instances.some((i) => periph.has(i.toUpperCase()))) } : {}),
+    ...(facts.accelerators ? { accelerators: facts.accelerators.filter((a) => periph.has(a.split(":")[0]!.trim().toUpperCase())) } : {}),
+    missing: [...facts.missing, ...(unknown.length ? [`${unknown.join(", ")}: no such peripheral or pin on ${facts.device ?? facts.part} (it has ${facts.peripherals.length} peripherals${facts.pins ? ` and ${Object.keys(facts.pins).length} pins` : ""}; call without only for the whole list)`] : [])],
+  };
+}
+
+const projectName = (base: string, full: string) => path.relative(base, full).split(path.sep).join("-").replace(/[^A-Za-z0-9_.-]/g, "_") || "default";
+/** At start: the folder a plan opened earlier from this starting directory, unless the bench was given its own. */
+function reopenProject(opts: BridgeOptions, store: WorkspaceStore): void {
+  const base = process.cwd();
+  const mounts = store.mounts as Record<string, string>;
+  const implicit = opts.defaultProject === "default" && Object.keys(mounts).length === 1 && mounts.default === base;
+  if (!implicit) return;
+  let full: string | undefined;
+  try { full = (JSON.parse(readFileSync(openFile(opts.workspaceDir), "utf8")) as Record<string, string>)[base]; } catch { return; }
+  if (!full || full === base || !full.startsWith(base + path.sep)) return;
+  try { if (!statSync(full).isDirectory()) return; } catch { return; }
+  const name = projectName(base, full);
+  mounts[name] = full;
+  opts.defaultProject = name;
+}
+
+const LEAN_ORDER = ["plan", "verify", "result_page", "requirement_witness", "recording", "requirement_link", "device_facts", "device_registers", "device_settings_check", "trace", "starter", "build", "simulate", "flash", "serial_capture"];
+const LEAN_TOOLS = new Set(LEAN_ORDER);
 const LEAN_INSTRUCTIONS = "Deployable builds and runs firmware and decides what passed. For a firmware request follow the firmware skill: plan, write the code, verify. Never call a simulated run a run on hardware.";
 
 const INSTRUCTIONS = `Deployable gives you an embedded bench and a canvas for proving firmware works.
@@ -162,14 +234,17 @@ function modelRanking(workspaceDir: string): { ranking?: { requirements: string[
 
 export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new WorkspaceStore(opts.workspaceDir, opts.mounts)): McpServer {
   const server = new McpServer({ name: "deployable-bridge", version: BRIDGE_VERSION }, { instructions: opts.lean ? LEAN_INSTRUCTIONS : INSTRUCTIONS });
-  if (opts.lean) {
-    const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
-    (server as unknown as { registerTool: (...args: unknown[]) => unknown }).registerTool = (...args) => (LEAN_TOOLS.has(args[0] as string) ? register(...args) : undefined);
-  }
+  // In lean mode only the flow's tools are offered, the flow's own first (plan, verify…): a model reads the list in
+  // order. They are registered once every definition is known, at the end of this function.
+  const deferred: unknown[][] = [];
+  const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
+  if (opts.lean) (server as unknown as { registerTool: (...args: unknown[]) => unknown }).registerTool = (...args) => { if (LEAN_TOOLS.has(args[0] as string)) deferred.push(args); return undefined; };
   const engine = new Engine(opts);
+  // A session resumed after the bench restarted still works on the folder its plan opened.
+  if (opts.connector) reopenProject(opts, store);
   const system = z.enum(BUILD_SYSTEMS).optional().describe("Build system. Detected from the project files when omitted");
   const project = opts.defaultProject
-    ? z.string().optional().describe(`Project name. Omit to use "${opts.defaultProject}" (${store.projectDir(opts.defaultProject)})`)
+    ? z.string().optional().describe(opts.connector ? "The project's folder, relative to the starting directory. Omit to use the project plan last opened" : `Project name. Omit to use "${opts.defaultProject}" (${store.projectDir(opts.defaultProject)})`)
     : z.string().describe("Project identifier");
   const optionalProject = z.string().optional().describe("Project whose evidence ledger records this. Omit to use the default project, if there is one");
 
@@ -181,20 +256,37 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
   /** Directory of a project that already has files; actions refuse to run on nothing. */
   const dirOf = async (name: string | undefined): Promise<string> => {
     const p = resolve(name);
-    if (!(await store.exists(p))) throw new Error("Nothing has been synced for this project yet.");
-    return store.projectDir(p);
+    if (await store.exists(p)) return store.projectDir(p);
+    // An agent run on its own names the folder it wrote the code in (fw/blink): that is the project.
+    if (opts.connector) {
+      const found = await existingFolder(p);
+      if (found) return found;
+      throw new Error(`No project "${p}". Pass the project's folder (relative to ${process.cwd()}) as project, or call plan with that folder.`);
+    }
+    throw new Error("Nothing has been synced for this project yet.");
   };
+  /** A folder that already exists inside the starting directory, mounted as a project under its own name. */
+  const existingFolder = async (folder: string): Promise<string | undefined> => {
+    const base = process.cwd();
+    const full = path.resolve(base, folder);
+    if (full !== base && !full.startsWith(base + path.sep)) return undefined;
+    if (!(await stat(full).then((s) => s.isDirectory(), () => false))) return undefined;
+    const name = projectName(base, full);
+    (store.mounts as Record<string, string>)[name] = full;
+    return full;
+  };
+
   /** Like dirOf, but tolerates the absence of any project (for bench tools usable without one). */
   const maybeDir = async (name: string | undefined): Promise<string | undefined> => {
     const p = name ?? opts.defaultProject;
     return p && (await store.exists(p)) ? store.projectDir(p) : undefined;
   };
 
-  /** A mark of the request and the requirement list as they were when the check last passed. */
+  /** A mark of the request, its values and the requirement list as they were when the check last passed. */
   const checkKey = async (dir: string): Promise<string> => {
     const record = await readRequest(dir);
     const reqs = await readRequirements(dir);
-    return createHash("sha256").update(JSON.stringify([record?.request ?? "", record?.answers ?? [], record?.stated ?? [], reqs.map((r) => [r.id, r.title, r.statement, r.from ?? ""])])).digest("hex").slice(0, 16);
+    return createHash("sha256").update(JSON.stringify([record?.request ?? "", record?.answers ?? [], record?.stated ?? [], record?.values ?? [], reqs.map((r) => [r.id, r.title, r.statement, r.from ?? "", r.method])])).digest("hex").slice(0, 16);
   };
   const checkedFile = (dir: string) => path.join(dir, ".deployable", "checked.json");
   const isChecked = async (dir: string): Promise<boolean> => {
@@ -206,18 +298,22 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     // With no request recorded, the list is one a person wrote (the agent's own requirement_add refuses to add to
     // it): it stands as written.
     if (!(await readRequest(dir))) return;
-    if (!(await isChecked(dir))) throw new Error("The requirements have not passed requirements_check since they or the request last changed. Run requirements_check, fix what it finds, then attach results.");
+    if (!(await isChecked(dir))) throw new Error(opts.lean
+      ? "The requirements have not passed the check against the request since they or the request last changed. Call plan again with a corrected list until it reports no findings, then call verify."
+      : "The requirements have not passed requirements_check since they or the request last changed. Run requirements_check, fix what it finds, then attach results.");
   };
 
   type Values = { name: string; value: string; unit?: string; from?: string }[] | undefined;
   /** The request rules over the project's requirement list. A clean result is remembered until the list or the request changes. */
-  const requestCheck = async (dir: string, values: Values): Promise<{ ok: boolean; message: string }> => {
+  const requestCheck = async (dir: string, given: Values): Promise<{ ok: boolean; message: string }> => {
         const record = await readRequest(dir);
+        const values = given ?? record?.values;
         if (!record) return { ok: false, message: "No request is recorded for this project. Record the person's own words first." };
         const reqs = await readRequirements(dir);
         if (!reqs.length) return { ok: false, message: "There are no requirements yet. Give each with its source (from)." };
         const stated = parseStated(record.stated.map((s) => (/^STATED\s*:/i.test(s) ? s : `STATED: ${s}`)).join("\n"));
-        const findings = checkRequirements({ request: record.request, answers: record.answers.length, stated, requirements: reqs.map((r) => ({ title: r.title, statement: r.statement, from: r.from })), values });
+        const contextAnswers = record.answers.flatMap((a, i) => (a.context ? [i + 1] : []));
+        const findings = checkRequirements({ request: record.request, answers: record.answers.length, contextAnswers, stated, requirements: reqs.map((r) => ({ title: r.title, statement: r.statement, from: r.from })), values });
         // The engine numbers the cards R1… in order; the canvas ids can have gaps after a removal.
         const idOf = (ref: string) => (/^R\d+$/.test(ref) ? reqs[Number(ref.slice(1)) - 1]?.id ?? ref : ref);
         const lines = findings.map((f) => `- ${f.problem.replace(/\bR\d+\b/g, idOf)}${f.fix ? ` ${f.fix}` : ""}`);
@@ -225,46 +321,67 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // nothing the device does: it is not a requirement.
         // That the project builds is checked for every project and is nothing the device does.
         for (const r of reqs.filter((x) => x.method === "build" || x.method === "analyze")) lines.push(`- ${r.id} (${r.title}) is checked by the ${r.method === "build" ? "build" : "analysis"}, which every project gets anyway. Remove it: requirements say what the device does, and are shown by a run (simulate) or by the person at the board (manual).`);
-        const contextOnly = reqs.filter((r) => { const f = refsOf(r.from); return f.a.length === 0 && f.s.length > 0 && f.s.every((n) => stated.find((x) => x.n === n)?.context); });
+        // Read as the engine reads it: quoted words count for the statements they fall in, as S2 does.
+        const contextOnly = reqs.filter((r) => { const f = sourceRefs(r.from, stated, record.request); return f.s.length + f.a.length > 0 && f.s.every((n) => stated.find((x) => x.n === n)?.context) && f.a.every((n) => contextAnswers.includes(n)); });
         for (const r of contextOnly) lines.push(`- ${r.id} (${r.title}) comes only from words listed as context, which ask for nothing to be built. If those words do ask for something, list them with what they ask and not as context; otherwise remove the requirement.`);
         const notAsked = reqs.filter((r) => !r.from?.trim() || !asked(readSource(withQuotes(r.from, stated, record.request), record.request, record.answers.length)));
         for (const r of notAsked) lines.push(`- ${r.id} (${r.title}) names no words of the request and no answer as its source, so it was not asked for. Remove it, or give the words of the request it comes from.`);
         // A requirement that speaks of a kind of part the person never mentioned has added it.
-        const personsWords = `${record.request} ${record.answers.map((x) => `${x.question} ${x.answer}`).join(" ")}`;
+        const said = personsWords(record);
         for (const r of reqs) {
-          const added = unaskedKinds(`${r.title} ${r.statement}`, personsWords);
+          const added = unaskedKinds(`${r.title} ${r.statement}`, said);
           if (added.length) lines.push(`- ${r.id} (${r.title}) speaks of ${added.join(" and ")}, and neither the request nor an answer mentions one. Ask the person whether they want it, and pass their answer; otherwise remove it.`);
         }
         if (!lines.length) {
           await writeFile(checkedFile(dir), JSON.stringify({ key: await checkKey(dir), at: new Date().toISOString() }) + "\n");
           return { ok: true, message: `All ${reqs.length} requirements come from the request, and the request is covered. No findings. Show the list to the person for approval before writing code.` };
         }
-        return { ok: false, message: `${lines.length} finding${lines.length === 1 ? "" : "s"}:\n${lines.join("\n")}` };
+        await rm(checkedFile(dir), { force: true });
+        return { ok: false, message: `${lines.length} finding${lines.length === 1 ? "" : "s"}:\n${lines.join("\n")}${opts.lean ? "\nCall plan again with the corrected list; each call replaces the list." : ""}` };
   };
 
-  /** Makes a folder under the starting directory the project the other tools work on. */
+  /** Makes a folder under the starting directory the project the other tools work on, and remembers it. */
   const openProject = async (folder: string): Promise<string> => {
         const base = process.cwd();
         const full = path.resolve(base, folder);
         if (full !== base && !full.startsWith(base + path.sep)) throw new Error("The project folder must be inside the directory the agent was started in.");
         await mkdir(full, { recursive: true });
-        const name = path.relative(base, full).split(path.sep).join("-").replace(/[^A-Za-z0-9_.-]/g, "_") || "default";
+        const name = projectName(base, full);
         (store.mounts as Record<string, string>)[name] = full;
         opts.defaultProject = name;
+        await rememberOpen(base, full).catch(() => undefined);
         return `Project "${name}" is ${full}. Write the firmware's files there; the other tools now use it when no project is named.`;
   };
-
+  const rememberOpen = async (base: string, full: string) => {
+        const file = openFile(opts.workspaceDir);
+        let all: Record<string, string> = {};
+        try { all = JSON.parse(await readFile(file, "utf8")) as Record<string, string>; } catch { /* first */ }
+        all[base] = full;
+        // Kept small: the most recent folders only.
+        const kept = Object.fromEntries(Object.entries(all).slice(-200));
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, JSON.stringify(kept, null, 1) + "\n");
+  };
   type SignalArgs = { seconds?: number; inputs?: { name: string; atMs: number; active?: boolean; millivolts?: number }[]; checks?: SignalCheck[] };
+  type SignalsOutcome = { ok: boolean; message: string; results: CheckResult[]; evidence?: string; setup?: boolean };
   /** A simulated run with its checks decided, recorded as evidence and attached to the requirements the checks name. */
-  const signalsRun = async (dir: string, { seconds, inputs, checks }: SignalArgs, extra: Extra & { signal?: AbortSignal }): Promise<{ ok: boolean; message: string }> => {
+  const signalsRun = async (dir: string, { seconds, inputs, checks }: SignalArgs, extra: Extra & { signal?: AbortSignal }): Promise<SignalsOutcome> => {
         if (checks?.some((c) => c.requirement)) await needChecked(dir);
+        const reqs = await readRequirements(dir);
+        const unknown = [...new Set((checks ?? []).map((c) => c.requirement).filter((id): id is string => Boolean(id) && !reqs.some((r) => r.id === id)))];
+        if (unknown.length) return { ok: false, results: [], message: `No requirement ${unknown.join(", ")}: the list has ${reqs.map((r) => r.id).join(", ") || "none"}. Name the requirement each check decides.` };
+        // The sources the run really used: an edit made while it runs does not make its result current.
+        const sources = await fingerprint(dir);
         const r = await runSignals(dir, { seconds: seconds ?? 5, inputs, signal: extra.signal, onOutput: progressOf(extra) });
-        if (!r.ok || !r.run) return { ok: false, message: r.report };
+        if (!r.ok || !r.run) return { ok: false, results: [], message: r.report, ...(r.setup ? { setup: true } : {}) };
         const results = checkSignals(r.run, checks ?? []);
         const checkLines = results.length ? `\n\nCHECKS:\n${results.map((c) => c.text).join("\n")}` : "";
         const full = `${r.report}${checkLines}`;
         const names = [...new Set(r.run.pins.map((p) => p.name))];
-        const ev = await recordEvidence(dir, { kind: "simulate", level: "simulated", ok: true, summary: `native_sim: ${r.run.seconds} s, ${names.length} pin${names.length === 1 ? "" : "s"} changed, ${r.run.lines.length} lines printed`, command: r.command, actor: "agent", detail: { engine: "native_sim", seconds: r.run.seconds } }, full);
+        const failed = results.filter((c) => !c.pass).length;
+        // A line Zephyr's logging printed matches a pattern with or without its "module: " prefix.
+        const printedText = r.run.lines.flatMap((l) => (l.source ? [l.text, lineText(l)] : [l.text])).join("\n");
+        const ev = await recordEvidence(dir, { kind: "simulate", level: "simulated", ok: true, fingerprint: sources, summary: `native_sim: ${r.run.seconds} s, ${names.length} pin${names.length === 1 ? "" : "s"} changed, ${r.run.lines.length} lines printed${results.length ? `; ${results.length - failed} of ${results.length} checks passed` : ""}`, command: r.command, actor: "agent", detail: { engine: "native_sim", seconds: r.run.seconds, checks: results.length, failed } }, full, printedText);
         // One result per requirement: it passes when every check that names it passes.
         const linked: string[] = [];
         for (const id of [...new Set(results.map((c) => c.check.requirement).filter((x): x is string => Boolean(x)))]) {
@@ -275,16 +392,42 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
             linked.push(`${id}: ${pass ? "pass" : "fail"}, decided by rule`);
           } catch (err) { linked.push(`${id}: not attached (${(err as Error).message})`); }
         }
+        // A requirement whose own output pattern decides it, and that no check named, is decided by the lines this run
+        // printed (and nothing else in the report, which quotes the checks).
+        const printed = printedText;
+        // As for checks, a result is attached only to a list that has passed the check against the request.
+        const listOk = !opts.connector || !(await readRequest(dir)) || (await isChecked(dir));
+        for (const q of listOk ? reqs.filter((x) => x.method === "simulate" && x.expect && !results.some((c) => c.check.requirement === x.id)) : []) {
+          let matched = false;
+          try { matched = new RegExp(q.expect!, "mi").test(printed); } catch { continue; }
+          try {
+            await linkEvidence(dir, { requirement: q.id, evidence: ev.id, verdict: matched ? "pass" : "fail", note: matched ? `A printed line matched /${q.expect}/.` : `No printed line matched /${q.expect}/.`, checks: [{ text: `${matched ? "PASS" : "FAIL"} printed lines match /${q.expect}/`, pass: matched }], actor: "agent", byCheck: true });
+            linked.push(`${q.id}: ${matched ? "pass" : "fail"}, decided by its output pattern /${q.expect}/`);
+          } catch (err) { linked.push(`${q.id}: not attached (${(err as Error).message})`); }
+        }
+        // A check holds the code to the person's figure. One whose figure no value of the plan gives (nor half or twice
+        // one: a toggle is half a period) may have been moved to fit the code: said, not refused, as it may be worked out.
+        const planned = (await readRequest(dir))?.values ?? [];
+        const figures = planned.map((v) => figureOfValue(v)).filter((f): f is NonNullable<typeof f> => Boolean(f));
+        const unitOf = (m: string) => (m.endsWith("_ms") ? "ms" : m.endsWith("_us") ? "us" : undefined);
+        const unheld = figures.length ? (checks ?? []).filter((c) => {
+          const unit = c.requirement && c.op !== ">=" && c.op !== "<=" ? unitOf(c.measure) : undefined;
+          return unit && ![1, 0.5, 2].some((k) => figures.some((f) => carries({ value: c.expect * k, unit }, f) || carries({ value: c.expect / k, unit }, f)));
+        }) : [];
+        const unheldNote = unheld.length ? `\n\nNOT FROM THE PLAN'S VALUES: ${unheld.map((c) => `${c.requirement}'s ${c.measure} expects ${c.expect}`).join("; ")}, a figure no value of the plan gives (${planned.slice(0, 6).map((v) => `${v.name} = ${v.value}${v.unit ? ` ${v.unit}` : ""}`).join(", ")}). A check holds the code to the person's figure: unless it is worked out from theirs, use theirs.` : "";
         await writeSignals(dir, { evidence: ev.id, run: r.run, board: r.board, checks: results });
-        // The caller gets the figures and the start of the events; the ledger keeps everything.
         // The caller gets the figures and the checks first, then the start of the printed lines and events.
         const cut = r.report.indexOf("\nPRINTED");
         const head = cut < 0 ? r.report : r.report.slice(0, cut).trimEnd();
         const lists = cut < 0 ? "" : r.report.slice(cut);
         const brief = `${head}${checkLines}${lists ? `\n${lists.length > (opts.lean ? 700 : 2500) ? `${lists.slice(0, opts.lean ? 700 : 2500)}\n… (the rest is in the evidence record)` : lists}` : ""}`;
         const picture = timelineText(r.run);
-        return { ok: true, message: `${picture ? `TIMELINE (show this block to the person exactly as it is, in a code block):\n${picture}\n\n` : ""}${brief}\n\n[Recorded as evidence ${ev.id}: simulated run]${linked.length ? `\n${linked.join("\n")}` : ""}` };
+        return { ok: true, results, evidence: ev.id, message: `${picture ? `TIMELINE (show this block to the person exactly as it is, in a code block):\n${picture}\n\n` : ""}${brief}\n\n[Recorded as evidence ${ev.id}: simulated run]${linked.length ? `\n${linked.join("\n")}` : ""}${unheldNote}` };
   };
+
+  /** What a person reads about one result: who decided it, and how. */
+  const linkWords = (id: string, evidence: { id: string; kind: keyof typeof STEP_NAME }, link: Link) =>
+    `${id} ← ${evidence.id} (${STEP_NAME[evidence.kind]}): ${link.verdict}, ${link.by === "check" ? "decided by an automatic check" : link.by === "user" ? "as the person said" : "your judgement (not a rule)"}${link.note ? `. ${link.note}` : ""}`;
 
   /* ───── workspace ───── */
 
@@ -334,6 +477,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     { description: "Report which firmware emulators are installed (QEMU, Renode) and which microcontroller machines QEMU can emulate.", inputSchema: {}, annotations: READ },
     async () => {
       const machines = await qemuMachines();
+      renodeOnPath();
       const renode = await run("renode", ["--version"], { timeoutMs: 15_000 });
       return text(
         [
@@ -360,10 +504,13 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         board: z.string().optional().describe("Zephyr board or ESP-IDF target"),
         environment: z.string().optional().describe("PlatformIO environment name"),
       },
-      annotations: ACT,
+      annotations: FETCHES,
     },
     ({ project, system, action, board, environment }, extra) =>
-      guard(() => store.exclusive(resolve(project), async () => fromAction(await engine.build(await dirOf(project), { system, action, board, environment }, { signal: extra.signal, onOutput: progressOf(extra as Extra) })))),
+      guard(() => store.exclusive(resolve(project), async () => {
+        const dir = await dirOf(project);
+        return fromAction(await engine.build(dir, { system, action, board, environment }, { signal: extra.signal, onOutput: progressOf(extra as Extra) }));
+      })),
   );
 
   server.registerTool(
@@ -371,7 +518,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     {
       description: "Run static analysis on the project (cppcheck for C and C++, clippy for Rust) and return the findings. Finds bug patterns and risky constructs without running the code.",
       inputSchema: { project, analyzer: z.enum(["cppcheck", "clippy"]).optional().describe("Chosen from the project when omitted") },
-      annotations: READ,
+      annotations: ACT,
     },
     ({ project, analyzer }, extra) => guard(() => store.exclusive(resolve(project), async () => fromAction(await engine.analyze(await dirOf(project), { analyzer }, { signal: extra.signal, onOutput: progressOf(extra as Extra) })))),
   );
@@ -379,7 +526,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
   server.registerTool(
     "simulate",
     {
-      description: "Run the project's built firmware on an emulated board and return what it printed on its UART, plus emulator diagnostics. Needs no hardware. Build first. The firmware runs for `seconds` and is then stopped.",
+      description: "Run the project's built firmware on an emulated chip (QEMU or Renode) and return what it printed on its UART, plus emulator diagnostics. For bare-metal starter projects; a Zephyr project is run and checked with verify instead. Needs no hardware. Build first. The firmware runs for `seconds` and is then stopped.",
       inputSchema: {
         project,
         engine: z.enum(["qemu", "renode"]).describe("Emulator to use"),
@@ -390,7 +537,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         send: z.string().min(1).max(400).optional().describe("QEMU only: text sent to the firmware's console after it has started, as typed (printable characters, tabs and line ends). The report says it was sent; an emulator that cannot send refuses the run"),
         sendAfterMs: z.number().min(0).max(30000).optional().describe("How long after the start the text is sent, default 1000"),
       },
-      annotations: READ,
+      annotations: FETCHES,
     },
     ({ project, engine: sim, machine, firmware, seconds, uart, send, sendAfterMs }, extra) =>
       guard(() => store.exclusive(resolve(project), async () => fromAction(await engine.simulate(await dirOf(project), { engine: sim, machine, firmware, seconds, uart, ...(send !== undefined ? { send } : {}), ...(sendAfterMs !== undefined ? { sendAfterMs } : {}) }, { signal: extra.signal, onOutput: progressOf(extra as Extra) })))),
@@ -403,7 +550,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       inputSchema: {
         project,
         part: z.string().min(3).max(40).describe("The chip's part number, e.g. STM32G431RB"),
-        firmware: z.string().max(200).optional().describe("Path of the ELF inside the project. Defaults to firmware.elf"),
+        firmware: z.string().max(200).optional().describe("Path of the ELF inside the project. Defaults to Zephyr's build/zephyr/zephyr.elf, else the newest .elf"),
         seconds: z.number().min(0.01).max(5).optional().describe("Virtual time to run for, default 0.2"),
         report: z.array(z.string().max(120)).max(60).optional().describe("Names to report on whether or not the firmware wrote them: PERIPHERAL.REGISTER.FIELD (its final value, the reset value if never written) or IRQ name-or-number. Names the SVD does not have come back under `unknown`"),
         keep: z.boolean().optional().describe("Keep this trace as evidence (its id comes back as `evidence`), so that a requirement can be linked to it. A trace asked to `report` on names is kept in any case"),
@@ -413,12 +560,12 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           afterMs: z.number().min(0.1).max(200).optional().describe("How long after the stimulus before it, or after the start, in the run's own time. Default 10"),
         })).max(4).optional().describe("Values the tracer writes into register fields while the image runs, in order, each standing in for an input changing. The run then lasts as long as they take plus one more stretch (`seconds` is not used), at a fixed, slow instruction rate that is reported. `stimulated` gives, for each field named in `report`, the values the firmware's own writes gave it before the first stimulus and after each one. Each entry of `stimuli` in the answer says whether the write changed the field (`changed`), and `stimulated.steps` how often the firmware read the register before and after it. A field the SVD does not have, or one in a register of the processor core itself (not plain memory): the image is traced without any stimulus and the answer says so"),
       },
-      annotations: READ,
+      annotations: FETCHES,
     },
     ({ project, part, firmware, seconds, report: asked, keep, stimuli }, extra) =>
       guard(() => store.exclusive(resolve(project), async () => {
         const dir = await dirOf(project);
-        const pick = firmware ?? "firmware.elf";
+        const pick = firmware ?? ((await insideProject(dir, "build/zephyr/zephyr.elf")) ? "build/zephyr/zephyr.elf" : (await artifactsIn(dir)).find((a) => /\.(?:elf|axf)$/i.test(a.path))?.path ?? "firmware.elf");
         if (!/\.(?:elf|axf)$/i.test(pick)) return text("Only an ELF image can be traced.", true);
         // Only an image that is really inside the project (a link that leads out is refused).
         const full = await insideProject(dir, pick);
@@ -439,8 +586,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // fields asked about and the image's settings, and the full record stays with the evidence.
         if (opts.lean) {
           const r = report as typeof report & { fields?: Record<string, number>; notWritten?: string[]; unknown?: string[]; settings?: string[] };
-          const askedFields = Object.fromEntries((asked ?? []).filter((n) => r.fields && n in r.fields).map((n) => [n, r.fields![n]]));
-          return text([traceText(part, report as Parameters<typeof traceText>[1]), asked?.length ? `Reported: ${JSON.stringify(askedFields)}${r.notWritten?.length ? `; never written (reset value): ${r.notWritten.join(", ")}` : ""}${r.unknown?.length ? `; not in the chip's description: ${r.unknown.join(", ")}` : ""}` : "", r.settings?.length ? `What the image set, last write to each register:\n${r.settings.slice(0, 40).map((x) => x.slice(0, 260)).join("\n")}` : "", kept_as ? `[Recorded as evidence ${kept_as}: register trace]` : ""].filter(Boolean).join("\n\n"), !report.ran);
+          const askedFields = Object.fromEntries((asked ?? []).map((n) => [n, canonicalField(n)] as const).filter(([, k]) => r.fields && k in r.fields).map(([n, k]) => [n, r.fields![k]]));
+          return text([traceText(part, report as Parameters<typeof traceText>[1]), asked?.length ? `Reported: ${JSON.stringify(askedFields)}${r.notWritten?.length ? `; never written (reset value): ${r.notWritten.join(", ")}` : ""}${r.unknown?.length ? `; not in the chip's description: ${r.unknown.join(", ")}` : ""}` : "", leanStimulated(report as Parameters<typeof leanStimulated>[0], asked ?? []), r.settings?.length ? `What the image set, last write to each register:\n${r.settings.slice(0, 40).map((x) => x.slice(0, 260)).join("\n")}` : "", kept_as ? `[Recorded as evidence ${kept_as}: register trace]` : ""].filter(Boolean).join("\n\n"), !report.ran);
         }
         return text(JSON.stringify({ ...boundedTrace(report), ...(kept_as ? { evidence: kept_as } : {}) }), !report.ran);
       })),
@@ -450,15 +597,28 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     "flash",
     {
       description: "Program the attached board with the last build of the project. This overwrites the firmware on the device.",
-      inputSchema: { project, system, port: z.string().optional().describe("Serial/upload port, e.g. /dev/ttyUSB0 or COM5"), environment: z.string().optional().describe("PlatformIO environment name") },
+      inputSchema: {
+        project,
+        system,
+        port: z.string().optional().describe("Serial/upload port, e.g. /dev/ttyUSB0 or COM5"),
+        environment: z.string().optional().describe("PlatformIO environment name"),
+        runner: z.string().regex(/^[a-z0-9_-]{2,24}$/).optional().describe("Zephyr: which of the board's flash runners to use, e.g. openocd, jlink, pyocd; the board's default when omitted"),
+        probe_id: z.string().regex(/^[A-Za-z0-9_.:-]{1,64}$/).optional().describe("Zephyr: the serial number of the probe to use, where more than one is plugged in"),
+      },
       annotations: HARDWARE,
     },
-    ({ project, system, port, environment }, extra) =>
+    ({ project, system, port, environment, runner, probe_id }, extra) =>
       guard(async () => {
         if (!opts.allowFlash) return text("Flashing is disabled on this bridge (started with --no-flash).", true);
-        const r = await engine.flash(await dirOf(project), { system, port, environment }, { signal: extra.signal });
+        const dir = await dirOf(project);
+        // One action on the folder at a time; a build verify started is waited for by the engine (never half an image).
+        const r = await store.exclusive(resolve(project), () => engine.flash(dir, { system, port, environment, ...(runner ? { runner } : {}), ...(probe_id ? { probeId: probe_id } : {}) }, { signal: extra.signal, onOutput: progressOf(extra as Extra) }));
         // Where no board or programmer is on this machine (a cloud session has neither), the person does this step.
-        if (!r.ok && opts.connector) return text(`${r.report}\n\nNothing was flashed. If no board is connected to this machine, give the person the firmware file (build/zephyr/zephyr.bin for Zephyr) to copy onto the board's USB drive, and record what they then see with requirement_witness.`, true);
+        if (!r.ok && opts.connector) {
+          const board = (await readTarget(dir)).board;
+          const fw = board ? await firmwareFor(dir, board).catch(() => undefined) : undefined;
+          return text(`${r.report}\n\nNothing was flashed. If no board is connected to this machine, the person does this step: ${fw ? `send them ${fw.file} as an attachment, and tell them: ${fw.how}` : "build for their board first (plan with board, then verify), then send them the firmware file"} Record what they then see with requirement_witness.`, true);
+        }
         return fromAction(r);
       }),
   );
@@ -483,10 +643,12 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         baud: z.number().int().min(300).max(4_000_000).optional().describe("Defaults to 115200"),
         seconds: z.number().min(0.2).max(60).optional().describe("Capture duration, default 5"),
         send: z.string().max(4096).optional().describe("Text to write after opening"),
+        send_after_ms: z.number().int().min(0).max(30_000).optional().describe("Wait this long after opening before sending, so a board that resets on opening is listening; default 1000"),
       },
       annotations: ACT,
     },
-    ({ project, port, baud, seconds, send }, extra) => guard(async () => fromAction(await engine.serial(await maybeDir(project), { port, baud, seconds, send }, { signal: extra.signal }))),
+    // A project named is one that exists (its capture is recorded there); with none named the default is used if there is one.
+    ({ project, port, baud, seconds, send, send_after_ms }, extra) => guard(async () => fromAction(await engine.serial(project ? await dirOf(project) : await maybeDir(project), { port, baud, seconds, send, ...(send_after_ms !== undefined ? { sendAfterMs: send_after_ms } : {}) }, { signal: extra.signal }))),
   );
 
   server.registerTool(
@@ -547,7 +709,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       {
         description: "Search the chip maker's own documentation and reference code for a board. Returns short, cited snippets. Results are cached on the bench.",
         inputSchema: { target: z.string().max(120).describe("The board's MCU and catalog id, e.g. 'STM32G431RB stm32g4-nucleo-g431rb'"), query: z.string().min(2).describe(`A question or keywords. Longer than ${QUERY_CHARS} characters, it is shortened at a word, not refused.`) },
-        annotations: READ,
+        annotations: { ...READ, openWorldHint: true },
       },
       ({ target, query }) => guard(async () => {
         // The chip's own names for its peripherals (its SVD's), so errata are asked for by them. The facts are
@@ -566,11 +728,15 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     "device_facts",
     {
       description: "What a microcontroller really has: its peripheral instances (from the chip's SVD in its CMSIS pack) and, where the vendor publishes pin data, every pin and the signals it can carry. Says what could not be found. Use it to check pins and peripherals instead of recalling them.",
-      inputSchema: { part: z.string().min(3).max(40).describe("Part number, e.g. STM32G431RB"), board: z.string().min(3).max(60).optional().describe("Board name, e.g. NUCLEO-G431RB: adds what the vendor's board support code says about its LEDs and buttons, and the pins the vendor's board file names") },
-      annotations: READ,
+      inputSchema: {
+        part: z.string().min(3).max(40).describe("Part number, e.g. STM32G431RB"),
+        board: z.string().min(3).max(60).optional().describe("Board name, e.g. NUCLEO-G431RB: adds what the vendor's board support code says about its LEDs and buttons, and the pins the vendor's board file names"),
+        only: z.array(z.string().min(2).max(40)).max(30).optional().describe("Keep only these peripherals and pins, e.g. [\"TIM2\", \"USART2\", \"PA5\"]: a pin is kept when named, or when it can carry a signal of a peripheral named. The whole chip is about 15 KB of text; ask for what the code uses"),
+      },
+      annotations: { ...READ, openWorldHint: true },
     },
-    ({ part, board }) => guard(async () => {
-      const facts = await devices.facts(part);
+    ({ part, board, only }) => guard(async () => {
+      const facts = narrowFacts(await devices.facts(part), only);
       // The board's own parts come from the vendor's board support code and its board file; where there are none, the reason is passed on.
       const onBoard = board ? await devices.board(board, part).catch(() => ({ missing: "the board support code could not be read" })) : undefined;
       if (!onBoard) return text(JSON.stringify(facts));
@@ -587,7 +753,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         target: z.string().max(120).optional().describe("The board's MCU and catalog id, e.g. 'STM32G431RB stm32g4-nucleo-g431rb', as knowledge_search takes it"),
         peripherals: z.array(z.string().max(40)).min(1).max(40).describe("Peripheral instances the code uses, e.g. ADC1, TIM2, GPIOA"),
       },
-      annotations: READ,
+      annotations: { ...READ, openWorldHint: true },
     },
     ({ part, target, peripherals }) => guard(async () => {
       const knowledge = opts.knowledge;
@@ -607,11 +773,12 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         part: z.string().min(3).max(40),
         peripherals: z.array(z.string().max(40)).min(1).max(10).describe("Peripheral instances, e.g. TIM2, FDCAN1"),
         enables: z.array(z.string().max(40)).max(16).optional().describe("Instances whose clock-enable bits to list from RCC, e.g. TIM2, GPIOA"),
-        budget: z.number().int().min(1000).max(24000).optional(),
+        budget: z.number().int().min(1000).max(24000).optional().describe("Characters to spend, default 6000"),
+        registers: z.array(z.string().max(40)).max(40).optional().describe("Only these registers, e.g. CR1, SR, BSRR"),
       },
-      annotations: READ,
+      annotations: { ...READ, openWorldHint: true },
     },
-    ({ part, peripherals, enables, budget }) => guard(async () => text(registersBlock(await devices.registers(part, peripherals, enables ?? []), budget ?? 6000, await devices.vendor(part).catch(() => undefined), [...peripherals, ...(enables ?? [])]) || `No register data for ${peripherals.join(", ")} on ${part}.`)),
+    ({ part, peripherals, enables, budget, registers }) => guard(async () => text(await devices.registersText(part, peripherals, enables ?? [], budget ?? 6000, registers ?? []))),
   );
 
   server.registerTool(
@@ -619,7 +786,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     {
       description: "Check register settings (PERIPHERAL.REGISTER.FIELD = value) against the chip's SVD: that they exist, the value fits, and it is one of the field's allowed values. Also returns, as `meanings`, what the vendor's data says each value of a setting's field selects, where it says so.",
       inputSchema: { part: z.string().min(3).max(40), settings: z.array(z.object({ ref: z.string().max(80), value: z.number().int().min(0), why: z.string().max(200).optional() })).min(1).max(40) },
-      annotations: READ,
+      annotations: { ...READ, openWorldHint: true },
     },
     ({ part, settings }) => guard(async () => text(JSON.stringify(await devices.checkSettings(part, settings)))),
   );
@@ -629,7 +796,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     {
       description: "For CMSIS register-bit names a compiler did not know (e.g. RCC_APB1ENR1_DAC1EN): where the chip's SVD really puts that field, and the correct name.",
       inputSchema: { part: z.string().min(3).max(40), names: z.array(z.string().max(80)).min(1).max(10) },
-      annotations: READ,
+      annotations: { ...READ, openWorldHint: true },
     },
     ({ part, names }) => guard(async () => text(JSON.stringify({ hints: await devices.symbolHints(part, names) }))),
   );
@@ -642,7 +809,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         part: z.string().min(3).max(40),
         uses: z.array(z.object({ file: z.string().max(200), line: z.number().int(), instance: z.string().max(40), register: z.string().max(40), names: z.array(z.string().max(80)), values: z.array(z.object({ field: z.string().max(40), value: z.number().int().min(0) })), cleared: z.array(z.string().max(80)).optional(), raw: z.number().int().min(0).max(0xffffffff).optional(), whole: z.boolean().optional() })),
       },
-      annotations: READ,
+      annotations: { ...READ, openWorldHint: true },
     },
     ({ part, uses }) => guard(async () => text(JSON.stringify(await devices.checkCode(part, uses)))),
   );
@@ -824,7 +991,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       inputSchema: {
         project,
         request: z.string().describe("The person's request, copied exactly as they wrote it"),
-        answers: z.array(z.object({ question: z.string(), answer: z.string() })).optional().describe("Questions you asked the person and what they answered, in order (A1, A2, …)"),
+        answers: z.array(z.object({ question: z.string(), answer: z.string(), context: z.boolean().optional().describe("true when the answer asks for nothing to be built (a plain no, no preference, which board): it then needs no requirement") })).optional().describe("Questions you asked the person and what they answered, in order (A1, A2, …)"),
         stated: z.array(z.string()).optional().describe('One line per statement of the request: S1 | "exact words of the request" | a figure with its unit (500 ms); a dash (-) for words that ask for something and give no figure; the word context only for words that ask for nothing to be built'),
       },
       annotations: ACT,
@@ -873,16 +1040,18 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         evidence: z.string().optional().describe("Evidence id, e.g. E7. Defaults to the latest evidence of the requirement's method"),
         verdict: z.enum(["pass", "fail"]).optional(),
         note: z.string().optional().describe("What in the evidence supports the verdict"),
-        computed: z.boolean().optional().describe("The verdict was computed by a deterministic check of the evidence (Deployable's build checks), not judged"),
+        // A studio's own deterministic checks mark their verdicts computed. An agent's word is a judgement whatever it
+        // says of itself, so the agent run on its own is not offered the flag.
+        ...(opts.connector ? {} : { computed: z.boolean().optional().describe("The verdict was computed by a deterministic check of the evidence (Deployable's build checks), not judged") }),
       },
       annotations: ACT,
     },
-    ({ project, requirement, evidence, verdict, note, computed }) =>
+    ({ project, requirement, evidence, verdict, note, computed }: { project?: string; requirement: string; evidence?: string; verdict?: "pass" | "fail"; note?: string; computed?: boolean }) =>
       guard(async () => {
         const dir = await dirOf(project);
         await needChecked(dir);
-        const r = await linkEvidence(dir, { requirement, evidence, verdict, note, actor: "agent", byCheck: Boolean(computed && verdict) });
-        return text(`${r.requirement.id} ← ${r.evidence.id} (${STEP_NAME[r.evidence.kind]}): ${r.link.verdict}, decided by ${r.link.by === "check" ? "automatic check" : "your judgement"}${r.link.note ? `. ${r.link.note}` : ""}`);
+        const r = await linkEvidence(dir, { requirement, evidence, verdict, note, actor: "agent", byCheck: !opts.connector && Boolean(computed && verdict) });
+        return text(linkWords(r.requirement.id, r.evidence, r.link));
       }),
   );
 
@@ -903,11 +1072,12 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     ({ project, requirement, verdict, note }) =>
       guard(async () => {
         const dir = await dirOf(project);
-        // Linked to the latest evidence: the build of the firmware that was on the board. A later change makes it out of date.
+        // Linked to the firmware the person can have on the board (the latest build for it), recorded as they said
+        // it: no pattern overrules what a person saw. A later change of the code makes it out of date.
         const r = await linkEvidence(dir, { requirement, verdict, note: note ?? (verdict === "pass" ? "Seen to work on the board." : "Seen not to work on the board."), actor: "user" });
         // The page shows what the person saw: it is written again, and published again where it was published.
         const page = opts.connector ? await resultPage(resolve(project), false).catch(() => "") : "";
-        return text(`${r.requirement.id} ← ${r.evidence.id}: ${r.link.verdict}, decided by the person on the board${page ? `\n\n${page}\n(Show it again once you have recorded all the person said.)` : ""}`);
+        return text(`${r.requirement.id} ← ${r.evidence.id} (${STEP_NAME[r.evidence.kind]}): ${r.link.verdict}, as the person said on the board${r.link.note ? ` (“${r.link.note}”)` : ""}${page ? `\n\n${page}\n(Show it again once you have recorded all the person said.)` : ""}`);
       }),
   );
 
@@ -924,7 +1094,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       }),
   );
 
-  server.registerTool(
+  // A link needs a bench serving pages: an agent's own bench on stdio serves none.
+  if (!opts.connector) server.registerTool(
     "share",
     {
       description: "Publish a read-only snapshot of this project's requirements and evidence as a web page on this bench, and return its link. Anyone with the link can read it; it contains no source code.",
@@ -935,7 +1106,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       guard(async () => {
         const name = resolve(project);
         const id = await createShare(opts.workspaceDir, await dirOf(name), title ?? name);
-        const base = opts.publicUrl ?? `http://${opts.host === "0.0.0.0" ? "127.0.0.1" : opts.host}:${opts.port}`;
+        const host = opts.host === "0.0.0.0" ? "127.0.0.1" : opts.host === "::" ? "::1" : opts.host;
+        const base = opts.publicUrl ?? `http://${host.includes(":") ? `[${host}]` : host}:${opts.port}`;
         return text(`${base}/r/${id}`);
       }),
   );
@@ -954,16 +1126,25 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     "starter",
     {
       description: "Starter code Deployable has checked for a board: start-up, clock, console and LED set-up, with a build file. Without `board` it lists the boards there is starter code for and which emulator can run each. With `board` it writes the files into the project and says where the application goes and what the starter code already does. Use it for bare-metal projects (no operating system); the files it writes are fixed and are not to be edited.",
-      inputSchema: { project, board: z.string().max(60).optional().describe("Starter id from the list, e.g. stm32f405-baremetal") },
+      inputSchema: { project, board: z.string().max(60).optional().describe("Starter id from the list, e.g. stm32f405-baremetal"), overwrite: z.boolean().optional().describe("Replace files of the same name that hold something else. Only when the person agreed") },
       annotations: ACT,
     },
-    ({ project, board }) =>
+    ({ project, board, overwrite }) =>
       guard(async () => {
         const emu = (p: (typeof BOARD_PACKS)[number]) => [p.emulators.qemu ? `QEMU machine ${p.emulators.qemu.machine}` : "", p.emulators.renode ? `Renode ${p.emulators.renode.platform} (UART ${p.emulators.renode.uart}${p.emulators.renode.tested ? "" : ", not confirmed by a run"})` : ""].filter(Boolean).join("; ") || "no emulator; real board only";
         if (!board) return text(BOARD_PACKS.map((p) => `${p.id}: ${p.name}; build system ${p.buildSystem}${p.board ? `, board ${p.board}` : ""}; runs on: ${emu(p)}`).join("\n"));
         const pack = BOARD_PACKS.find((p) => p.id === board);
         if (!pack) return text(`No starter code called "${board}". Call starter without a board for the list.`, true);
         const dir = await dirOf(project);
+        // The person's own files are not replaced without their say: a Makefile of theirs is not the starter's.
+        if (!overwrite) {
+          const clash: string[] = [];
+          for (const [rel, content] of Object.entries(pack.files)) {
+            const had = await readFile(path.join(dir, rel), "utf8").catch(() => undefined);
+            if (had !== undefined && had !== content) clash.push(rel);
+          }
+          if (clash.length) return text(`${dir} already has ${clash.join(", ")} with other content. Nothing was written. Open a new folder for the firmware (plan with folder), or pass overwrite if the person agrees to replace ${clash.length === 1 ? "it" : "them"}.`, true);
+        }
         for (const [rel, content] of Object.entries(pack.files)) {
           await mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
           await writeFile(path.join(dir, rel), content);
@@ -990,27 +1171,19 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       }),
   );
 
-  /** Builds for a real board that outlasted the call that started them, by project folder. */
-  const building = new Map<string, Promise<ActionResult>>();
-  /** Register traces that run on after the call that started them, by project folder. */
-  const tracing = new Map<string, Promise<string>>();
-  /** The account of a trace that is running or has finished, waited for up to 55 s; empty where there is none. */
+  /** Which built image a trace is of: an image built again is another image, whose trace is another job. */
+  const imageOf = async (file: string): Promise<string> => { const st = await stat(file); return `${st.size}:${Math.floor(st.mtimeMs)}`; };
+  /** The account of the trace of the current board image, waited for up to 55 s; empty where there is none. */
   const traceAccount = async (dir: string): Promise<string> => {
-    const job = tracing.get(dir);
-    if (!job) return "";
-    const done = await Promise.race([job, new Promise<undefined>((r) => setTimeout(() => r(undefined), 55_000).unref())]);
+    const entry = tracing.get(dir);
+    if (!entry) return "";
+    const elf = await insideProject(dir, "build/zephyr/zephyr.elf");
+    if (!elf || (await imageOf(elf).catch(() => "")) !== entry.image) return "";
+    const done = await Promise.race([entry.job, new Promise<undefined>((r) => setTimeout(() => r(undefined), 55_000).unref())]);
     if (done === undefined) return "\n\nThe register trace is still running. Call result_page again for its account.";
-    tracing.delete(dir);
     return `\n\n${done}`;
   };
-  /** Projects whose page this process has opened in the person's browser, and those whose agent was told how to show it. */
-  const pageOpened = new Set<string>();
-  const pageShown = new Set<string>();
-  /**
-   * Writes the workbench page and says how it reaches the person. On a computer with a screen it is opened in the
-   * browser once, and later writes update the same file. Elsewhere (a cloud session) the agent shows it: as an
-   * artifact beside the chat, published again to the same artifact after each run so the open page updates.
-   */
+  /** A board build that outlived the verify that started it is finished before anything else builds or flashes in that folder. */
   const resultPage = async (name: string, open: boolean | undefined): Promise<string> => {
         const dir = await dirOf(name);
         const r = await writeResultPage(dir, store.isMounted(name) ? path.basename(store.projectDir(name)) : name, !opts.connector || (await isChecked(dir)));
@@ -1031,31 +1204,32 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
 
   const signalShape = {
         seconds: z.number().min(0.1).max(600).optional().describe("Simulated time to run for, default 5"),
-        inputs: z.array(z.object({ name: z.string().max(40).describe("A button by name (sw0, sw1), or an analogue input (ain0, ain1)"), atMs: z.number().min(0).max(600000), active: z.boolean().optional().describe("For a button. true: pressed; false: released"), millivolts: z.number().min(0).max(3300).optional().describe("For an analogue input: the voltage from this moment on, 0 to 3300") })).max(80).optional(),
+        inputs: z.array(z.object({ name: z.string().max(40).describe("A button by name (sw0, sw1), or an analogue input (ain0, ain1)"), atMs: z.number().min(0).max(600000), active: z.boolean().optional().describe("Required for a button. true: pressed; false: released"), millivolts: z.number().min(0).max(3300).optional().describe("For an analogue input: the voltage from this moment on, 0 to 3300") })).max(80).optional(),
         checks: z.array(z.object({
           requirement: z.string().max(8).optional().describe("Requirement id this decides, e.g. R1"),
           pin: z.string().max(40).optional().describe("An output pin by name, e.g. led0"),
           pwm: z.string().max(40).optional().describe("A PWM output by name, pwm_led0 to pwm_led3"),
           atMs: z.number().min(0).max(600000).optional().describe("For level and duty_at_percent: the moment asked about"),
           line: z.string().max(200).optional().describe("Regular expression: the printed lines this is about"),
-          measure: z.enum(["changes", "toggle_ms", "period_ms", "high_ms", "low_ms", "duty_percent", "first_high_ms", "first_low_ms", "level", "delay_ms", "pattern_ms", "count", "interval_ms", "first_ms", "pwm_period_us", "duty_min_percent", "duty_max_percent", "duty_sweep_ms", "duty_at_percent"]).describe("For a pin: changes (how many), toggle_ms (time between changes), period_ms (rise to rise), high_ms, low_ms, duty_percent, first_high_ms and first_low_ms (from the start to its first time at that level), level (0 or 1 at atMs), delay_ms (from a change of the input named in after to the pin's next change), pattern_ms (a sequence of different durations: give pattern; expect is how many whole repeats). For lines: count, interval_ms, first_ms. For a PWM output: pwm_period_us, duty_min_percent, duty_max_percent, duty_sweep_ms (one full fade up and down), duty_at_percent (the duty at atMs)"),
+          measure: z.enum(["changes", "toggle_ms", "period_ms", "high_ms", "low_ms", "duty_percent", "first_high_ms", "first_low_ms", "level", "delay_ms", "pattern_ms", "count", "interval_ms", "first_ms", "pwm_period_us", "duty_min_percent", "duty_max_percent", "duty_sweep_ms", "duty_at_percent"]).describe("For a pin: changes (how many), toggle_ms (time between changes), period_ms (rise to rise), high_ms, low_ms, duty_percent, first_high_ms and first_low_ms (from the start to its first time at that level), level (0 or 1 at atMs), delay_ms (from each press of the button named in after, or each release or any change: see edge, to the pin's next change; a press the pin never answers fails = and <=), pattern_ms (a sequence of different durations: give pattern; expect is how many whole repeats). For lines: count, interval_ms, first_ms. For a PWM output: pwm_period_us, duty_min_percent, duty_max_percent, duty_sweep_ms (one full fade up and down), duty_at_percent (the duty at atMs)"),
           expect: z.number().describe("The figure the requirement gives"),
           op: z.enum(["=", ">=", "<="]).optional().describe("Default =: within the tolerance"),
           tolerancePercent: z.number().min(0).max(50).optional().describe("Default 2. Counts are exact"),
-          after: z.string().max(40).optional(),
-          pattern: z.array(z.number().min(0)).max(400).optional().describe("For pattern_ms: how long the pin holds each level in turn, in ms, starting when it first goes high: on, off, on, off… The run must follow it, repeated"),
+          after: z.string().max(40).optional().describe("For delay_ms: the input whose change starts each measured delay, e.g. sw0"),
+          edge: z.enum(["press", "release", "any"]).optional().describe("For delay_ms from a button: time from each press (the default), each release, or any change of it"),
+          pattern: z.array(z.number().min(0)).max(400).optional().describe("For pattern_ms: how long the pin holds each level in turn, in ms, starting when it first goes high: on, off, on, off… The run must follow it, repeated expect times; a sequence played once (expect 1) may have an odd number of steps and end at rest"),
         })).max(30).optional(),
   };
 
   server.registerTool(
     "signals",
     {
-      description: "Run a Zephyr project on this computer with pretend pins (Zephyr's native_sim board) and return when each output pin changed and when each line was printed, in simulated time exact to 1 ms. Needs no board and takes seconds. The code must reach its pins through the board's names (led0…led3, sw0, sw1). With `inputs`, buttons are pressed and released at given times. With `checks`, each timing or count a requirement asks for is decided here by arithmetic and, where a requirement is named, attached to it as a result decided by rule. Nothing electrical is modelled, and a pass here is not a pass on hardware.",
+      description: "Run a Zephyr project on this computer with pretend pins (Zephyr's native_sim board) and return when each output pin changed and when each line was printed, in simulated time exact to 0.1 ms. Needs no board and takes seconds. The code must reach its pins through the board's names (led0…led3, sw0, sw1). With `inputs`, buttons are pressed and released at given times. With `checks`, each timing or count a requirement asks for is decided here by arithmetic and, where a requirement is named, attached to it as a result decided by rule. Nothing electrical is modelled, and a pass here is not a pass on hardware.",
       inputSchema: {
         project,
         ...signalShape,
       },
-      annotations: ACT,
+      annotations: FETCHES,
     },
     ({ project, seconds, inputs, checks }, extra) =>
       guard(() => store.exclusive(resolve(project), async () => {
@@ -1071,7 +1245,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       inputSchema: {
         folder: z.string().min(1).max(200).optional().describe("Project folder inside the starting directory, e.g. firmware/blinky. Created if needed. Omit to stay in the open project"),
         request: z.string().describe("The person's request, copied exactly"),
-        answers: z.array(z.object({ question: z.string(), answer: z.string() })).optional().describe("Questions you asked and what the person answered, in order (A1, A2, …)"),
+        answers: z.array(z.object({ question: z.string(), answer: z.string(), context: z.boolean().optional().describe("true when the answer asks for nothing to be built (a plain no, no preference, which board): it then needs no requirement") })).optional().describe("Questions you asked and what the person answered, in order (A1, A2, …)"),
         stated: z.array(z.string()).describe('One line per statement of the request: S1 | "exact words of the request" | a figure with its unit (500 ms); a dash (-) for words that ask for something and give no figure; the word context only for words that ask for nothing to be built. Together they must cover the request'),
         requirements: z.array(z.object({
           title: z.string(),
@@ -1090,104 +1264,187 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       guard(async () => {
         const opened = folder ? `${await openProject(folder)}\n` : "";
         const dir = store.projectDir(resolve(undefined));
-        if (board || part) await writeTarget(dir, { ...(await readTarget(dir)), ...(board ? { board: safeArg("board", board)! } : {}), ...(part ? { part } : {}) });
+        // The board is what this plan names: one left out is no longer built for (the person may have said they have
+        // none yet), and a chip goes with its board.
+        const before = await readTarget(dir);
+        await writeTarget(dir, { ...(board ? { board: safeArg("board", board)! } : {}), ...(part ? { part } : {}) });
         const target = await readTarget(dir);
+        const dropped = before.board && before.board !== target.board ? `\nThe board ${before.board} given before is not in this plan, so it is no longer built for${target.board ? ` (now ${target.board})` : ""}. Pass board again if the person still has it.` : "";
         // What is known about the board before any code is written: what its own file declares, and what worked on it before.
         let about = "";
         if (target.board) {
-          const dts = findZephyr() ? boardFileText(process.env.ZEPHYR_BASE!, target.board) : undefined;
-          if (dts) about += `\n\n${boardText(target.board, boardDeclares(dts))}`;
-          const lessons = await lessonsFor(opts.workspaceDir, target.board.split("/")[0]!, 3).catch(() => []);
+          if (findZephyr()) {
+            about += `\n\n${boardAbout(process.env.ZEPHYR_BASE!, target.board)}`;
+            const compiler = toolchainProblem(target.board);
+            if (compiler) about += `\n\nCOMPILER: ${compiler}`;
+          }
+          const lessons = await lessonsFor(opts.workspaceDir, lessonScope(target.board), 3).catch(() => []);
+          // Which lessons were shown, so a board build that fails the same way again counts against them.
+          await noteLessonsShown(dir, lessonScope(target.board), lessons.map((l) => l.id)).catch(() => undefined);
           if (lessons.length) about += `\n\nEARLIER ON THIS BOARD (this computer's record of build fixes that worked; use what applies to this request and nothing else):\n${lessons.map((l) => `- ${l.text}`).join("\n")}`;
         }
-        await writeRequest(dir, { request, answers, stated });
-        const list = await replaceRequirements(dir, requirements);
+        // When the request itself changed, a result of the old one says nothing of the new: the same words of a
+        // requirement may now ask for another figure. Results are kept only for a list re-planned on the same request.
+        const previous = await readRequest(dir);
+        const record = await writeRequest(dir, { request, answers, stated, values });
+        const list = await replaceRequirements(dir, requirements, sameRequest(previous, record));
         const c = await requestCheck(dir, values);
         // The page exists from the first step, so the person can follow the work in it.
-        const shown = c.ok ? `\n\n${await resultPage(resolve(undefined), undefined)}\nShow the page before writing code: the person reads the requirements there and says whether they are what they want.\n\nFor the code (Zephyr): CMakeLists.txt, prj.conf, src/main.c in this folder. Pins by the board's names only: DT_ALIAS(led0) to led3, DT_ALIAS(sw0), sw1; analogue inputs ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0) and 1 (ain0, ain1, 0 to 3300 mV); PWM outputs PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0)) to pwm_led3. Print with printk. Keep time with absolute deadlines (K_TIMEOUT_ABS_MS) or a periodic timer. Then call verify with one or more checks for every requirement.${about}` : "";
-        return text(`${opened}${list.map((r) => `${r.id}: ${r.title} (from ${r.from ?? "nothing"})`).join("\n")}\n\n${c.message}${shown}`, !c.ok);
+        const shown = c.ok ? `\n\nNEXT:\n1. Show the workbench page to the person now (below): it lists these requirements with the words each comes from.\n2. Ask them whether this is what they want, and wait for their answer. If they change anything, call plan again.\n3. Once they agree, write the code and call verify.\n\n${await resultPage(resolve(undefined), undefined)}\n\nFor the code (Zephyr): CMakeLists.txt, prj.conf, src/main.c in this folder. Pins by the board's names only: DT_ALIAS(led0) to led3, DT_ALIAS(sw0), sw1; analogue inputs ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0) and 1 (ain0, ain1, 0 to 3300 mV); PWM outputs PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0)) to pwm_led3. Print with printk. Keep time with absolute deadlines (K_TIMEOUT_ABS_MS) or a periodic timer. Then call verify with one or more checks for every requirement.${about}` : "";
+        const boardLine = target.board ? `\nBoard: ${target.board}${target.part ? ` (${target.part})` : ""}; verify also builds for it.` : "\nNo board named: verify runs the code with pretend pins only.";
+        // Words set aside as context ask for nothing to be built: said, so the person can see none of their words was lost.
+        const aside = parseStated(record.stated.map((x) => (/^STATED\s*:/i.test(x) ? x : `STATED: ${x}`)).join("\n")).filter((x) => x.context);
+        const asideLine = aside.length ? `\nSet aside as context, with nothing to build: ${aside.map((x) => `S${x.n} "${x.quote}"`).join(", ")}${record.answers.some((a) => a.context) ? `; ${record.answers.flatMap((a, i) => (a.context ? [`A${i + 1}`] : [])).join(", ")}` : ""}.` : "";
+        return text(`${opened}${list.map((r) => `${r.id}: ${r.title} (from ${r.from ?? "nothing"})`).join("\n")}${asideLine}${boardLine}${dropped}\n\n${c.message}${shown}`, !c.ok);
       }),
   );
 
   if (opts.connector) server.registerTool(
     "verify",
     {
-      description: "The last step for a Zephyr project, in one call: run the code with pretend pins and decide each check (as `signals` does), build it for the real board when one is named, and write the result page. Returns the timeline, each check, each requirement's result, the firmware file for the board, and where the page is. Call it again after fixing the code.",
+      description: "The last step for a Zephyr project, in one call: run the code with pretend pins (Zephyr's native_sim board) and decide each check by arithmetic on the run's own figures, build it for the real board when one is named, and write the workbench page. Give every requirement a run can decide at least one check naming it. Returns the result first, then the timeline, each check, each requirement's result, the firmware file for the board, and where the page is. Call it again after fixing the code. A pass here is a simulated pass, not one on hardware.",
       inputSchema: {
         project,
         ...signalShape,
         board: z.string().max(60).optional().describe("The real Zephyr board to build for as well, e.g. nucleo_g431rb. Defaults to the board given to plan. Omit when the person has named no board"),
         open: z.boolean().optional().describe("Open the result page in the person's browser when this machine has one. Default true"),
       },
-      annotations: ACT,
+      annotations: FETCHES,
     },
     ({ project, seconds, inputs, checks, board: boardArg, open }, extra) =>
       guard(() => store.exclusive(resolve(project), async () => {
         const name = resolve(project);
         const dir = await dirOf(name);
         const target = await readTarget(dir);
-        const board = boardArg ?? target.board;
+        const board = boardArg ? safeArg("board", boardArg) : target.board;
         if (!(await insideProject(dir, "CMakeLists.txt")) || !(await insideProject(dir, "prj.conf"))) return text(`There is no code to run yet in ${dir}. Write CMakeLists.txt, prj.conf and src/main.c there, then call verify.`, true);
-        const zephyr = await ensureZephyr(safeArg("board", board), progressOf(extra as Extra), extra.signal);
+        const progress = progressOf(extra as Extra);
+        // The simulated run needs Zephyr itself and nothing of the board's: the board's own modules are fetched by
+        // the board build, so a failed fetch is reported there and does not stop the run.
+        const zephyr = await ensureZephyr(undefined, progress, extra.signal);
         if (zephyr) return text(zephyr, true);
+        const sources = await fingerprint(dir);
         // The simulated run and the build for the board use separate build folders, so they run side by side.
         // A caller may give one tool call a minute (a cloud session does), and the first build for a board can take
         // most of that. So the board build is given 45 s of this call; past that it runs on, this reply says so,
-        // and the next verify waits for it before building again.
+        // and the next verify takes its result (or waits for it, within the same budget) before building again.
         const started = Date.now();
-        const earlier = building.get(dir);
-        if (earlier) { await earlier.catch(() => undefined); building.delete(dir); }
-        const boardBuild = board ? engine.build(dir, { system: "zephyr", board }, {}) : undefined;
-        if (boardBuild) building.set(dir, boardBuild);
-        const inTime = boardBuild ? Promise.race([boardBuild.then((r) => { building.delete(dir); return r; }), new Promise<"late">((r) => setTimeout(() => r("late"), Math.max(1000, 45_000 - (Date.now() - started))).unref())]) : undefined;
-        const [sim, builtOrLate, analysed] = await Promise.all([
+        const inBudget = <T,>(job: Promise<T>) => Promise.race([job, new Promise<"late">((r) => setTimeout(() => r("late"), Math.max(1000, 45_000 - (Date.now() - started))).unref())]);
+        const boardPart = async (): Promise<{ built?: ActionResult; late?: string }> => {
+          if (!board) return {};
+          let entry = building.get(dir);
+          if (entry && !(entry.board === board && entry.fingerprint === sources)) {
+            if ((await inBudget(entry.job.catch(() => undefined))) === "late") return { late: `an earlier build for ${entry.board} (of code since changed) is still running. Call verify again in a minute; it builds this code then.` };
+            entry = undefined;
+          }
+          // A finished build of these same sources is reused when it succeeded; a failed one is tried again.
+          if (entry?.result && !entry.result.ok) entry = undefined;
+          if (!entry) {
+            // Tracked by the engine: build, flash and simulate of this folder wait for it. Its evidence carries the
+            // sources it started from. A failure that comes after this reply is still noted for the board's lessons.
+            const job = engine.buildInBackground(dir, { system: "zephyr", board }, { fingerprint: sources, onOutput: progress });
+            const made: { job: Promise<ActionResult>; board: string; fingerprint: string; result?: ActionResult } = { job, board, fingerprint: sources };
+            void job.then((r) => {
+              made.result = r;
+              if (r.ok) return;
+              void noteBuildFailure(dir, lessonScope(board), r.report).catch(() => undefined);
+              void scoreShownLessons(opts.workspaceDir, dir, lessonScope(board), { ok: false, signature: buildSignature(r.report) }).catch(() => undefined);
+            });
+            entry = made;
+            building.set(dir, entry);
+          }
+          const r = await inBudget(entry.job);
+          return r === "late" ? { late: "still running (the first build for a board is slow). Call verify again with the same arguments for its result; it will be quick." } : { built: r };
+        };
+        const [sim, boardResult, analysed] = await Promise.all([
           signalsRun(dir, { seconds, inputs, checks }, extra as Extra & { signal?: AbortSignal }),
-          inTime,
+          boardPart(),
           // Static analysis of the sources, for faults no run happens to hit. Where the analyser is not installed there is nothing to say.
           engine.analyze(dir, {}, { signal: extra.signal }).catch(() => undefined),
         ]);
-        const built = builtOrLate === "late" ? undefined : builtOrLate;
-        const findings = analysed && !analysed.ok && analysed.evidence ? `\n\nSTATIC ANALYSIS found something to look at:\n${analysed.report.split("\n").filter((l) => /(error|warning|style|performance|portability)\b/.test(l)).slice(0, 12).join("\n")}` : analysed?.ok ? "\n\nSTATIC ANALYSIS: no findings." : "";
-        // Every requirement a run can decide should have been given a check: one left out stays undecided.
-        const named = new Set((checks ?? []).map((c) => c.requirement).filter(Boolean));
-        const left = (await readRequirements(dir)).filter((r) => r.method !== "manual" && !named.has(r.id) && !r.links.some((l) => l.by === "check"));
-        const undecided = left.length ? `\n\nNOT DECIDED: ${left.map((r) => `${r.id} (${r.title})`).join(", ")} ${left.length === 1 ? "has" : "have"} no check. Call verify again with a check for ${left.length === 1 ? "it" : "each"}, or it stays "not shown".` : "";
+        const built = boardResult.built;
+        const findingLines = analysed && !analysed.ok && analysed.evidence ? analysed.report.split("\n").filter((l) => /: (?:error|warning|style|performance|portability): /.test(l)).slice(0, 12) : [];
+        const findings = findingLines.length ? `\n\nSTATIC ANALYSIS found something to look at:\n${findingLines.join("\n")}` : analysed?.ok ? "\n\nSTATIC ANALYSIS: no findings." : "";
+        // Every check passed: decided from the results themselves, not from the wording of the report.
+        const allPass = sim.ok && sim.results.every((c) => c.pass);
+        // What is left to decide, from the requirements' status on the current code (a result of older code is no result).
+        const state = await canvasState(dir);
+        const pending = (r: (typeof state.requirements)[number]) => r.status === "open" || r.status === "stale";
+        const hint: Record<string, string> = {
+          simulate: "give verify a check for it",
+          measure: "decided by a capture: a logic-analyser recording the person makes on the board, read with the recording tool, or a check in verify",
+          serial: "decided by what the board prints: read it with serial_capture and link that",
+          trace: "decided by a register trace: run trace with report naming its fields, then link the trace with your verdict worked out from the values",
+        };
+        const left = state.requirements.filter((r) => r.method !== "manual" && pending(r));
+        const undecided = left.length ? `\n\nNOT DECIDED on this code:\n${left.map((r) => `- ${r.id} (${r.title}): ${r.status === "stale" ? "its result is of older code; " : ""}${hint[r.method] ?? "give verify a check for it"}`).join("\n")}\nUntil then the page shows ${left.length === 1 ? "it" : "them"} as not shown.` : "";
+        const atBoard = state.requirements.filter((r) => r.method === "manual" && pending(r));
+        const handCheck = atBoard.length ? `\n\nONLY THE PERSON CAN CHECK, at the board: ${atBoard.map((r) => `${r.id} (${r.title})`).join(", ")}. Once they have the firmware on their board, ask them what they see and record it with requirement_witness, as they said it.` : "";
         // A build for the board that failed and then succeeded is a lesson for the next project on that board.
         let learned = "";
         if (board && built) {
-          const scope = board.split("/")[0]!;
-          if (!built.ok) await noteBuildFailure(dir, scope, built.report).catch(() => undefined);
-          else {
+          const scope = lessonScope(board);
+          // A lesson that was shown and the same failure came anyway loses its score, so a wrong one is retired.
+          await scoreShownLessons(opts.workspaceDir, dir, scope, { ok: built.ok, ...(built.ok ? {} : { signature: buildSignature(built.report) }) }).catch(() => undefined);
+          if (built.ok) {
             const lesson = await lessonOfBuild(dir, scope).catch(() => undefined);
-            if (lesson) { await recordRun(opts.workspaceDir, { scope, stopped: "built", fixes: 1, modelCalls: 0, inputTokens: 0, outputTokens: 0, shown: [], failures: [lesson.signature], learned: [lesson] }).catch(() => undefined); learned = `\nThe fix of the earlier build failure is kept for the next project on ${scope}.`; }
+            if (lesson) { await recordRun(opts.workspaceDir, { scope, stopped: "built", fixes: 1, modelCalls: 0, inputTokens: 0, outputTokens: 0, shown: [], failures: [], learned: [lesson] }).catch(() => undefined); learned = `\nThe fix of the earlier build failure is kept for the next project on ${scope}.`; }
           }
         }
-        // Once the run passes and the board's image exists, the image is traced on a bare core: what it really
-        // writes to the chip's registers. A trace takes about a minute and a caller may give a tool less than that,
-        // so it runs on after this reply; result_page waits for it and gives its account.
+        // Once every check passes and the board's image exists, the image is traced on a bare core: what it really
+        // writes to the chip's registers. Only for the board whose chip the plan named. A trace takes about a minute
+        // and a caller may give a tool less than that, so it runs on after this reply; result_page waits for it.
         let traced = "";
-        if (board && built?.ok && target.part && sim.ok && !/^FAIL /m.test(sim.message)) {
+        if (board && board === target.board && built?.ok && target.part && allPass) {
           const elf = await insideProject(dir, "build/zephyr/zephyr.elf");
-          if (elf && !tracing.has(dir)) {
-            const part = target.part;
-            const job = (async () => {
-              const missing = await ensureRenode().catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
-              const report = missing ? { ran: false as const, reason: missing } : await devices.trace(part, elf, 0.2).catch((e: unknown) => ({ ran: false as const, reason: e instanceof Error ? e.message : String(e) }));
-              const account = traceText(board, report as Parameters<typeof traceText>[1]);
-              const written = Object.keys((report as { written?: object }).written ?? {}).length;
-              await recordEvidence(dir, { kind: "trace", level: "traced", ok: report.ran, summary: report.ran ? `register trace of the image for ${board}: ${written} register${written === 1 ? "" : "s"} written` : `register trace: not traced (${report.reason ?? "no reason given"})`, command: `trace ${part} build/zephyr/zephyr.elf`, actor: "agent", detail: { part, firmware: "build/zephyr/zephyr.elf" } }, account).catch(() => undefined);
-              return account;
-            })();
-            tracing.set(dir, job);
+          const image = elf ? await imageOf(elf).catch(() => "") : "";
+          if (elf && image) {
+            if (tracing.get(dir)?.image === image) traced = `\n\nThe register trace of this image for ${board} was started earlier. Call result_page for its account.`;
+            else {
+              const part = target.part;
+              // The trace runs on after this call, and the next verify may build again meanwhile: it traces its own copy
+              // of this image, not a file that can change under it.
+              const snapshot = path.join(dir, ".deployable", `trace-${image.replace(/[^0-9a-z]/gi, "-")}.elf`);
+              await copyFile(elf, snapshot);
+              const job = (async () => {
+                const missing = await ensureRenode().catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
+                const report = missing ? { ran: false as const, reason: missing } : await devices.trace(part, snapshot, 0.2).catch((e: unknown) => ({ ran: false as const, reason: e instanceof Error ? e.message : String(e) }));
+                await rm(snapshot, { force: true }).catch(() => undefined);
+                const account = traceText(board, report as Parameters<typeof traceText>[1]);
+                const written = Object.keys((report as { written?: object }).written ?? {}).length;
+                await recordEvidence(dir, { kind: "trace", level: "traced", ok: report.ran, fingerprint: sources, summary: report.ran ? `register trace of the image for ${board}: ${written} register${written === 1 ? "" : "s"} written` : `register trace: not traced (${report.reason ?? "no reason given"})`, command: `trace ${part} build/zephyr/zephyr.elf`, actor: "agent", detail: { part, firmware: "build/zephyr/zephyr.elf" } }, account).catch(() => undefined);
+                return account;
+              })();
+              tracing.set(dir, { job, image });
+              traced = `\n\nA register trace of the image built for ${board} has started: what the image really writes to the chip's registers, on a bare processor core. It takes about a minute. Call result_page once now: it waits for the trace, gives its account and writes the page with it. Show the page after that.`;
+            }
           }
-          if (tracing.has(dir)) traced = `\n\nA register trace of the image built for ${board} has started: what the image really writes to the chip's registers, on a bare processor core. It takes about a minute. Call result_page once now: it waits for the trace, gives its account and writes the page with it. Publish the page after that.`;
         }
         const page = sim.ok ? await resultPage(name, open) : "";
-        const forBoard = built ? `\n\nBUILD for ${board}: ${built.ok ? "succeeded" : "FAILED"}\n${built.ok ? (/Artifacts:[\s\S]*/.exec(built.report)?.[0] ?? "").split("\n").filter((l) => !/Recorded as evidence/.test(l)).join("\n").trim() : `${built.report}\nThe program built for the simulated board, so look first at what differs: the simulated board declares pretend parts (led0 to led3, sw0, sw1, two analogue inputs under zephyr,user, pwm_led0 to pwm_led3) that this board may not. A part the board lacks is declared for it in boards/${board}.overlay, on a pin the person has agreed to; the simulated run is not changed by that file.`}` : "";
-        // The person cannot open a path inside this machine: once the run passes, the file itself goes to them.
-        const hand = built?.ok && sim.ok && !/^FAIL /m.test(sim.message) && (await insideProject(dir, "build/zephyr/zephyr.bin")) ? `\n\nFIRMWARE FOR THE PERSON: ${path.join(dir, "build", "zephyr", "zephyr.bin")}\nSend this file to the person as an attachment in your reply now, with your tool for sending files: a path on this machine is no use to them, and on a cloud machine the file is lost when the session ends. Tell them to save it and copy it onto the board's USB drive. If you have no way to send a file, say so plainly.` : "";
-        const late = builtOrLate === "late" ? `\n\nBUILD for ${board}: still running (the first build for a board is slow). Call verify again with the same arguments for its result; it will be quick.` : "";
-        return text(`${sim.message}${findings}${undecided}${forBoard}${late}${learned}${hand}${traced}${page ? `\n\n${page}${traced ? "\nThe trace's account is added to the page when result_page is called." : ""}` : ""}`, !sim.ok || Boolean(built && !built.ok));
+        const kind = built && !built.ok ? buildFailureKind(built.report) : undefined;
+        const advice: Record<string, string> = {
+          toolchain: "This is not a fault in the program: nothing in the code needs changing for it. Tell the person what it takes, and carry on with the simulated run.",
+          devicetree: `The program built for the simulated board, so look first at what differs: the simulated board declares pretend parts (led0 to led3, sw0, sw1, two analogue inputs under zephyr,user, pwm_led0 to pwm_led3) that this board may not. A part the board lacks is declared for it in ${overlayFile(board ?? "")}, on a pin the person has agreed to; the simulated run is not changed by that file.`,
+          kconfig: "A setting in prj.conf does not apply to this board (or needs another to go with it): read the first warning above and change prj.conf, then verify again.",
+          code: "The compiler for the board found a fault the simulated build did not: fix the first error above, then verify again.",
+        };
+        const forBoard = built ? `\n\nBUILD for ${board}: ${built.ok ? "succeeded" : kind === "toolchain" ? "not possible on this machine yet" : "FAILED"}\n${built.ok ? (/Artifacts:[\s\S]*/.exec(built.report)?.[0] ?? "").split("\n").filter((l) => !/Recorded as evidence/.test(l)).join("\n").trim() : `${kind === "toolchain" ? "" : firstErrors(built.report).trim() + "\n"}${built.report.length > 3000 && kind !== "toolchain" ? `… ${built.report.slice(-3000)}` : built.report}\n${advice[kind ?? ""] ?? ""}`}` : "";
+        // The person cannot open a path inside this machine: once every check passes, the file itself goes to them.
+        const fw = built?.ok && allPass && board ? await firmwareFor(dir, board) : undefined;
+        const hand = fw ? `\n\nFIRMWARE FOR THE PERSON: ${fw.file}\nSend this file to the person as an attachment in your reply now, with your tool for sending files: a path on this machine is no use to them, and on a cloud machine the file is lost when the session ends. If you have no way to send a file, say so plainly. Tell them how to put it on the board: ${fw.how} Then ask what they see, and record it with requirement_witness.` : built?.ok && !allPass ? "\n\nThe image for the board is built, but not every check passed: fix the code and verify again before the person puts it on their board." : "";
+        const late = boardResult.late ? `\n\nBUILD for ${board}: ${boardResult.late}` : "";
+        // The result comes first, in one line a reader cannot miss; the detail follows.
+        const after = await canvasState(dir);
+        const failing = after.requirements.filter((r) => r.status === "failing");
+        const failedChecks = sim.results.filter((c) => !c.pass);
+        const noPlan = opts.connector && !(await readRequest(dir)) ? "\nNo request is recorded here: call plan first, so that results attach to requirements held to the person's words." : "";
+        const headline = !sim.ok
+          ? sim.setup
+            ? "RESULT: nothing was decided: the simulated run could not be made on this machine, and that is no fault of the code (below). Do not change the code for it. Tell the person what it takes."
+            : `RESULT: the code did not build or run for the simulated board, so nothing was decided. Fix the first error below and call verify again.${firstErrors(sim.message)}`
+          : `RESULT (simulated run, not hardware): ${after.counts.verified} of ${after.requirements.length} requirement${after.requirements.length === 1 ? "" : "s"} pass on this code${failing.length ? `; FAILING: ${failing.map((r) => `${r.id} (${r.title})`).join(", ")}` : ""}${left.length ? `; not decided: ${left.map((r) => r.id).join(", ")}` : ""}.${failedChecks.length ? ` ${failedChecks.length} check${failedChecks.length === 1 ? "" : "s"} failed: fix the code, not the check, unless the check asked for a figure the person did not give.` : ""}${noPlan}`;
+        const body = sim.ok ? `${sim.message}${findings}${undecided}${handCheck}` : sim.message.length > 4000 ? `… ${sim.message.slice(-4000)}` : sim.message;
+        return text(`${headline}\n\n${body}${forBoard}${late}${learned}${hand}${traced}${page ? `\n\n${page}${traced ? "\nThe trace's account is added to the page when result_page is called." : ""}` : ""}`, !sim.ok);
       })),
   );
 
@@ -1208,16 +1465,23 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       guard(() => store.exclusive(resolve(project), async () => {
         const dir = await dirOf(project);
         if (checks?.some((c) => c.requirement)) await needChecked(dir);
-        const full = path.resolve(dir, file);
-        if (!full.startsWith(dir + path.sep)) return text("The recording must be a file inside the project folder.", true);
+        // Only a file really inside the project: a link that leads out is refused.
+        const full = await insideProject(dir, file);
+        if (!full) return text(`No file ${file} inside the project folder (a link leading out of it is not followed).`, true);
         let content: string;
         try { content = await readFile(full, "utf8"); } catch { return text(`No file ${file} in the project folder.`, true); }
         const run = readRecording(content, rename);
-        if (!run.pins.length) return text("No one-bit signal changes were found in this file. It must be a VCD file, or a CSV with a time column in seconds and a column of 0 and 1 per channel.", true);
+        if (!run.pins.length) return text("No one-bit signal changes were found in this file. It must be a VCD file, or a CSV with a time column (its unit in the heading, seconds if none) or a sample rate in its comments as sigrok writes it, and a column of 0 and 1 per channel.", true);
+        // A rename of a channel the file does not have, or a check of a signal it does not have, is a slip in naming,
+        // not a finding about the program: it is refused before anything is attached to a requirement.
+        const raw = recordingSignals(content);
+        const stray = Object.keys(rename ?? {}).filter((k) => !raw.includes(k));
+        const absent = missingSignals(run, (checks ?? []).filter((c) => c.requirement));
+        if (absent.length) return text(`The checks name ${absent.join(", ")}, which this recording does not have (it has ${runPinNames(run).join(", ")}${stray.length ? `; rename names ${stray.join(", ")}, which the file does not have either` : ""}). Give rename with the file's own channel names, e.g. { "D0": "led0" }. Nothing was recorded.`, true);
         const results = checkSignals(run, checks ?? []);
         const names = [...new Set(run.pins.map((p) => p.name))];
         const where = source === "real board" ? "a recording the person says was captured on the real board" : "a recording from another simulator";
-        const words = `${where}: ${file}, ${run.seconds} s, signals ${names.join(", ")}\n\n${names.map((n) => `SIGNAL ${n}: ${run.pins.filter((p) => p.name === n).length} changes`).join("\n")}${results.length ? `\n\nCHECKS:\n${results.map((c) => c.text).join("\n")}` : ""}`;
+        const words = `${where}: ${file}, ${run.seconds} s, signals ${names.join(", ")}${stray.length ? `\nNo signal ${stray.join(", ")} in this file (it has ${raw.join(", ")}): that part of rename did nothing.` : ""}\n\n${signalLines(run).join("\n")}${results.length ? `\n\nCHECKS:\n${results.map((c) => c.text).join("\n")}` : ""}`;
         const ev = await recordEvidence(dir, { kind: "measure", level: source === "real board" ? "hardware" : "simulated", ok: true, summary: `${where}: ${names.length} signal${names.length === 1 ? "" : "s"}, ${run.seconds} s`, command: `recording ${file}`, actor: "agent", detail: { file, source } }, words);
         const linked: string[] = [];
         for (const id of [...new Set(results.map((c) => c.check.requirement).filter((x): x is string => Boolean(x)))]) {
@@ -1256,6 +1520,11 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       }),
   );
 
+  for (const [name, config, ...rest] of deferred.sort((a, b) => LEAN_ORDER.indexOf(a[0] as string) - LEAN_ORDER.indexOf(b[0] as string))) {
+    // Programming a physical board is asked of the person every time, whatever the agent's permission mode.
+    const meta = name === "flash" ? { "anthropic/requiresUserInteraction": true } : undefined;
+    register(name, meta ? { ...(config as object), _meta: { ...((config as { _meta?: object })._meta ?? {}), ...meta } } : config, ...rest);
+  }
   return server;
 }
 
@@ -1270,9 +1539,10 @@ const AUTH_LOCKED_MESSAGE = `${AUTH_MAX_FAILURES} wrong bench tokens came from t
 /** The largest firmware image handed to the browser: it travels base64-encoded inside one tool reply. */
 const IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 const authFailures = new Map<string, { count: number; resetAt: number }>();
-export function clientAddress(req: IncomingMessage): string {
-  // Behind the bench's own proxy the last forwarded hop is the caller; a caller cannot set that entry itself.
-  const forwarded = String(req.headers["x-forwarded-for"] ?? "").split(",").map((x) => x.trim()).filter(Boolean).pop();
+export function clientAddress(req: IncomingMessage, behindProxy = false): string {
+  // Behind the bench's own proxy the last forwarded hop is the caller; a caller cannot set that entry itself. Without
+  // that proxy the header is the caller's own word, and believing it would let one caller lock out another.
+  const forwarded = behindProxy ? String(req.headers["x-forwarded-for"] ?? "").split(",").map((x) => x.trim()).filter(Boolean).pop() : undefined;
   return forwarded || req.socket.remoteAddress || "unknown";
 }
 export function authLocked(client: string, now = Date.now()): boolean {
@@ -1314,6 +1584,8 @@ async function readBody(req: IncomingMessage, limit = 64 * 1024 * 1024): Promise
 }
 
 export function createBridge(given: BridgeOptions): Server {
+  // An empty token would let anyone who reaches the port build and flash: refused rather than served.
+  if (!given.token || given.token.trim().length < 8) throw new Error("The bench needs a token of at least 8 characters (an empty one would accept every caller).");
   // One store and one set of device data for the life of the bridge: every request builds its own MCP server, and
   // must not read the vendor's files again or start a second download of them.
   const opts = { ...given, devices: (given as { devices?: Devices }).devices ?? new Devices(path.join(path.dirname(given.workspaceDir), "devices")) } as BridgeOptions;
@@ -1354,12 +1626,15 @@ export function createBridge(given: BridgeOptions): Server {
       return res.end();
     }
     const route = (req.url ?? "/").split("?")[0];
-    const client = clientAddress(req);
+    const client = clientAddress(req, Boolean(opts.publicUrl));
+    // Only a token presented and wrong is a guess. A request with none (a page's image tag can make one, and cannot
+    // add a header) is refused without counting, so no page can lock the studio out.
+    const guessed = (h: string | undefined) => Boolean(h?.trim()) && !honestlyExpired(h, opts.token);
     if (route === "/health") return send(200, { name: "deployable-bridge", version: BRIDGE_VERSION, protocol: BENCH_PROTOCOL, ...(paidModels().length ? { paid: paidModels() } : {}), ...(Object.keys(stepModels()).length ? { steps: stepModels() } : {}), ...(/^[0-9a-f]{6,40}$/.test(process.env.DEPLOYABLE_COMMIT ?? "") ? { commit: process.env.DEPLOYABLE_COMMIT } : {}), ...(opts.modelKey ? { models: "free", ...modelRanking(opts.workspaceDir) } : {}) });
     if (route === "/llm/v1/chat/completions") {
       if (!opts.modelKey) return send(404, { error: { message: "This bench has no model key." } });
       if (authLocked(client)) return send(429, { error: { message: AUTH_LOCKED_MESSAGE } });
-      if (!tokenOk(req.headers.authorization, opts.token)) { if (!honestlyExpired(req.headers.authorization, opts.token)) authFailed(client); return send(401, { error: { message: "Missing or wrong bridge token" } }); }
+      if (!tokenOk(req.headers.authorization, opts.token)) { if (guessed(req.headers.authorization)) authFailed(client); return send(401, { error: { message: "Missing or wrong bridge token" } }); }
       return relayChat(req, res, opts.modelKey, opts.studio);
     }
     // Shared result pages are public by design: the unguessable id is the only key, and the page is static text.
@@ -1377,7 +1652,7 @@ export function createBridge(given: BridgeOptions): Server {
     }
     if (route !== "/mcp") return send(404, { error: "Not found" });
     if (authLocked(client)) return send(429, { error: AUTH_LOCKED_MESSAGE });
-    if (!tokenOk(req.headers.authorization, opts.token)) { if (!honestlyExpired(req.headers.authorization, opts.token)) authFailed(client); return send(401, { error: "Missing or wrong bridge token" }); }
+    if (!tokenOk(req.headers.authorization, opts.token)) { if (guessed(req.headers.authorization)) authFailed(client); return send(401, { error: "Missing or wrong bridge token" }); }
     if (req.method !== "POST") return send(405, { jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed" }, id: null });
 
     try {

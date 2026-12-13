@@ -113,7 +113,12 @@ export class WorkspaceStore {
       for (const rel of previous) {
         if (keep.has(rel)) continue;
         try {
-          await rm(this.resolveInside(dir, rel), { force: true });
+          // Removed only where it really is inside the project: a folder replaced by a link that leads out (a build
+          // ran code a model wrote) must not take the person's own files with it.
+          const full = this.resolveInside(dir, rel);
+          const parent = await realpath(path.dirname(full)).catch(() => undefined);
+          if (!parent || (parent !== realDir && !parent.startsWith(realDir + path.sep))) continue;
+          await rm(path.join(parent, path.basename(full)), { force: true });
           removed++;
         } catch { /* stale manifest entry */ }
       }

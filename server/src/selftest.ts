@@ -29,13 +29,14 @@ export async function selfTest(log: (line: string) => void = console.log): Promi
   const engine = new Engine({ instruments: [], allowFlash: false, allowScpiWrite: false });
   const lastLines = (s: string) => s.replace(/\n*\[Recorded as evidence[^\]]*\]\s*$/, "").trim().split("\n").filter((l) => l.trim()).slice(-2).join(" | ").slice(0, 200);
   try {
+    // Deployable's own Zephyr puts west on the PATH only once it is found: before the tools are looked for.
+    findZephyr();
     const tools = await detectToolchains();
     const has = (cmd: string) => Boolean(tools.find((t) => t.command === cmd)?.version);
 
     if (!has("arm-none-eabi-gcc") || !has("make")) {
       checks.push({ name: "Cross-compiler", result: "fail", detail: "arm-none-eabi-gcc or make is not installed" });
     } else {
-      findZephyr();
       const zephyrReady = has("west") && Boolean(process.env.ZEPHYR_BASE);
       for (const pack of BOARD_PACKS) {
         if (pack.buildSystem === "zephyr" && !zephyrReady) {

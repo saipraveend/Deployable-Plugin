@@ -81,6 +81,14 @@ interface Server {
 
 export interface ErrataTool { tool: string; partArg: string; peripheralsArg?: string }
 
+/** A tool's answer given as an error (isError): it could not be asked this time, which says nothing about what was asked. */
+class ToolAnswerError extends Error {
+  constructor(server: string, text: string, tool = "errata tool") {
+    const said = text.replace(/\s+/g, " ").trim().slice(0, 200);
+    super(`${server}: the ${tool} answered with an error${said ? ` (${said})` : ""}`);
+  }
+}
+
 const SNIPPET_CHARS = 1200;
 /**
  * The longest question passed on to a vendor's search. No vendor source documents a limit; this keeps what is
@@ -413,13 +421,13 @@ export interface Erratum {
 }
 
 export interface ErrataResult {
-  /** ok: the maker's tool answered (the list may be empty). no-source: nothing on this bench reports errata for this chip. unknown-part: the tool does not know the part. error: the source could not be reached. */
+  /** ok: the maker's tool answered (the list may be empty). no-source: nothing on this bench reports errata for this chip. unknown-part: the tool does not know the part. error: the source could not be reached, or its tool answered with an error (never cached). */
   status: "ok" | "no-source" | "unknown-part" | "error";
   part: string;
   /** The peripheral names the tool was asked about. */
   peripherals: string[];
   errata: Erratum[];
-  /** Why the list is empty, where it is for a reason other than "no errata". */
+  /** Why the list is empty, where it is for a reason other than "no errata"; or, with errata, why it may be incomplete. */
   reason?: string;
   cached: boolean;
 }
@@ -626,18 +634,23 @@ export class Knowledge {
     return labels.map((l) => all.find((t) => t.label === l)!).map((t) => (server.tagsById ? t.id : t.label)).filter((x): x is string => Boolean(x));
   }
 
-  /** The exact part number the errata tool knows for a board, asking the series' list once when the short name is not one. */
+  /**
+   * The exact part number the errata tool knows for a board, asking the series' list once when the short name is
+   * not one. An answer the tool gives as an error says nothing about the part: it throws ToolAnswerError, and
+   * nothing is kept, so the part is asked about again next time.
+   */
   private async errataPart(server: Server, part: string): Promise<string | null> {
     server.errataParts ??= new Map();
     if (server.errataParts.has(part)) return server.errataParts.get(part)!;
     const e = server.errataTool!;
+    const ask = async (args: Record<string, unknown>) => { const r = await this.call(server, e.tool, args); if (r.error) throw new ToolAnswerError(server.name, r.text); return r.text; };
     const matched = (t: string) => { try { const j = JSON.parse(t) as { input_matched?: boolean; matched_part_numbers?: string[] }; return j; } catch { return {}; } };
     let found: string | null = part;
-    const direct = matched((await this.call(server, e.tool, { [e.partArg]: part, ...(e.peripheralsArg ? { [e.peripheralsArg]: ["NONE"] } : {}) })).text);
+    const direct = matched(await ask({ [e.partArg]: part, ...(e.peripheralsArg ? { [e.peripheralsArg]: ["NONE"] } : {}) }));
     if (direct.input_matched === false || (direct.matched_part_numbers?.length && !direct.matched_part_numbers.includes(part))) {
       found = null;
       const series = part.match(/^(STM32[A-Z]+\d)/i)?.[1]?.toUpperCase();
-      const list = series ? matched((await this.call(server, e.tool, { [e.partArg]: series })).text).matched_part_numbers ?? [] : direct.matched_part_numbers ?? [];
+      const list = series ? matched(await ask({ [e.partArg]: series })).matched_part_numbers ?? [] : direct.matched_part_numbers ?? [];
       found = list.find((p) => p.toUpperCase() === part.toUpperCase()) ?? list.find((p) => p.toUpperCase().startsWith(part.toUpperCase())) ?? null;
     }
     server.errataParts.set(part, found);
@@ -688,6 +701,9 @@ export class Knowledge {
               snippets.push(...got);
               continue;
             }
+            // A search that answered with an error found nothing for a reason other than the question: said, so the
+            // answer is not kept as if this source had nothing to add.
+            if (r.error) errors.push(new ToolAnswerError(server.name, r.text, "search tool").message);
             // An index of ids and scores is no use to a model: open the best hits, or use nothing.
             if (!server.fetchTool || r.error || !r.text) continue;
             for (const id of idsIn(r.text)) {
@@ -706,16 +722,19 @@ export class Knowledge {
             // (An answer that knew the names but lists nothing means: no errata there.)
             const unknownNames = (() => { try { const j = JSON.parse(r.text) as { unmatched_terms?: unknown[]; matched_peripherals?: unknown[] }; return (j.unmatched_terms?.length ?? 0) > 0 && !(j.matched_peripherals?.length); } catch { return !informative(readable(r.text).text); } })();
             if ((r.error || !r.text || unknownNames) && e.peripheralsArg) r = await this.call(server, e.tool, { [e.partArg]: exact });
-            if (!r.error && r.text) {
+            if (r.error) throw new ToolAnswerError(server.name, r.text);
+            if (r.text) {
               const text = readable(r.text).text;
               if (informative(text)) snippets.push({ source: `${server.name} · errata ${exact} ${peripherals.join(", ")}`, vendor: s.vendor, tool: e.tool, text: condense(text, focus) });
             }
           }
         } catch (e) {
-          errors.push(`${server.name}: ${(e as Error).message}`);
-          // A broken connection is reopened next time.
-          server.client = undefined;
-          server.searchTools = undefined;
+          errors.push(e instanceof ToolAnswerError ? e.message : `${server.name}: ${(e as Error).message}`);
+          // A broken connection is reopened next time. A tool that answered with an error is asked again over the same one.
+          if (!(e instanceof ToolAnswerError)) {
+            server.client = undefined;
+            server.searchTools = undefined;
+          }
         }
       }
     }
@@ -727,7 +746,9 @@ export class Knowledge {
     // often about another part, and the first few snippets are the ones a model is shown.
     const informal = (sn: Snippet) => (/community|forum|topic#|discussion|thread/i.test(sn.source) ? 1 : 0);
     snippets.push(...unique.map((sn, i) => ({ sn, i })).sort((a, b) => informal(a.sn) - informal(b.sn) || a.i - b.i).map((x) => x.sn));
-    if (snippets.length) {
+    // Kept only when every source answered: what a source that failed for a moment would have added is missing,
+    // and a week-long cache would keep it missing after the source is back.
+    if (snippets.length && !errors.length) {
       await mkdir(this.cacheDir, { recursive: true });
       await writeFile(file, JSON.stringify({ at: Date.now(), query, snippets }));
     }
@@ -746,7 +767,8 @@ export class Knowledge {
     const sources = this.sourcesFor(target);
     if (!sources.length) return empty("no-source", `This bench has no knowledge source for the maker of the ${part}, so it has no errata for it.`);
     if (!names.length) return empty("ok", "No peripheral was named.");
-    const key = createHash("sha256").update(JSON.stringify(["errata-v1", target.trim().toLowerCase(), sources.map((s) => s.id), names])).digest("hex").slice(0, 32);
+    // v2: answers kept before then may be a tool's error taken for "none listed", and are not read.
+    const key = createHash("sha256").update(JSON.stringify(["errata-v2", target.trim().toLowerCase(), sources.map((s) => s.id), names])).digest("hex").slice(0, 32);
     const file = path.join(this.cacheDir, `${key}.json`);
     try {
       const hit = JSON.parse(await readFile(file, "utf8")) as { at: number; result: ErrataResult };
@@ -755,14 +777,17 @@ export class Knowledge {
 
     const errata: Erratum[] = [];
     const errors: string[] = [];
-    let offered = false, known = false;
+    // Whether a failure was the errata tool's own, rather than a source's that could not be reached at all (whether
+    // that one offers errata is then not known): the reason given says which.
+    let offered = false, known = false, toolFailed = false;
     for (const s of sources) {
       for (const server of await this.serversOf(s).catch((e) => (errors.push(`${s.id}: ${(e as Error).message}`), [] as Server[]))) {
+        let asking = false;
         try {
           await this.searchTools(server, s);
           const e = server.errataTool;
           if (!e) continue;
-          offered = true;
+          offered = asking = true;
           const exact = await this.errataPart(server, part);
           if (!exact) continue;
           known = true;
@@ -771,23 +796,34 @@ export class Knowledge {
           const unknownNames = (() => { try { const j = JSON.parse(r.text) as { unmatched_terms?: unknown[]; matched_peripherals?: unknown[] }; return (j.unmatched_terms?.length ?? 0) > 0 && !(j.matched_peripherals?.length); } catch { return false; } })();
           let whole = !e.peripheralsArg;
           if ((r.error || !r.text || unknownNames) && e.peripheralsArg) { r = await this.call(server, e.tool, { [e.partArg]: exact }); whole = true; }
-          if (r.error || !r.text) continue;
+          // An error the tool answers with (its back end down for a moment) is no answer: the list is not known.
+          if (r.error) throw new ToolAnswerError(server.name, r.text);
+          if (!r.text) continue;
           const found = errataIn(r.text, names, `${server.name} · errata ${exact}`);
           const about = (x: Erratum) => names.some((n) => x.peripheral === n || (x.peripheral.length >= 2 && (x.peripheral.startsWith(n) || n.startsWith(x.peripheral))));
           errata.push(...(whole ? found.filter(about) : found));
         } catch (e) {
-          errors.push(`${server.name}: ${(e as Error).message}`);
-          // A broken connection is reopened next time.
-          server.client = undefined;
-          server.searchTools = undefined;
+          errors.push(e instanceof ToolAnswerError ? e.message : `${server.name}: ${(e as Error).message}`);
+          if (asking) toolFailed = true;
+          // A broken connection is reopened next time. A tool that answered with an error is asked again over the same one.
+          if (!(e instanceof ToolAnswerError)) {
+            server.client = undefined;
+            server.searchTools = undefined;
+          }
         }
       }
     }
     if (!offered) return errors.length ? empty("error", `The maker's knowledge source could not be reached (${errors.join("; ").slice(0, 200)}).`) : empty("no-source", `No knowledge source on this bench offers an errata tool for the ${part}.`);
-    const result: ErrataResult = known
-      ? { status: "ok", part, peripherals: names, errata: boundErrata(errata), cached: false }
-      : errors.length ? empty("error", `The maker's errata tool could not be asked (${errors.join("; ").slice(0, 200)}).`) : empty("unknown-part", `The maker's errata tool does not know the part ${part}.`);
-    // An answer is kept, also "none listed" and "part not known"; a failed connection is asked again next time.
+    // "None listed" is said only when every source asked answered: with one that failed, an empty list is not known
+    // to be empty, and errata that were found come with the reason the list may be incomplete.
+    const said = errors.join("; ").slice(0, 200);
+    const failed = !errors.length ? undefined
+      : toolFailed ? `The maker's errata tool could not be asked (${said}).`
+      : `${!known ? `The maker's errata tool does not know the part ${part}, but n` : errata.length ? "N" : "The maker's errata tool lists none for these peripherals, but n"}ot every knowledge source for the ${part} could be reached, and one that was not may list errata (${said}).`;
+    const result: ErrataResult = known && (errata.length || !failed)
+      ? { status: "ok", part, peripherals: names, errata: boundErrata(errata), cached: false, ...(failed ? { reason: `The list may be incomplete. ${failed}` } : {}) }
+      : failed ? empty("error", failed) : empty("unknown-part", `The maker's errata tool does not know the part ${part}.`);
+    // An answer is kept, also "none listed" and "part not known"; a failed connection or a tool's error is asked again next time.
     if (result.status !== "error" && !errors.length) {
       await mkdir(this.cacheDir, { recursive: true });
       await writeFile(file, JSON.stringify({ at: Date.now(), result }));
@@ -921,8 +957,9 @@ export class Knowledge {
         }
         const e = server.errataTool;
         if (e) {
-          const exact = await this.errataPart(server, part);
-          L.push(`--- exact part number for ${part}: ${exact ?? "NOT FOUND"}`);
+          // A tool that answers the look-up with an error is shown doing so: the rest of the probe still runs.
+          const exact = await this.errataPart(server, part).catch((err: Error) => (L.push(`--- exact part number for ${part}: NOT LOOKED UP: ${err.message}`), undefined));
+          if (exact !== undefined) L.push(`--- exact part number for ${part}: ${exact ?? "NOT FOUND"}`);
           if (exact) {
             const variants: Record<string, unknown>[] = e.peripheralsArg
               ? [{ [e.partArg]: exact, [e.peripheralsArg]: ["USART"] }, { [e.partArg]: exact, [e.peripheralsArg]: ["USART2"] }, { [e.partArg]: exact, [e.peripheralsArg]: ["GPIO", "TIM*"] }, { [e.partArg]: exact }]

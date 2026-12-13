@@ -28,6 +28,11 @@ const write = (region: number, offset: number, value: number, pc: number) => `${
 const read = (region: number, offset: number, value: number, pc: number) => `${stamp} periph${region}: [cpu: 0x${pc.toString(16)}] ReadUInt32 from 0x${offset.toString(16)} (unknown), returned 0x${value.toString(16)}.`;
 const reads = (n: number, region: number, offset: number, value: number, pc: number) => Array.from({ length: n }, () => read(region, offset, value, pc));
 const text = (lines: string[]) => `${lines.join("\n")}\n`;
+/** The line a hook of the tracer's logs just before it writes the register at `address` itself. */
+const mark = (address: number) => `${stamp} DEPLOYABLE-ASSUMED 0x${address.toString(16).toUpperCase().padStart(8, "0")}`;
+/** A write to the interrupt controller, at its offset from 0xE000E000. */
+const nvic = (offset: number, value: number, pc: number) => `${stamp} nvic: [cpu: 0x${pc.toString(16)}] WriteUInt32 to 0x${offset.toString(16)} (unknown), value 0x${value.toString(16)}.`;
+const PORTC_IN = 0x48000810, PORTC_STATE = 0x48000820;
 
 /** What one run of the emulator left behind. */
 interface Ran { log: string; timedOut?: boolean; tookMs?: number }
@@ -145,9 +150,10 @@ describe("a run that reaches the end of its own time", () => {
 
 describe("the runs of one trace", () => {
   // The image waits on an input, then on a status bit, then sets an output and idles: three runs find that out.
+  // The tracer's hook ends each wait: its mark, then its write, at the instruction whose read ran it.
   const first = [...startUp, ...reads(4200, 2, 0x10, 0, 0x8000200)];
-  const second = [...startUp, ...reads(3, 2, 0x10, 0, 0x8000200), write(2, 0x10, 0x2000, 0x8000200), read(2, 0x10, 0x2000, 0x8000200), write(1, 0x14, 3, 0x8000300), ...reads(4200, 2, 0x20, 0, 0x8000400)];
-  const third = [...second.slice(0, -4200), ...reads(3, 2, 0x20, 0, 0x8000400), write(2, 0x20, 1, 0x8000400), read(2, 0x20, 1, 0x8000400), write(1, 0x14, 7, 0x8000500)];
+  const second = [...startUp, ...reads(3, 2, 0x10, 0, 0x8000200), mark(PORTC_IN), write(2, 0x10, 0x2000, 0x8000200), read(2, 0x10, 0x2000, 0x8000200), write(1, 0x14, 3, 0x8000300), ...reads(4200, 2, 0x20, 0, 0x8000400)];
+  const third = [...second.slice(0, -4200), ...reads(3, 2, 0x20, 0, 0x8000400), mark(PORTC_STATE), write(2, 0x20, 1, 0x8000400), read(2, 0x20, 1, 0x8000400), write(1, 0x14, 7, 0x8000500)];
   const image = (_run: number, hooks: number) => text([first, second, third][Math.min(hooks, 2)]!);
 
   it("are as many, with the same limit each, whether each took a moment or most of a minute", async () => {
@@ -159,6 +165,9 @@ describe("the runs of one trace", () => {
     expect(quick.report.stuck).toBeUndefined();
     expect(quick.report.assumedWaits?.map((w) => w.name)).toEqual(["PORTC.IN", "PORTC.STATE"]);
     expect(quick.report.written["PORTA.OUT"]?.last).toBe(7);
+    // The hooks' writes are the tracer's, not the firmware's.
+    expect(quick.report.written["PORTC.IN"]).toBeUndefined();
+    expect(quick.report.written["PORTC.STATE"]).toBeUndefined();
     expect(slow.limits).toEqual(quick.limits);
     expect(new Set(slow.limits).size).toBe(1);
     expect(slow.report).toEqual(quick.report);
@@ -188,5 +197,195 @@ describe("a field named in the vendor's other spelling", () => {
     expect(fieldOf(bits, "RCC.CFGR.SW")?.field).toMatchObject({ name: "SW", offset: 0, width: 2 });
     expect(fieldOf(bits, "RCC.CFGR.SWS")?.field).toMatchObject({ name: "SWS", offset: 2, width: 2 });
     expect(fieldOf(bits, "RCC.CFGR.HPRE")).toBeUndefined();
+  });
+});
+
+describe("the tracer's own writes", () => {
+  const regions = trace.peripheralRegions(registers);
+  it("are the writes its hooks mark: the firmware clearing a flag right after the loop that waited for it is the firmware's", () => {
+    const wait = { address: PORTC_IN, pc: 0x8000200, mask: 1 << 13, base: 0 };
+    // The wait, the hook's own read, its mark and its write, the read that ends the wait, then the firmware's own
+    // write to the same register 6 bytes after the loop's read, and an output set.
+    const log = text([...reads(3, 2, 0x10, 0, 0x8000200), mark(PORTC_IN), write(2, 0x10, 0x2000, 0x8000200), read(2, 0x10, 0x2000, 0x8000200), write(2, 0x10, 0, 0x8000206), write(1, 0x14, 1, 0x800020A)]);
+    const r = trace.readTrace(log, regions, registers, undefined, [], [wait]);
+    expect(r.events.filter((e) => e.assumed).map((e) => e.pc)).toEqual([0x8000200]);
+    expect(r.written["PORTC.IN"]).toMatchObject({ writes: 1, last: 0 });
+    expect(trace.firmwareWrites(r)).toBe(2);
+  });
+
+  it("are not taken from the shape of a write: a read-modify-write that clears a bit taken to clear by itself is the firmware's", () => {
+    const clearing = [{ address: PORTC_STATE, mask: 1 }];
+    const log = text([
+      write(2, 0x20, 1, 0x8000300),
+      // The hook, just before the firmware's read: its own read, its mark, its write.
+      read(2, 0x20, 1, 0x8000304), mark(PORTC_STATE), write(2, 0x20, 0, 0x8000304), read(2, 0x20, 0, 0x8000304),
+      // The firmware sets the bit again, reads it back and clears it itself.
+      write(2, 0x20, 1, 0x8000310), read(2, 0x20, 1, 0x8000312), write(2, 0x20, 0, 0x8000314),
+    ]);
+    const r = trace.readTrace(log, regions, registers, undefined, clearing, []);
+    expect(r.events.filter((e) => e.assumed).map((e) => e.pc)).toEqual([0x8000304]);
+    expect(r.written["PORTC.STATE"]).toMatchObject({ writes: 3, last: 0 });
+  });
+
+  it("are only those of a register a hook was set on", () => {
+    const log = text([read(2, 0x10, 0, 0x8000200), mark(PORTC_IN), write(2, 0x10, 0x2000, 0x8000200)]);
+    expect(trace.readTrace(log, regions, registers).written["PORTC.IN"]).toMatchObject({ writes: 1 });
+  });
+
+  it("are marked in the log by the hooks the emulator is given, before each write they make", () => {
+    const ended = trace.endedWaitHook({ address: PORTC_IN, pc: 0x8000200, mask: 1 << 13, base: 0 });
+    const several = trace.endedWaitHook({ address: PORTC_IN, pc: 0x8000200, mask: 1, base: 0, also: [2, 3] });
+    const cleared = trace.selfClearingHook({ address: PORTC_STATE, mask: 1 });
+    for (const [hook, address] of [[ended, PORTC_IN], [several, PORTC_IN], [cleared, PORTC_STATE]] as const) {
+      const at = `0x${address.toString(16).toUpperCase().padStart(8, "0")}`;
+      expect(hook).toContain(`Logger.Log(LogLevel.Info, 'DEPLOYABLE-ASSUMED ${at}'), self.WriteDoubleWord(${at},`);
+      expect(hook.split("WriteDoubleWord")).toHaveLength(2);
+    }
+  });
+});
+
+describe("the interrupts an image enables", () => {
+  const regions = trace.peripheralRegions(registers);
+  it("are those enabled at the end of the run: one disabled again in the clear-enable register is not", () => {
+    // Interrupts 40 and 41 enabled (ISER1, bits 8 and 9), then 40 disabled (ICER1), then 3 enabled and disabled.
+    const log = text([nvic(0x104, 0x300, 0x8000100), nvic(0x184, 0x100, 0x8000104), nvic(0x100, 0x8, 0x8000108), nvic(0x180, 0x8, 0x800010C)]);
+    expect(trace.readTrace(log, regions, registers).irqsEnabled).toEqual([41]);
+    // Enabled again after: enabled at the end.
+    expect(trace.readTrace(text([...log.trim().split("\n"), nvic(0x104, 0x100, 0x8000110)]), regions, registers).irqsEnabled).toEqual([40, 41]);
+  });
+});
+
+describe("whether an enabled interrupt has a handler", () => {
+  // A Zephyr image as objcopy flattens it: the core's 16 vectors, then every device vector at _isr_wrapper, and at
+  // 0x08000800 its table of handlers (_sw_isr_table), an argument and a handler per interrupt.
+  const WRAPPER = 0x08000301, SPURIOUS = 0x08000311, BUTTON = 0x08000321, DIRECT = 0x08000331, IRQS = 64;
+  const zephyrImage = (connected: Record<number, number> = { 40: BUTTON }, vectors: Record<number, number> = {}) => {
+    const image = Buffer.alloc(0x1000);
+    image.writeUInt32LE(0x20002000, 0);
+    image.writeUInt32LE(0x08000201, 4);
+    for (let i = 0; i < IRQS; i++) image.writeUInt32LE(vectors[i] ?? WRAPPER, (16 + i) * 4);
+    for (let i = 0; i < IRQS; i++) image.writeUInt32LE(connected[i] ?? SPURIOUS, 0x800 + i * 8 + 4);
+    return image;
+  };
+  const line = (n: number, value: number, size: number, type: string, name: string) => `    ${n}: ${value.toString(16).padStart(8, "0")} ${String(size).padStart(5)} ${type.padEnd(7)} GLOBAL DEFAULT    1 ${name}`;
+  /** `readelf -sW` of the image; `table` is where the symbol puts _sw_isr_table. */
+  const symbols = (table = 0x08000800, more: string[] = []) => [
+    "Symbol table '.symtab' contains 9 entries:", "   Num:    Value  Size Type    Bind   Vis      Ndx Name", "     0: 00000000     0 NOTYPE  LOCAL  DEFAULT  UND ",
+    line(1, 0x08000040, IRQS * 4, "OBJECT", "_irq_vector_table"), line(2, WRAPPER, 40, "FUNC", "_isr_wrapper"), line(3, SPURIOUS, 8, "FUNC", "z_irq_spurious"),
+    line(4, BUTTON, 20, "FUNC", "button_isr"), line(5, DIRECT, 20, "FUNC", "timer_direct_isr"), line(6, table, IRQS * 8, "OBJECT", "_sw_isr_table"),
+    "     7: 00000000     0 NOTYPE  GLOBAL DEFAULT  UND k_unused", ...more.map((name, i) => line(8 + i, 0x08000341, 10, "FUNC", name)),
+  ].join("\n");
+  const FLASH = "  LOAD           0x010000 0x08000000 0x08000000 0x01000 0x01000 R E 0x10000\n";
+  const elf = (s = symbols(), headers = FLASH) => ({ symbols: trace.imageSymbols(s), programHeaders: headers });
+
+  it("is read for a Zephyr image from its table of handlers, not from its vectors, which all lead to one routine", () => {
+    expect(trace.imageSymbols(symbols()).map((s) => s.name)).toEqual(["_irq_vector_table", "_isr_wrapper", "z_irq_spurious", "button_isr", "timer_direct_isr", "_sw_isr_table"]);
+    // 40 has a handler connected, 41 has none, 42 has a vector of its own, 43's vector is z_irq_spurious itself.
+    expect(trace.interruptHandlers(zephyrImage({ 40: BUTTON }, { 42: DIRECT, 43: SPURIOUS }), [40, 41, 42, 43], elf())).toEqual({ defaulted: [41, 43], zephyr: true });
+    expect(trace.interruptHandlers(zephyrImage({ 40: BUTTON, 41: BUTTON }), [40, 41], elf())).toEqual({ defaulted: [], zephyr: true });
+  });
+
+  it("is not judged where the image does not show it: a table that cannot be read, or one the image can change while it runs", () => {
+    const outside = trace.interruptHandlers(zephyrImage(), [40, 41], elf(symbols(0x08002000)));
+    expect(outside.defaulted).toEqual([]);
+    expect(outside.unjudged?.map((u) => u.irq)).toEqual([40, 41]);
+    expect(outside.unjudged?.[0]?.reason).toMatch(/_sw_isr_table\) could not be read/);
+    // Read in the wrong place: its entries are no routines of the image, and nothing is concluded from them.
+    expect(trace.interruptHandlers(zephyrImage(), [41], elf(symbols(0x08000400))).unjudged?.map((u) => u.irq)).toEqual([41]);
+    // Nor are zeros, though a file's symbol is at 0.
+    expect(trace.interruptHandlers(zephyrImage(), [41], elf(`${symbols(0x08000C00)}\n     9: 00000000     0 FILE    LOCAL  DEFAULT  ABS isr_tables.c`)).unjudged?.map((u) => u.irq)).toEqual([41]);
+    // An image that can connect handlers while it runs: what its table starts with is no verdict.
+    const dynamic = trace.interruptHandlers(zephyrImage(), [40, 41], elf(symbols(undefined, ["arch_irq_connect_dynamic"])));
+    expect(dynamic).toMatchObject({ defaulted: [], unjudged: [{ irq: 41, reason: expect.stringMatching(/dynamic interrupts/) }] });
+    // A table copied into RAM at start-up is read where the image stores it.
+    const ram = FLASH.replace("0x01000 0x01000", "0x00800 0x00800") + "  LOAD           0x010800 0x20000000 0x08000800 0x00200 0x00200 RW  0x10000\n";
+    expect(trace.interruptHandlers(zephyrImage(), [40, 41], elf(symbols(0x20000000), ram))).toMatchObject({ defaulted: [], unjudged: [{ irq: 41 }] });
+    // Said as what the image shows (a table in RAM), not as dynamic interrupts it may not have.
+    const inRam = trace.interruptHandlers(zephyrImage(), [41], elf(symbols(0x20000000), ram)).unjudged?.[0]?.reason;
+    expect(inRam).toMatch(/copies that table into RAM at start-up, where the program can change it/);
+    expect(inRam).not.toMatch(/dynamic interrupts/);
+  });
+
+  it("is judged from the vectors for an image without Zephyr's table: the vector most of them share is the default handler", () => {
+    const image = zephyrImage({}, { 40: BUTTON });
+    expect(trace.interruptHandlers(image, [40, 41], elf(symbols().split("\n").filter((l) => !/_isr_wrapper|_sw_isr_table/.test(l)).join("\n")))).toEqual({ defaulted: [41] });
+    expect(trace.interruptHandlers(image, [40, 41])).toEqual({ defaulted: [41] });
+  });
+
+  it("decides the finding of a traced Zephyr image, and says which handler it still goes to", async () => {
+    const log = text([...startUp, nvic(0x104, 0x300, 0x8000110)]);
+    const run: TraceTools["run"] = async (command, args) => {
+      const done = (over: Partial<RunResult> = {}): RunResult => ({ command, exitCode: 0, output: "", durationMs: 0, timedOut: false, ...over });
+      if (command.endsWith("readelf")) return done({ output: args[0] === "-sW" ? symbols() : FLASH });
+      if (command.endsWith("objcopy")) { await writeFile(args[args.length - 1]!, zephyrImage()); return done(); }
+      if (command !== "renode") return done({ exitCode: 1 });
+      await writeFile(/^logFile @(\S+)/m.exec(await readFile(args[args.length - 1]!, "utf8"))![1]!, log);
+      return done();
+    };
+    const report = await traceFirmware({ firmware: "zephyr.elf", peripherals: CHIP, core: "CM4" }, { run });
+    expect(report).toMatchObject({ ran: true, irqsEnabled: [40, 41], irqsDefaulted: [41], zephyrIrqTable: true });
+    const judged = judgeTrace(report, registers, [], { 40: "EXTI15_10", 41: "RTC_Alarm" }, report.irqsDefaulted);
+    const about = judged.findings.filter((f) => /^Interrupt/.test(f));
+    expect(about).toHaveLength(1);
+    expect(about[0]).toMatch(/^Interrupt 41 \(RTC_Alarm\) is enabled .* no handler is connected to it: .*z_irq_spurious/);
+    // One it could not judge is said to be undecided, never a finding.
+    const unread = judgeTrace({ ...report, irqsDefaulted: [], irqsUnjudged: [{ irq: 40, reason: "the image's table of interrupt handlers (_sw_isr_table) could not be read" }] }, registers, [], { 40: "EXTI15_10" }, []);
+    expect(unread.findings.filter((f) => /^Interrupt/.test(f))).toEqual([]);
+    expect(unread.notDecided).toContain("Interrupt 40 (EXTI15_10) is enabled in the interrupt controller. Whether a handler is connected to it was not decided: the image's table of interrupt handlers (_sw_isr_table) could not be read.");
+  });
+});
+
+describe("a short answer about a trace", () => {
+  it("names a field the way the report keys it, however it was written", async () => {
+    expect(trace.canonicalField("GPIOA->MODER.MODE5")).toBe("GPIOA.MODER.MODE5");
+    expect(trace.canonicalField(" gpioa . moder . mode5 ")).toBe("GPIOA.MODER.MODE5");
+    expect(trace.canonicalField("irq  EXTI15_10")).toBe("IRQ EXTI15_10");
+    const { traceFields } = await import("./tracefields.js");
+    const asked = ["porta->mode.m0", "PortA.Out.O"];
+    const r = traceFields({ written: { "PORTA.MODE": { writes: 1, last: 1, first: 1 } }, irqsEnabled: [] }, registers, [], asked);
+    for (const a of asked) expect(r.fields[trace.canonicalField(a)]).toBeDefined();
+    expect(r.fields[trace.canonicalField("porta->mode.m0")]).toBe(1);
+  });
+
+  it("gives what the firmware wrote to each field asked about before and after each stimulus, and the findings", async () => {
+    const { stimulated } = await import("./tracestimulus.js");
+    const report = {
+      stimuli: [{ name: "PORTC.IN.I13", value: 1, afterMs: 10, applied: true, was: 0, held: 0x2000, changed: true }],
+      phases: [
+        { after: 0, accesses: 7, events: [], writes: { "PORTA.OUT": [{ value: 0, covered: 0xFFFF_FFFF, times: 2, pc: 0x8000300 }] }, reads: { "PORTC.IN": 5 } },
+        { after: 1, accesses: 10, events: [], writes: { "PORTA.OUT": [{ value: 1, covered: 0xFFFF_FFFF, times: 3, pc: 0x8000310 }] }, reads: { "PORTC.IN": 7 } },
+      ],
+      sources: { 0x8000310: "src/main.c:20 (main)" },
+      instructionsPerMs: 10_000,
+    };
+    const s = stimulated(report, registers, [{ field: "portc->in.i13", value: 1 }], [], ["porta->out.o"]);
+    const text = trace.leanStimulated({ findings: ["PORTA.MODE is written at src/main.c:9 before the clock of PORTA is enabled."], stimulated: s }, ["porta->out.o", "IRQ 40", "PORTX.Y.Z"]);
+    expect(text).toContain("1. PORTC.IN.I13 = 1: written; the firmware read its register 7 times in the 10 ms after it and 5 in the stretch before.");
+    expect(text).toContain("PORTA.OUT.O: before the first stimulus: 0 (2x); after stimulus 1: 1 (3x at src/main.c:20).");
+    expect(text).toContain("PORTX.Y.Z: not a field of the chip's description");
+    expect(text).not.toMatch(/IRQ 40/);
+    expect(text).toMatch(/Findings, certain from the run:\n- PORTA.MODE is written at src\/main.c:9/);
+    expect(text).toMatch(/10000 instructions were counted as 1 ms/);
+    // A stimulus that was not made says why; with nothing to say, nothing is said.
+    const refused = stimulated({}, registers, [{ field: "PORTC.IN.NOPE", value: 1 }], ["the chip's SVD has no register field PORTC.IN.NOPE"], []);
+    expect(trace.leanStimulated({ stimulated: refused }, [])).toMatch(/1\. PORTC\.IN\.NOPE = 1: not written: the chip's SVD has no register field PORTC\.IN\.NOPE\./);
+    expect(trace.leanStimulated({ findings: [] }, ["PORTA.OUT.O"])).toBe("");
+  });
+
+  it("does not say a field was not written when no stimulus was made, and the run was not split into stretches", async () => {
+    const { stimulated } = await import("./tracestimulus.js");
+    // A stimulus that cannot be placed: the image is traced without any, and it writes PORTA.OUT all the same.
+    const ran = { written: { "PORTA.OUT": { writes: 3, last: 1, first: 2 } }, phases: undefined };
+    const refused = stimulated(ran, registers, [{ field: "PORTC.IN.NOPE", value: 1 }], ["the chip's SVD has no register field PORTC.IN.NOPE"], ["PORTA.OUT.O"]);
+    const notRun = stimulated({}, registers, [{ field: "PORTC.IN.I13", value: 1 }], [], ["PORTA.OUT.O"]);
+    for (const s of [refused, notRun]) {
+      const text = trace.leanStimulated({ stimulated: s }, ["PORTA.OUT.O"]);
+      expect(text).toMatch(/1\. PORTC\.IN\.(NOPE|I13) = 1: not written: /);
+      expect(text).not.toMatch(/PORTA\.OUT\.O: .*not written/);
+      expect(text).toMatch(/No stimulus was made, so the firmware's writes are not split into stretches before and after one/);
+    }
+    // One the run was cut short before still shows what the firmware did up to there.
+    const cut = stimulated({ stimuli: [{ name: "PORTC.IN.I13", value: 1, afterMs: 10, applied: false, reason: "the trace was cut short before it" }], phases: [{ after: 0, accesses: 7, events: [], writes: { "PORTA.OUT": [{ value: 1, covered: 0xFFFF_FFFF, times: 2, pc: 0x8000300 }] }, reads: {} }], logCut: true }, registers, [{ field: "PORTC.IN.I13", value: 1 }], [], ["PORTA.OUT.O"]);
+    expect(trace.leanStimulated({ stimulated: cut }, ["PORTA.OUT.O"])).toContain("PORTA.OUT.O: before the first stimulus: 1 (2x).");
   });
 });

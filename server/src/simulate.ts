@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { run, tail } from "./exec.js";
@@ -40,8 +40,12 @@ const QEMU_MACHINE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const RENODE_PLATFORM = /^platforms\/[A-Za-z0-9_\-/.]{1,160}\.repl$/;
 const RENODE_UART = /^sysbus\.[A-Za-z0-9_]{1,40}$/;
 
-/** Signs in the emulator output that the firmware crashed rather than ran. */
-const FAULT = /Lockup|HardFault|can't escalate|CPU abort|Invalid instruction|qemu: fatal|PC is not|bus fault/i;
+/**
+ * Signs that the firmware crashed rather than ran: the emulator's own (a locked-up core), and the fault reports the
+ * firmware prints itself before it halts (Zephyr's "***** HARD FAULT *****" and ">>> ZEPHYR FATAL ERROR"), which
+ * come out on its console while the emulator runs on to the time limit.
+ */
+export const FAULT = /Lockup|Hard ?Fault|can't escalate|CPU abort|Invalid instruction|qemu: fatal|PC is not|bus fault|\*{3,} *(?:HARD|MPU|BUS|USAGE|SECURE|MEM(?:ORY)?(?: MANAGE)?) FAULT|ZEPHYR FATAL ERROR|Halting system|Kernel panic|Unhandled exception/i;
 
 /** Boards that share one chip model in QEMU, newest name first. Older QEMU releases only know the later entries. */
 const SAME_CHIP: string[][] = [["olimex-stm32-h405", "netduinoplus2"]];
@@ -69,6 +73,8 @@ async function simulateQemu(input: SimRequest): Promise<SimResult> {
   if (req.send !== undefined && !SENDABLE.test(req.send)) return { ok: false, report: "The text to send must be 1 to 400 printable characters (with tabs and line ends)." };
   const afterMs = Math.min(Math.max(req.sendAfterMs ?? 1000, 0), Math.max(0, req.seconds * 1000 - 500));
   const r = await run("qemu-system-arm", args, { timeoutMs: req.seconds * 1000, signal: req.signal, onOutput: req.onOutput, ...(req.send !== undefined ? { input: { text: req.send, afterMs } } : {}) });
+  // Only the end of a long run's output is kept (a crash, which ends the printing, is in it); the report says so.
+  const cut = r.truncated ? `[The firmware printed more than is kept; only the last part is shown and checked (${r.droppedBytes ?? 0} bytes before it were dropped).]` : "";
   if (r.spawnError) return { ok: false, report: `Could not start qemu-system-arm: ${r.spawnError}\nInstall QEMU (system-arm) on the bridge machine to emulate.` };
   // Separate what the firmware printed from the emulator's own remarks.
   const unmodelled = new Set<string>();
@@ -99,9 +105,10 @@ async function simulateQemu(input: SimRequest): Promise<SimResult> {
       `$ qemu-system-arm -M ${req.machine} -kernel ${path.basename(req.firmware)}`,
       `[QEMU: ${ended}]`,
       choice.note ? `[${choice.note}]` : "",
+      cut,
       req.send !== undefined ? `${SENT_MARK} ${afterMs} ms after the start: ${shown(req.send)}]` : "",
       unmodelledNote,
-      crashed ? "[The emulated CPU faulted — see the output below.]" : "",
+      crashed ? "[The emulated CPU faulted, or the firmware reported a fatal error: see the output below.]" : "",
       "",
       "UART and emulator output:",
       output ? tail(output, 6000) : "(nothing was printed)",
@@ -121,13 +128,16 @@ async function simulateRenode(req: SimRequest): Promise<SimResult> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "deployable-renode-"));
   const log = path.join(dir, "uart.log");
   const script = path.join(dir, "run.resc");
+  // Renode's script cannot name a path with a space in it, quoted or not: the image is copied into this folder first.
+  const image = path.join(dir, `firmware${path.extname(req.firmware) || ".elf"}`);
   try {
+    try { await copyFile(req.firmware, image); } catch (err) { return { ok: false, report: `Could not read the firmware file ${path.basename(req.firmware)}: ${(err as Error).message}. Nothing was run.` }; }
     await writeFile(
       script,
       [
         'mach create "deployable"',
         `machine LoadPlatformDescription @${req.machine}`,
-        `sysbus LoadELF @${req.firmware}`,
+        `sysbus LoadELF @${image}`,
         `${uart} CreateFileBackend @${log} true`,
         `emulation RunFor "${req.seconds}"`,
         "quit",
@@ -138,14 +148,22 @@ async function simulateRenode(req: SimRequest): Promise<SimResult> {
     const r = await run("renode", ["--disable-xwt", "--console", "--plain", script], { timeoutMs: req.seconds * 1000 * 6 + 60_000, signal: req.signal });
     if (r.spawnError) return { ok: false, report: `Could not start renode: ${r.spawnError}\nInstall Renode on the bridge machine to emulate with it.` };
     let uartText = "";
-    try { uartText = (await readFile(log, "utf8")).trim(); } catch { /* no output file means nothing was sent */ }
+    let captured = true;
+    try { uartText = (await readFile(log, "utf8")).trim(); } catch { captured = false; }
     const emulator = r.output.trim();
-    const failed = r.exitCode !== 0 || r.timedOut || /\[ERROR\]|There was an error/i.test(emulator);
+    // Renode logs a line of its script it could not run as a warning and goes on without the rest, then exits 0.
+    // A register description Renode could not download (no network) is not a failed run.
+    const errors = emulator.split("\n").filter((l) => !/Failed to download|Download failed|\.svd\b/i.test(l)).join("\n");
+    const scriptFailed = /\[ERROR\]|There was an error|Could not tokenize|No such command|Could not find (?:file|peripheral)/i.test(errors);
+    const failed = r.exitCode !== 0 || r.timedOut || scriptFailed || !captured;
+    const crashed = FAULT.test(emulator) || FAULT.test(uartText);
     return {
-      ok: !failed && !FAULT.test(emulator),
+      ok: !failed && !crashed,
       report: [
         `$ renode ${req.machine} · ${path.basename(req.firmware)} · ${uart}`,
         `[Renode: ${r.timedOut ? "did not finish in time" : `exit code ${r.exitCode}`}, ${req.seconds} virtual seconds]`,
+        !captured && !r.timedOut ? "[The run did not get as far as reading the console: the script stopped early. See the emulator log below.]" : "",
+        crashed ? "[The emulated CPU faulted, or the firmware reported a fatal error: see the output below.]" : "",
         "",
         `${uart} output:`,
         uartText ? tail(uartText, 5000) : "(nothing was printed)",
@@ -154,7 +172,7 @@ async function simulateRenode(req: SimRequest): Promise<SimResult> {
         emulator ? tail(emulator, 2000) : "(empty)",
         "",
         "This is an emulation: the CPU core and the modelled peripherals behave like the chip, unmodelled peripherals do not. A clean run here is not proof on hardware.",
-      ].join("\n"),
+      ].filter((l, i) => l !== "" || i > 3).join("\n"),
     };
   } finally {
     await rm(dir, { recursive: true, force: true });

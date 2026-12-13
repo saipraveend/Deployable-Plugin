@@ -3,7 +3,7 @@ import { consoleText, judgeTrace, registerMap, settingRows, traceFirmware, write
 import { selectionFields, traceFields, undescribedSelections, type TraceFields } from "./tracefields.js";
 import { resolveStimuli, stimulated, type Stimulated, type StimulusAsked } from "./tracestimulus.js";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -129,7 +129,140 @@ interface SvdPeripheral {
 }
 
 const tag = (xml: string, name: string) => new RegExp(`<${name}>\\s*([\\s\\S]*?)\\s*</${name}>`).exec(xml)?.[1];
-const clean = (s?: string) => s?.replace(/\s+/g, " ").trim();
+/** The five named escapes of XML, and numeric ones (&#60; &#x3C;), each read once: "&amp;lt;" gives "&lt;". */
+const unescapeXml = (s: string) => s.replace(/&(?:#(\d{1,7})|#[xX]([0-9A-Fa-f]{1,6})|(lt|gt|amp|quot|apos));/g, (m, dec?: string, hex?: string, name?: string) => {
+  if (name) return ({ lt: "<", gt: ">", amp: "&", quot: '"', apos: "'" } as Record<string, string>)[name]!;
+  const code = dec !== undefined ? Number(dec) : parseInt(hex!, 16);
+  return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : m;
+});
+/**
+ * An SVD's text as plain words, before anything is cut from it, so no cut falls inside an escape. Its XML escapes are
+ * read, then the HTML some vendors write inside the text: ST marks subscripts and footnotes ("t<sub>DTS</sub>",
+ * "gating<sup>(1)</sup>"), which read as "tDTS" and "gating(1)", and escapes some text twice ("sample &amp;amp; hold"),
+ * which is the "&" the escape stands for. Without this the model was shown "t&lt;sub&gt;DTS&lt;/sub&gt;", cut mid-escape.
+ */
+const clean = (s?: string) => {
+  if (s === undefined) return undefined;
+  const html = unescapeXml(s).replace(/<\/?(?:sub|sup)\s*>/gi, "").replace(/<br\s*\/?>/gi, " ");
+  return unescapeXml(html).replace(/\s+/g, " ").trim();
+};
+
+/** The <register> and <cluster> elements directly inside a piece of SVD (not those inside a cluster), with their attributes and content. */
+function svdChildren(xml: string): { tag: string; attrs: string; body: string }[] {
+  const out: { tag: string; attrs: string; body: string }[] = [];
+  let depth = 0, start = 0, kind = "", attrs = "";
+  for (const m of xml.matchAll(/<(\/?)(register|cluster)\b([^>]*?)(\/?)>/g)) {
+    if (!m[1]) {
+      if (m[4]) { if (!depth) out.push({ tag: m[2]!, attrs: m[3] ?? "", body: "" }); continue; }
+      if (!depth++) { start = m.index! + m[0].length; kind = m[2]!; attrs = m[3] ?? ""; }
+    } else if (depth && !--depth) out.push({ tag: kind, attrs, body: xml.slice(start, m.index) });
+  }
+  return out;
+}
+
+/** Above this many copies an SVD array is left as its template (a name with %s, which no address is given for). */
+const MAX_DIM = 512;
+
+/**
+ * The copies of an SVD element repeated with <dim> (an array PIN_CNF[%s], or a list CH%s_CTRL), each with its name
+ * and how far it lies from the first; the element alone where it has no <dim>.
+ */
+function dims(head: string, name: string): { name: string; step: number }[] {
+  const dim = Number(clean(tag(head, "dim")));
+  if (!Number.isInteger(dim) || dim < 1 || dim > MAX_DIM || !name.includes("%s")) return [{ name, step: 0 }];
+  const step = Number(clean(tag(head, "dimIncrement")) ?? 0) || 0;
+  const count = [...Array(dim).keys()].map(String);
+  // An array is indexed by number; a list by its <dimIndex>: "0-3", "A-D" or "A,B,C".
+  let index = count;
+  const text = clean(tag(head, "dimIndex"));
+  if (text && !name.includes("[%s]")) {
+    const range = /^(\d+)\s*-\s*(\d+)$/.exec(text) ?? /^([A-Z])\s*-\s*([A-Z])$/.exec(text);
+    const list = range
+      ? (/\d/.test(range[1]!) ? [...Array(Number(range[2]) - Number(range[1]) + 1).keys()].map((k) => String(Number(range[1]) + k)) : [...Array(range[2]!.charCodeAt(0) - range[1]!.charCodeAt(0) + 1).keys()].map((k) => String.fromCharCode(range[1]!.charCodeAt(0) + k)))
+      : text.split(",").map((x) => x.trim());
+    if (list.length === dim) index = list;
+  }
+  return index.map((x, i) => ({ name: name.replace("%s", x), step: i * step }));
+}
+
+/** A field's width: <bitWidth>, <bitRange>[msb:lsb] or <lsb>/<msb>; 0 where it states none. */
+const widthOf = (f: string) => {
+  const w = /<bitWidth>\s*(\d+)/.exec(f)?.[1];
+  if (w) return Number(w);
+  const r = /<bitRange>\s*\[(\d+):(\d+)\]/.exec(f);
+  if (r) return Number(r[1]) - Number(r[2]) + 1;
+  const lsb = /<lsb>\s*(\d+)/.exec(f)?.[1], msb = /<msb>\s*(\d+)/.exec(f)?.[1];
+  return lsb !== undefined && msb !== undefined ? Number(msb) - Number(lsb) + 1 : 0;
+};
+
+/** One <register> of an SVD as it is written, before its place in a cluster or an array is applied. */
+function readRegister(rb: string, inherited: string | undefined): SvdRegister | undefined {
+  const registerHead = rb.split(/<fields>/)[0]!;
+  const rname = clean(tag(registerHead, "name"));
+  if (!rname) return undefined;
+  const registerAccess = clean(tag(registerHead, "access")) ?? inherited;
+  const registerWrites = clean(tag(registerHead, "modifiedWriteValues"));
+  const fieldInfo: FieldInfo[] = [];
+  for (const m of (/<fields>([\s\S]*)<\/fields>/.exec(rb)?.[1] ?? "").matchAll(/<field\b([^>]*)>([\s\S]*?)<\/field>/g)) {
+    const f = m[2]!;
+    const head = f.split(/<enumeratedValues\b/)[0]!;
+    const name = /<name>\s*([\w%\[\]]+)\s*<\/name>/.exec(head)?.[1] ?? "";
+    if (!name) continue;
+    const values = [...f.matchAll(/<enumeratedValue>([\s\S]*?)<\/enumeratedValue>/g)]
+      .map((e) => ({ value: Number(clean(tag(e[1]!, "value"))?.replace(/^#/, "0b") ?? NaN), description: clean(tag(e[1]!, "description")) ?? clean(tag(e[1]!, "name")) ?? "" }))
+      .filter((e) => Number.isFinite(e.value));
+    const off = /<bitOffset>\s*(\d+)/.exec(f)?.[1] ?? /<lsb>\s*(\d+)/.exec(f)?.[1] ?? /<bitRange>\s*\[\d+:(\d+)\]/.exec(f)?.[1];
+    const description = clean(tag(head, "description"))?.slice(0, 120);
+    const access = clean(tag(head, "access")) ?? registerAccess;
+    const writeAction = clean(tag(head, "modifiedWriteValues")) ?? registerWrites;
+    let info: FieldInfo = { name, width: widthOf(f), ...(off !== undefined ? { offset: Number(off) } : {}), ...(values.length ? { values } : {}), ...(description && description !== name ? { description } : {}), ...(access ? { access } : {}), ...(writeAction && writeAction !== "modify" ? { writeAction } : {}) };
+    // A field derived from another of the register takes what it does not state itself (its width, its values).
+    const from = /derivedFrom="([^"]+)"/.exec(m[1] ?? "")?.[1]?.split(".").pop();
+    const base = from ? fieldInfo.find((x) => x.name === from) : undefined;
+    if (base) info = { ...base, ...info, width: info.width || base.width };
+    // Fields repeated with <dim> (PIN%s in a port's direction register), one per bit group.
+    for (const d of dims(head, name)) fieldInfo.push(d.step ? { ...info, name: d.name, ...(info.offset !== undefined ? { offset: info.offset + d.step } : {}) } : { ...info, name: d.name });
+  }
+  // The register's value width: its field of the same name (ARR in ARR), or all its fields together (BRR).
+  const bare = rname.replace(/^\w+?_(?=[A-Z]+$)/, "");
+  const own = fieldInfo.find((f) => f.name === bare);
+  const bits = own ? own.width : fieldInfo.reduce((n, f) => n + f.width, 0);
+  const offsetText = clean(tag(registerHead, "addressOffset"));
+  const addressOffset = offsetText !== undefined ? Number(offsetText) : NaN;
+  const resetText = clean(tag(registerHead, "resetValue"));
+  const reset = resetText !== undefined ? Number(resetText) : NaN;
+  const description = clean(tag(registerHead, "description"));
+  return { name: rname, ...(description ? { description: description.slice(0, 80) } : {}), fields: fieldInfo.map((f) => f.name), ...(bits ? { bits } : {}), ...(fieldInfo.length ? { fieldInfo } : {}), ...(Number.isFinite(reset) ? { reset } : {}), ...(Number.isFinite(addressOffset) ? { offset: addressOffset } : {}) };
+}
+
+/**
+ * The registers in a piece of SVD, each at its offset from the peripheral's base. A register inside a <cluster> lies
+ * at the cluster's offset plus its own and is named after the cluster, with an underscore, as code names its part of
+ * the peripheral's struct (PSEL_RTS for NRF_UARTE0->PSEL.RTS); one repeated with <dim> becomes one register per copy
+ * (PIN_CNF[13], CH[2]_EN). A register derived from another takes the fields, values and reset of that one.
+ */
+function readRegisters(xml: string, access: string | undefined, prefix = "", at = 0, depth = 0): SvdRegister[] {
+  const out: SvdRegister[] = [];
+  const read: SvdRegister[] = [];
+  for (const c of svdChildren(xml)) {
+    if (c.tag === "cluster") {
+      const head = c.body.split(/<(?:register|cluster)\b/)[0]!;
+      const name = clean(tag(head, "name"));
+      const offset = Number(clean(tag(head, "addressOffset")) ?? 0);
+      if (!name || !Number.isFinite(offset) || depth > 4) continue;
+      for (const d of dims(head, name)) out.push(...readRegisters(c.body, clean(tag(head, "access")) ?? access, `${prefix}${d.name}_`, at + offset + d.step, depth + 1));
+      continue;
+    }
+    let r = readRegister(c.body, access);
+    if (!r) continue;
+    const from = /derivedFrom="([^"]+)"/.exec(c.attrs)?.[1]?.split(".").pop();
+    const base = from ? read.find((x) => x.name === from) : undefined;
+    if (base) r = { ...base, ...r, fields: r.fields.length ? r.fields : base.fields };
+    read.push(r);
+    for (const d of dims(c.body.split(/<fields>/)[0]!, r.name)) out.push({ ...r, name: `${prefix}${d.name}`, ...(r.offset !== undefined ? { offset: at + r.offset + d.step } : {}) });
+  }
+  return out;
+}
 
 /** Reads the peripherals of an SVD file, with their registers and fields. Derived peripherals inherit their registers. */
 export function parseSvd(xml: string): Map<string, SvdPeripheral> {
@@ -143,48 +276,7 @@ export function parseSvd(xml: string): Map<string, SvdPeripheral> {
     const peripheralAccess = clean(tag(head.replace(/<(interrupt|addressBlock)>[\s\S]*?<\/\1>/g, ""), "access")) ?? deviceAccess;
     const name = clean(tag(head, "name"));
     if (!name) continue;
-    const registers: SvdPeripheral["registers"] = [];
-    const regs = /<registers>([\s\S]*)<\/registers>/.exec(body)?.[1] ?? "";
-    for (const r of regs.matchAll(/<register>([\s\S]*?)<\/register>/g)) {
-      const rb = r[1]!;
-      const rname = clean(tag(rb.split(/<fields>/)[0]!, "name"));
-      if (!rname) continue;
-      const fieldXml = [...(/<fields>([\s\S]*)<\/fields>/.exec(rb)?.[1] ?? "").matchAll(/<field>([\s\S]*?)<\/field>/g)].map((f) => f[1]!);
-      const fields = fieldXml.map((f) => /<name>\s*([\w%\[\]]+)\s*<\/name>/.exec(f)?.[1]).filter((n): n is string => Boolean(n));
-      // A field's width: <bitWidth>, <bitRange>[msb:lsb] or <lsb>/<msb>.
-      const widthOf = (f: string) => {
-        const w = /<bitWidth>\s*(\d+)/.exec(f)?.[1];
-        if (w) return Number(w);
-        const r = /<bitRange>\s*\[(\d+):(\d+)\]/.exec(f);
-        if (r) return Number(r[1]) - Number(r[2]) + 1;
-        const lsb = /<lsb>\s*(\d+)/.exec(f)?.[1], msb = /<msb>\s*(\d+)/.exec(f)?.[1];
-        return lsb !== undefined && msb !== undefined ? Number(msb) - Number(lsb) + 1 : 0;
-      };
-      // The register's value width: its field of the same name (ARR in ARR), or all its fields together (BRR).
-      const bare = rname.replace(/^\w+?_(?=[A-Z]+$)/, "");
-      const own = fieldXml.find((f) => new RegExp(`<name>\\s*${bare}\\s*</name>`).test(f));
-      const bits = own ? widthOf(own) : fieldXml.reduce((n, f) => n + widthOf(f), 0);
-      const registerHead = rb.split(/<fields>/)[0]!;
-      const registerAccess = clean(tag(registerHead, "access")) ?? peripheralAccess;
-      const registerWrites = clean(tag(registerHead, "modifiedWriteValues"));
-      const fieldInfo: FieldInfo[] = fieldXml.map((f) => {
-        const name = /<name>\s*([\w%\[\]]+)\s*<\/name>/.exec(f)?.[1] ?? "";
-        const values = [...f.matchAll(/<enumeratedValue>([\s\S]*?)<\/enumeratedValue>/g)]
-          .map((e) => ({ value: Number(clean(tag(e[1]!, "value"))?.replace(/^#/, "0b") ?? NaN), description: clean(tag(e[1]!, "description")) ?? clean(tag(e[1]!, "name")) ?? "" }))
-          .filter((e) => Number.isFinite(e.value));
-        const off = /<bitOffset>\s*(\d+)/.exec(f)?.[1] ?? /<lsb>\s*(\d+)/.exec(f)?.[1] ?? /<bitRange>\s*\[\d+:(\d+)\]/.exec(f)?.[1];
-        const head = f.split(/<enumeratedValues>/)[0]!;
-        const description = clean(tag(head, "description"))?.slice(0, 120);
-        const access = clean(tag(head, "access")) ?? registerAccess;
-        const writeAction = clean(tag(head, "modifiedWriteValues")) ?? registerWrites;
-        return { name, width: widthOf(f), ...(off !== undefined ? { offset: Number(off) } : {}), ...(values.length ? { values } : {}), ...(description && description !== name ? { description } : {}), ...(access ? { access } : {}), ...(writeAction && writeAction !== "modify" ? { writeAction } : {}) };
-      }).filter((f) => f.name);
-      const offsetText = clean(tag(rb.split(/<fields>/)[0]!, "addressOffset"));
-      const addressOffset = offsetText !== undefined ? Number(offsetText) : NaN;
-      const resetText = clean(tag(rb.split(/<fields>/)[0]!, "resetValue"));
-      const reset = resetText !== undefined ? Number(resetText) : NaN;
-      registers.push({ name: rname, ...(clean(tag(rb.split(/<fields>/)[0]!, "description")) ? { description: clean(tag(rb.split(/<fields>/)[0]!, "description"))!.slice(0, 80) } : {}), fields, ...(bits ? { bits } : {}), ...(fieldInfo.length ? { fieldInfo } : {}), ...(Number.isFinite(reset) ? { reset } : {}), ...(Number.isFinite(addressOffset) ? { offset: addressOffset } : {}) });
-    }
+    const registers = readRegisters(/<registers>([\s\S]*)<\/registers>/.exec(body)?.[1] ?? "", peripheralAccess);
     const interrupts = [...head.matchAll(/<interrupt>([\s\S]*?)<\/interrupt>/g)]
       .map((i) => ({ name: clean(tag(i[1]!, "name")) ?? "", value: Number(clean(tag(i[1]!, "value"))) }))
       .filter((i) => i.name && Number.isFinite(i.value));
@@ -224,7 +316,7 @@ export function enableMatches(field: string, instances: string[]): boolean {
 }
 
 /** What an SVD says about the device as a whole: its series, and its processor core (<cpu>) and word size (<width>). */
-export function parseSvdDevice(xml: string): { series?: string; cpu?: NonNullable<DeviceFacts["cpu"]> } {
+export function parseSvdDevice(xml: string): { series?: string; cpu?: NonNullable<DeviceFacts["cpu"]>; /** Where the SVD's <cpu> block says what its core cannot have, and what was taken instead. */ corrected?: string } {
   const head = xml.split(/<peripherals>/)[0]!;
   const series = clean(tag(head, "series"));
   const cpuXml = tag(head, "cpu");
@@ -233,8 +325,13 @@ export function parseSvdDevice(xml: string): { series?: string; cpu?: NonNullabl
   const bits = Number(clean(tag(head.replace(/<cpu>[\s\S]*?<\/cpu>/, ""), "width")));
   if (!core || !cpuXml || !Number.isFinite(bits) || bits <= 0) return { ...(series ? { series } : {}) };
   const yes = (name: string) => /^(?:true|1)$/i.test(clean(tag(cpuXml, name)) ?? "");
-  const fpu = !yes("fpuPresent") ? "none" : yes("fpuDP") ? "double" : "single";
-  return { ...(series ? { series } : {}), cpu: { core, fpu, bits } };
+  const said = !yes("fpuPresent") ? "none" : yes("fpuDP") ? "double" : "single";
+  // Arm makes the Cortex-M0, M0+, M1, M3 and M23 without a floating-point unit, nor the SecurCore SC000 and SC300 or
+  // a v8-M baseline core (the SVD names ARMV8MBL), whatever a vendor's SVD says (ST's STM32C031 SVD gives its M0
+  // one): building for an FPU there breaks the ABI.
+  const noFpu = /^(?:CM(?:0\+?|0PLUS|1|3|23)|SC(?:000|300)|ARMV8MBL)$/i.test(core.replace(/[\s_-]/g, ""));
+  const fpu = noFpu ? "none" : said;
+  return { ...(series ? { series } : {}), cpu: { core, fpu, bits }, ...(fpu !== said ? { corrected: `the SVD says this ${core} core has a ${said}-precision FPU, which no such Arm core has: taken as none` } : {}) };
 }
 
 /** A base address as hex text ("0x40000000"), however the SVD writes the number. */
@@ -273,6 +370,20 @@ export function clockControl(map: Map<string, SvdPeripheral>): ClockControl | un
 }
 
 type SvdRegister = SvdPeripheral["registers"][number];
+/** A clock controller's per-core copy of a register: C1_APB2ENR, C2_AHB1ENR. */
+const CORE_COPY = /^C\d_/;
+/**
+ * A gate's other registers: the per-core copies of the controller that hold the same bit (C1_APB2ENR.SPI1EN for
+ * APB2ENR.SPI1EN). A write to either one turns the clock on.
+ */
+export function gateCopies(controller: { name: string; registers: SvdRegister[] }, register: string, field: string): string[] {
+  const offset = controller.registers.find((r) => ownName(controller, r.name) === register)?.fieldInfo?.find((f) => f.name === field)?.offset;
+  if (offset === undefined) return [];
+  return controller.registers
+    .map((r) => ownName(controller, r.name))
+    .filter((n) => n !== register && CORE_COPY.test(n) && n.replace(CORE_COPY, "") === register.replace(CORE_COPY, ""))
+    .filter((n) => controller.registers.find((r) => ownName(controller, r.name) === n)?.fieldInfo?.some((f) => f.name === field && f.offset === offset));
+}
 const isOn = (r: SvdRegister, field: string): boolean => {
   const info = r.fieldInfo?.find((x) => x.name === field);
   return info?.offset !== undefined && r.reset !== undefined && ((r.reset >>> info.offset) & 1) === 1;
@@ -280,7 +391,11 @@ const isOn = (r: SvdRegister, field: string): boolean => {
 
 /** Clock gates named PERIPHERAL + EN in the enable registers of a controller (ST's RCC and those that follow its naming). */
 function suffixGates(c: SvdPeripheral, map: Map<string, SvdPeripheral>): ClockGate[] {
-  const regs = c.registers.filter((r) => /EN/.test(ownName(c, r.name)) && !/SMEN|LPEN|RST/.test(r.name));
+  // A dual-core family's controller has a copy of each enable register per core (C1_APB2ENR beside APB2ENR on the
+  // STM32H7), sometimes first in the SVD: the plain register is the one the device header's struct and the drivers
+  // use, so it is taken before its per-core copy.
+  const regs = c.registers.filter((r) => /EN/.test(ownName(c, r.name)) && !/SMEN|LPEN|RST/.test(r.name))
+    .sort((a, b) => Number(CORE_COPY.test(ownName(c, a.name))) - Number(CORE_COPY.test(ownName(c, b.name))));
   if (!regs.some((r) => r.fields.some((f) => /EN$/i.test(f)))) return [];
   const gates: ClockGate[] = [];
   for (const p of map.keys()) {
@@ -297,6 +412,26 @@ function suffixGates(c: SvdPeripheral, map: Map<string, SvdPeripheral>): ClockGa
     };
     const hit = pick(true) ?? pick(false);
     if (hit) gates.push({ peripheral: p, register: ownName(c, hit.r.name), field: hit.f, on: isOn(hit.r, hit.f) });
+  }
+  return gates;
+}
+
+/**
+ * The clock gates a trace is judged by (see judgeTrace), from the SVD's own clock controller, each with its bit. The
+ * controller's per-core copies of a gate's register (C1_APB2ENR on the STM32H7) turn the same clock on, so a write
+ * to any of them opens the gate. They go first, because the last gate given for a peripheral is the one a finding
+ * names, and that is the register the device header's struct and the drivers use.
+ */
+export function traceGates(map: Map<string, SvdPeripheral>): TraceGate[] {
+  const control = clockControl(map);
+  const controller = control ? map.get(control.controller) : undefined;
+  const gates: TraceGate[] = [];
+  for (const g of control?.gates ?? []) {
+    const offset = controller?.registers.find((r) => ownName(controller, r.name) === g.register)?.fieldInfo?.find((f) => f.name === g.field)?.offset;
+    if (offset === undefined || !controller) continue;
+    const gate: TraceGate = { peripheral: g.peripheral, register: `${controller.name}.${g.register}`, field: g.field, mask: (1 << offset) >>> 0, on: g.on };
+    for (const copy of gateCopies(controller, g.register, g.field)) gates.push({ ...gate, register: `${controller.name}.${copy}` });
+    gates.push(gate);
   }
   return gates;
 }
@@ -418,15 +553,18 @@ export function valueWidths(map: Map<string, SvdPeripheral>): Record<string, num
   const TIMER = /tim(?:er)?\d*\b|timer|counter|pulse.width|\bpwm\b/i, UART = /us?art|asynchronous|serial communication/i;
   const TIMER_VALUE = /\b(?:auto[- ]?)?reload\b|\bperiod\b|\bprescal(?:er|e|ing)\b/i, BAUD = /\bbaud/i;
   for (const p of map.values()) {
+    const about = `${p.name} ${p.description ?? ""}`;
+    // ST's names are read as value registers only in a timer (ARR, PSC), and a BRR only in a UART or where the SVD
+    // calls it a baud or bit rate register: a GPIO port's BRR resets bits.
+    const byName = new RegExp(`^(?:${[...(TIMER.test(about) ? ["ARR", "PSC"] : []), ...(UART.test(about) ? ["BRR"] : [])].join("|") || "(?!)"})$`);
     for (const r of p.registers) {
       const reg = r.name.replace(new RegExp(`^${escapeRe(p.name)}_`), "");
-      if (!/^(?:ARR|PSC|BRR)$/.test(reg) || !r.bits) continue;
+      if (!(byName.test(reg) || (reg === "BRR" && /\bbaud|\bbit ?rate/i.test(r.description ?? ""))) || !r.bits) continue;
       // Timers with dithering (a DITHEN bit, as on the STM32G4) give the reload 4 extra fraction bits that count only
       // while dithering is on: ARR[19:0] is a 16-bit reload otherwise. A width already in whole bytes (32) is the reload's own.
       const dither = reg === "ARR" && r.bits % 8 !== 0 && p.registers.some((x) => /(?:^|_)CR1$/.test(x.name) && x.fields.includes("DITHEN"));
       widths[`${p.name}.${reg}`] = dither ? r.bits - 4 : r.bits;
     }
-    const about = `${p.name} ${p.description ?? ""}`;
     const wanted = [...(TIMER.test(about) ? [TIMER_VALUE] : []), ...(UART.test(about) ? [BAUD] : [])];
     if (!wanted.length) continue;
     for (const r of p.registers) {
@@ -443,6 +581,26 @@ export function valueWidths(map: Map<string, SvdPeripheral>): Record<string, num
   }
   return widths;
 }
+
+/**
+ * The names a vendor's header may give a peripheral's kind, most particular first: I2C1 -> I2C1, I2C; GPIOA -> GPIOA,
+ * GPIO; ADC12_Common -> ADC12_COMMON, ADC12, ADC. Header keys are written KIND_REGISTER_FIELD (I2C_CR1_ANFOFF).
+ */
+export function kindsOf(peripheral: string): string[] {
+  const up = peripheral.toUpperCase();
+  const head = up.replace(/_.*$/, "");
+  return [...new Set([up, head, head.replace(/\d+$/, ""), head.replace(/^(GPIO)[A-Z]$/, "$1"), /^[A-Z]+/.exec(head)?.[0] ?? head].filter(Boolean))];
+}
+
+/** The key of a vendor table for a peripheral's field: KIND_..._FIELD, by the most particular of its kinds that has one. */
+const vendorKey = (keys: Iterable<string>, peripheral: string, field: string): string | undefined => {
+  const all = [...keys];
+  for (const kind of kindsOf(peripheral)) {
+    const key = all.find((k) => k.startsWith(`${kind}_`) && k.split("_")[0] === kind.split("_")[0] && k.endsWith(`_${field}`));
+    if (key) return key;
+  }
+  return undefined;
+};
 
 /** A register setting to check: "PWR.CR5.R1MODE" = 0. */
 export interface Setting {
@@ -476,8 +634,7 @@ export function checkSettings(map: Map<string, SvdPeripheral>, settings: Setting
   // The vendor driver's names for a field's values, where its headers give them (see vendor.ts).
   const vendorValues = (peripheral: string, field: string) => {
     if (!vendor) return [];
-    const kind = /^[A-Z]+/.exec(peripheral)?.[0] ?? "";
-    const key = [...vendor.values.keys()].find((k) => k.split("_")[0] === kind && k.endsWith(`_${field}`));
+    const key = vendorKey(vendor.values.keys(), peripheral, field);
     const every = key ? vendor.values.get(key)! : [];
     const mine = `_${peripheral}_`;
     return every.some((v) => v.name.includes(mine)) ? every.filter((v) => v.name.includes(mine)) : every;
@@ -533,10 +690,29 @@ export function checkSettings(map: Map<string, SvdPeripheral>, settings: Setting
         if (s.value > max) out.push(`${s.ref} = ${s.value}: the field holds at most ${max} (vendor's header).`);
         continue;
       }
+      // A bit the header names apart from the SVD (TIM_CCMR1_OC1M_3, which the STM32G4 SVD calls OC1M_1): the SVD's
+      // one-bit field at that bit.
+      const bit = vendor ? kinds.map((k) => vendor.evaluate(`${k}_${rn}_${fn}`)).find((v) => v !== undefined && v > 0 && Number.isInteger(Math.log2(v))) : undefined;
+      const same = bit !== undefined ? views.flatMap((v) => v.fieldInfo ?? []).find((x) => x.width === 1 && x.offset === Math.log2(bit)) : undefined;
+      if (same) {
+        if (s.value > 1) out.push(`${s.ref} = ${s.value}: it is one bit (bit ${same.offset}, ${same.name} in the SVD), so 0 or 1.`);
+        continue;
+      }
       out.push(`${s.ref}: ${pn}.${rn} has no field ${fn}; it has ${list([...new Set(views.flatMap((v) => v.fields))])}.`);
       continue;
     }
     if (f.width && s.value > 2 ** f.width - 1) {
+      // A setting split over two fields (TIM OC1M[2:0] and its fourth bit elsewhere in the register): the value is
+      // written in two parts. The SVDs name that bit OC1M_3 (STM32H7) or OC1M_1 (STM32G4): a one-bit field of the
+      // name and a number, above the field's own bits. The device header's name for it is given where it has one.
+      const own = views.find((v) => (v.fieldInfo ?? []).includes(f))?.fieldInfo ?? [];
+      const apart = own.filter((x) => x.width === 1 && x.offset !== undefined && f.offset !== undefined && x.offset >= f.offset + f.width && new RegExp(`^${escapeRe(fn)}_?\\d+$`).test(x.name.toUpperCase()));
+      const high = apart.find((x) => x.name.toUpperCase() === `${fn}_${f.width}`) ?? (apart.length === 1 ? apart[0] : undefined);
+      if (high && s.value < 2 ** (f.width + 1)) {
+        const named = vendor && high.offset !== undefined ? kindsOf(pn).map((k) => `${k}_${rn}_${fn}_${f.width}`).find((n) => vendor.evaluate(n) === 2 ** high.offset!) : undefined;
+        out.push(`${s.ref} = ${s.value}: the field is ${f.width} bits wide (at most ${2 ** f.width - 1}); the value's bit ${f.width} is the separate field ${high.name}${high.offset !== undefined ? ` (bit ${high.offset}${named ? `, ${named} in the device header` : ""})` : ""}: write ${f.name} = ${s.value & (2 ** f.width - 1)} and ${high.name} = 1.`);
+        continue;
+      }
       // Often the right register and the wrong one of two similar fields: name the one that can hold the value.
       const roomy = views.flatMap((v) => v.fieldInfo ?? []).filter((x) => x.name.toUpperCase() !== fn && x.name.toUpperCase().startsWith(fn) && x.width && s.value <= 2 ** x.width - 1);
       out.push(`${s.ref} = ${s.value}: the field is ${f.width} bit${f.width === 1 ? "" : "s"} wide (at most ${2 ** f.width - 1}).${roomy.length ? ` Did you mean ${roomy.map((x) => `${x.name} (${x.width} bits)`).join(" or ")}?` : ""}`);
@@ -580,9 +756,9 @@ export function checkSettings(map: Map<string, SvdPeripheral>, settings: Setting
       }
     }
     if (f.values?.length) {
-      const BAD = /forbidden|reserved|cannot be written|not allowed|must not|wrong configuration|invalid|prohibited|not used/i;
+      // Only words that say the value itself is not to be used: "Access to reserved address occurred" is an event.
       const named = f.values.find((v) => v.value === s.value);
-      const good = f.values.filter((v) => !BAD.test(v.description));
+      const good = f.values.filter((v) => !reservedWording(v.description));
       const allowed = good.map((v) => `${v.value} ${v.description}`);
       // A narrow field, or one whose values are all listed (VOS: 0 forbidden, 1 range 1, 2 range 2), allows only those.
       // A wide field often lists examples only (PLLN: 8, 9 … 127): any value in their range is allowed, unless listed as wrong.
@@ -593,7 +769,7 @@ export function checkSettings(map: Map<string, SvdPeripheral>, settings: Setting
       const view = views.find((v) => (v.fieldInfo ?? []).includes(f));
       const resetValue = view?.reset !== undefined && f.offset !== undefined && f.width ? Math.floor(view.reset / 2 ** f.offset) % 2 ** f.width : undefined;
       const usual = s.value === resetValue || vendorValues(pn, fn).some((v) => v.value === s.value);
-      if (named && BAD.test(named.description)) out.push(`${s.ref} = ${s.value}: the chip's description says "${named.description}". Allowed: ${list(allowed, 6)}.`);
+      if (named && reservedWording(named.description)) out.push(`${s.ref} = ${s.value}: the chip's description says "${named.description}". Allowed: ${list(allowed, 6)}.`);
       else if (!named && usual) { /* allowed */ }
       else if (!named && complete) out.push(`${s.ref} = ${s.value} is not one of its values (${list(allowed, 6)}).`);
       else if (!named && good.length) {
@@ -610,34 +786,61 @@ export function checkSettings(map: Map<string, SvdPeripheral>, settings: Setting
  * really is (RCC_AHB2ENR_DAC1EN), or that the chip has no such field. CMSIS names a bit PERIPHERAL_REGISTER_FIELD,
  * with _Pos, _Msk or a bit number (_0, _1) after it; the peripheral is an instance (RCC) or a kind (TIM, ADC).
  */
-export function symbolHints(map: Map<string, SvdPeripheral>, names: string[], defined?: (name: string) => boolean): string[] {
+export function symbolHints(map: Map<string, SvdPeripheral>, names: string[], defined?: (name: string) => boolean, /** The device header's field positions: GPIO_MODER_MODE5_Pos -> 10. */ positions?: Map<string, number>): string[] {
   const out: string[] = [];
   for (const name of [...new Set(names)].slice(0, 10)) {
     // The vendor's own header is the final word: a name it defines is not the problem.
     if (defined?.(name)) continue;
     const m = /^([A-Z][A-Z0-9]*?)_([A-Z][A-Z0-9]*)_([A-Z][A-Z0-9]*?)(_Pos|_Msk|_\d+)?$/.exec(name);
     if (!m) continue;
-    const [, per, reg, field, suffix = ""] = m;
-    // The peripheral named, or for a kind (TIM, ADC, DAC), its instances.
-    const ps = [...map.values()].filter((p) => p.name === per || p.name.replace(/\d+$/, "") === per);
+    const [, per = "", reg = ""] = m;
+    let field = m[3]!, suffix = m[4] ?? "";
+    // The peripheral named, or for a kind, its instances: TIM for TIM2, GPIO for GPIOA, ADC for ADC1 and ADC12_Common.
+    const ps = [...map.values()].filter((p) => {
+      const n = p.name.toUpperCase();
+      return n === per || n.replace(/\d+$/, "") === per || (per === "GPIO" && /^GPIO[A-Z]$/.test(n)) || new RegExp(`^${per}\\d*_COMMON$`).test(n);
+    });
     if (!ps.length) continue;
     const regsOf = (p: SvdPeripheral) => (p.registers.length ? p.registers : p.derivedFrom ? map.get(p.derivedFrom)?.registers ?? [] : []);
     // Register names as CMSIS writes them: without the instance or kind prefix the SVD may add (TIM2_CCMR1, DAC_CR).
-    const bare = (p: SvdPeripheral, r: string) => r.toUpperCase().replace(new RegExp(`^(?:${p.name}|${p.name.replace(/\d+$/, "")})_`), "").replace(/_(?:ALTERNATE|INPUT|OUTPUT)$/i, "");
-    // Already right somewhere: the problem is elsewhere (a missing include, say).
-    if (ps.some((p) => regsOf(p).some((r) => bare(p, r.name) === reg && r.fields.some((f) => f.toUpperCase() === field)))) continue;
+    const bare = (p: SvdPeripheral, r: string) => r.toUpperCase().replace(new RegExp(`^(?:${p.name}|${p.name.replace(/\d+$/, "")})_`, "i"), "").replace(/_(?:ALTERNATE|INPUT|OUTPUT)$/i, "");
+    const has = (f: string) => ps.some((p) => regsOf(p).some((r) => r.fields.some((x) => x.toUpperCase() === f)));
+    // A bit number written apart from its field (GPIO_BSRR_BS_5 for the field BS5).
+    if (!has(field) && /^_\d+$/.test(suffix) && has(`${field}${suffix.slice(1)}`)) { field = `${field}${suffix.slice(1)}`; suffix = ""; }
+    // Where the device header names the field at the same bit of a register differently (GPIO_MODER_MODE5 for the
+    // SVD's MODER5): the header's name, which is the one the code compiles with.
+    const headerName = (r: string): { name: string; bit: number } | undefined => {
+      const bit = ps.flatMap((p) => regsOf(p).filter((x) => bare(p, x.name) === r)).flatMap((x) => x.fieldInfo ?? []).find((f) => f.name.toUpperCase() === field)?.offset;
+      if (bit === undefined || !positions) return undefined;
+      const hit = [...positions].filter(([n, v]) => v === bit && n.startsWith(`${per}_${r}_`) && n.endsWith("_Pos")).map(([n]) => n.slice(0, -4)).sort((a, b) => a.length - b.length)[0];
+      return hit ? { name: hit, bit } : undefined;
+    };
+    // Right in the SVD: the problem is elsewhere (a missing include, say), or the header spells the field otherwise.
+    if (ps.some((p) => regsOf(p).some((r) => bare(p, r.name) === reg && r.fields.some((f) => f.toUpperCase() === field)))) {
+      const h = defined ? headerName(reg) : undefined;
+      if (h && `${h.name}${suffix}` !== name) out.push(`${name} is not defined in this chip's device header: it names that field (bit ${h.bit} of ${per}->${reg}) ${h.name}${suffix}.`);
+      continue;
+    }
     const homes = [...new Set(ps.flatMap((p) => regsOf(p).filter((r) => r.fields.some((f) => f.toUpperCase() === field)).map((r) => bare(p, r.name))))];
     if (homes.length) {
       const fixed = `${per}_${homes[0]}_${field}${suffix}`;
       // Name the CMSIS spelling only when the header confirms it (or there is no header to ask).
       const sure = !defined || defined(fixed);
-      out.push(`${name} does not exist: in this chip's SVD, ${field} is in ${per}->${homes[0]}${homes.length > 1 ? ` (also ${homes.slice(1, 3).join(", ")})` : ""}${sure ? `, so the CMSIS name is ${fixed}` : ""}.`);
+      const h = sure ? undefined : headerName(homes[0]!);
+      out.push(`${name} does not exist: in this chip's SVD, ${field} is in ${per}->${homes[0]}${homes.length > 1 ? ` (also ${homes.slice(1, 3).join(", ")})` : ""}${sure ? `, so the CMSIS name is ${fixed}` : h ? `, which the device header names ${h.name}${suffix}` : ""}.`);
     }
     else {
       const regFields = ps.flatMap((p) => regsOf(p).filter((r) => bare(p, r.name) === reg).flatMap((r) => r.fields));
       out.push(`${name} does not exist: this chip has no field ${field} in ${per}${regFields.length ? `; ${per}->${reg} has ${[...new Set(regFields)].slice(0, 10).join(", ")}` : ""}.`);
     }
   }
+  return out;
+}
+
+/** The field positions a device header defines: GPIO_MODER_MODE5_Pos -> 10. */
+export function headerPositions(header: string): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const m of header.matchAll(/^[ \t]*#[ \t]*define[ \t]+(\w+_Pos)[ \t]+\(?[ \t]*(\d+)U?L?[ \t]*\)?/gm)) out.set(m[1]!, Number(m[2]));
   return out;
 }
 
@@ -1005,6 +1208,7 @@ export function selectionsOf(map: Map<string, SvdPeripheral> | undefined, m: Ven
   if (!m) return { selections: [], settings: [] };
   const kindOf = (inst: string) => inst.replace(/_.*$/, "").replace(/\d+$/, "");
   const peripherals = new Set([...(map?.values() ?? [])].map((p) => p.name.toUpperCase()));
+  const byName = new Map([...(map?.values() ?? [])].map((p) => [p.name.toUpperCase(), p]));
   // The bit that starts a counter, per peripheral kind: a driver function that only sets one bit and says it enables the counter.
   const startOf = (kind: string) => {
     for (const [bit, b] of m.bits) {
@@ -1055,7 +1259,7 @@ export function selectionsOf(map: Map<string, SvdPeripheral> | undefined, m: Ven
     const key = `${u.instance}->${u.register}`;
     if ((u.whole || u.values.length) && !settings.has(key)) {
       const fields: FieldSettings["fields"] = [];
-      const p = map?.get(u.instance.toUpperCase());
+      const p = byName.get(u.instance.toUpperCase());
       const views = (p?.registers ?? []).filter((r) => r.name.toUpperCase().replace(new RegExp(`^(?:${p!.name}|${p!.name.replace(/\d+$/, "")})_`, "i"), "") === reg.toUpperCase());
       const svdReg = views.length === 1 ? views[0] : undefined;
       for (const base of [...m.values.keys()].filter((k) => k.startsWith(`${kind}_${reg}_`))) {
@@ -1094,12 +1298,13 @@ export function describeRegisterUses(map: Map<string, SvdPeripheral> | undefined
   if (!m) return [];
   const out: string[] = [];
   const kindOf = (inst: string) => inst.replace(/_.*$/, "").replace(/\d+$/, "");
+  const byName = new Map([...(map?.values() ?? [])].map((p) => [p.name.toUpperCase(), p]));
   const svdField = (u: RegisterUse, field: string) => {
-    const p = map?.get(u.instance.toUpperCase()) ?? map?.get(u.instance.replace(/_.*$/, "").toUpperCase());
+    const p = byName.get(u.instance.toUpperCase()) ?? byName.get(u.instance.replace(/_.*$/, "").toUpperCase());
     if (!p) return undefined;
     const regs = p.registers.length ? p.registers : p.derivedFrom ? map?.get(p.derivedFrom)?.registers ?? [] : [];
     const reg = u.register.toUpperCase().replace(/\[\d+\]$/, "");
-    const views = regs.filter((r) => r.name.toUpperCase().replace(new RegExp(`^(?:${p.name}|${p.name.replace(/\d+$/, "")})_`), "").replace(/_(?:ALTERNATE|INPUT|OUTPUT)$/i, "") === reg);
+    const views = regs.filter((r) => r.name.toUpperCase().replace(new RegExp(`^(?:${p.name}|${p.name.replace(/\d+$/, "")})_`, "i"), "").replace(/_(?:ALTERNATE|INPUT|OUTPUT)$/i, "") === reg);
     return views.flatMap((v) => v.fieldInfo ?? []).find((f) => f.name.toUpperCase() === field.toUpperCase());
   };
   const meaning = (base: string, value: number, instance = "") => {
@@ -1215,14 +1420,17 @@ export function describeRegisterUses(map: Map<string, SvdPeripheral> | undefined
  */
 export function checkRegisterUses(map: Map<string, SvdPeripheral>, uses: RegisterUse[]): string[] {
   const out: string[] = [];
-  const BAD = /forbidden|reserved|cannot be written|not allowed|must not|wrong configuration|invalid|prohibited|not used/i;
+  // SVD names may have small letters (ADC12_Common); the code writes them in capitals (ADC12_COMMON).
+  const byName = new Map([...map.values()].map((p) => [p.name.toUpperCase(), p]));
   for (const u of uses) {
-    const p = map.get(u.instance.toUpperCase());
+    const p = byName.get(u.instance.toUpperCase());
     if (!p) continue;
     const regs = p.registers.length ? p.registers : p.derivedFrom ? map.get(p.derivedFrom)?.registers ?? [] : [];
-    const bare = (r: string) => r.toUpperCase().replace(new RegExp(`^(?:${p.name}|${p.name.replace(/\d+$/, "")})_`), "").replace(/_(?:ALTERNATE|INPUT|OUTPUT)$/i, "");
+    const bare = (r: string) => r.toUpperCase().replace(new RegExp(`^(?:${p.name}|${p.name.replace(/\d+$/, "")})_`, "i"), "").replace(/_(?:ALTERNATE|INPUT|OUTPUT)$/i, "");
     const reg = u.register.toUpperCase().replace(/\[\d+\]$/, "");
-    const views = regs.filter((r) => bare(r.name) === reg);
+    // An array element (PIN_CNF[13]) is its own register where the SVD's array was read into one per element.
+    const indexed = u.register.toUpperCase();
+    const views = regs.filter((r) => bare(r.name) === indexed).length ? regs.filter((r) => bare(r.name) === indexed) : regs.filter((r) => bare(r.name) === reg);
     if (!views.length) continue;
     const fieldsHere = new Set(views.flatMap((v) => v.fields.map((f) => f.toUpperCase())));
     const where = (field: string) => [...new Set(regs.filter((r) => r.fields.some((f) => f.toUpperCase() === field)).map((r) => bare(r.name)))];
@@ -1251,13 +1459,13 @@ export function checkRegisterUses(map: Map<string, SvdPeripheral>, uses: Registe
       }
       if (f.values?.length) {
         const named = f.values.find((x) => x.value === v.value);
-        const good = f.values.filter((x) => !BAD.test(x.description));
+        const good = f.values.filter((x) => !reservedWording(x.description));
         const complete = 2 ** f.width <= 8 || f.values.length >= 2 ** f.width / 2;
         // The value the register resets to is legal even where the description lists only the others.
         const view = views.find((x) => (x.fieldInfo ?? []).includes(f));
         const isReset = view?.reset !== undefined && f.offset !== undefined && f.width ? Math.floor(view.reset / 2 ** f.offset) % 2 ** f.width === v.value : false;
         const list = good.slice(0, 8).map((x) => `${x.value} ${x.description}`).join("; ");
-        if (named && BAD.test(named.description)) out.push(`${u.file}:${u.line} writes ${v.value} into ${u.instance}->${u.register} ${f.name}; the SVD says "${named.description}". Values: ${list}.`);
+        if (named && reservedWording(named.description)) out.push(`${u.file}:${u.line} writes ${v.value} into ${u.instance}->${u.register} ${f.name}; the SVD says "${named.description}". Values: ${list}.`);
         else if (!named && complete && !isReset) out.push(`${u.file}:${u.line} writes ${v.value} into ${u.instance}->${u.register} ${f.name}, which is not one of its values (${list}).`);
       }
     }
@@ -1267,13 +1475,19 @@ export function checkRegisterUses(map: Map<string, SvdPeripheral>, uses: Registe
 
 // ── Packs ────────────────────────────────────────────────────────────────────────────────────
 
-/** In a pack description (.pdsc): the SVD path for the first device whose name starts with the part number. */
+/**
+ * In a pack description (.pdsc): the SVD path for the first device whose name starts with the part number, and the
+ * chip's maker: the Dvendor of the nearest family, subfamily or device ("STMicroelectronics:13" -> STMicroelectronics),
+ * not the pack's publisher (Keil publishes ST's packs), which is taken only where no Dvendor is given.
+ */
 export function svdInPdsc(pdsc: string, part: string): { device: string; svd: string; vendor?: string } | undefined {
   const want = part.toUpperCase();
-  const vendor = /<vendor>\s*([^<]+?)\s*<\/vendor>/.exec(pdsc)?.[1];
-  // Walk families, subfamilies and devices, remembering the nearest SVD declared above each device.
-  const stack: (string | undefined)[] = [];
-  let svd: string | undefined;
+  const publisher = /<vendor>\s*([^<]+?)\s*<\/vendor>/.exec(pdsc)?.[1];
+  // Walk families, subfamilies and devices, remembering the nearest SVD and maker declared above each device.
+  const stack: { svd?: string; maker?: string }[] = [];
+  let svd: string | undefined, maker: string | undefined;
+  const makerIn = (attrs: string) => /\bDvendor="([^":]+)/.exec(attrs)?.[1]?.trim();
+  const found = (device: string, at: string, own?: string) => { const vendor = own ?? maker ?? publisher; return { device, svd: at, ...(vendor ? { vendor } : {}) }; };
   const re = /<(family|subFamily|device)\b([^>]*?)(\/?)>|<\/(family|subFamily|device)>|<debug\b[^>]*\bsvd="([^"]+)"/g;
   let m: RegExpExecArray | null;
   let current: { name: string; svd?: string } | undefined;
@@ -1291,18 +1505,19 @@ export function svdInPdsc(pdsc: string, part: string): { device: string; svd: st
       const name = /\bD(?:family|subFamily|name)="([^"]+)"/.exec(m[2] ?? "")?.[1] ?? "";
       if (m[3]) {
         // <device Dname="…"/>: a device with nothing of its own.
-        if (m[1] === "device" && matches(name) && svd) return { device: name, svd, ...(vendor ? { vendor } : {}) };
+        if (m[1] === "device" && matches(name) && svd) return found(name, svd, makerIn(m[2] ?? ""));
         continue;
       }
-      stack.push(svd);
+      stack.push({ svd, maker });
+      maker = makerIn(m[2] ?? "") ?? maker;
       if (m[1] === "device") current = { name };
     } else if (m[4]) {
       if (m[4] === "device" && current) {
-        const found = current.svd ?? svd;
-        if (matches(current.name) && found) return { device: current.name, svd: found, ...(vendor ? { vendor } : {}) };
+        const at = current.svd ?? svd;
+        if (matches(current.name) && at) return found(current.name, at);
         current = undefined;
       }
-      svd = stack.pop();
+      ({ svd, maker } = stack.pop() ?? {});
     } else if (m[5]) {
       if (current) current.svd = m[5];
       else svd = m[5];
@@ -1351,8 +1566,23 @@ export function packCandidates(index: string, part: string): { url: string; vend
 
 // ── Pins (ST open pin data) ──────────────────────────────────────────────────────────────────
 
-/** Whether a pin-data file name such as "STM32G431R(6-8-B)Tx" covers the part; a part without a package matches any. */
-export function pinFileMatches(fileName: string, part: string): { full: boolean } | undefined {
+/**
+ * Whether a pin-data file name such as "STM32G431R(6-8-B)Tx" covers the part; a part without a package matches any.
+ * An ordering code may go on past the file's name with its packing and options (STM32G431RBT6TR, TR for tape and
+ * reel): up to three such letters are passed over, and `ignored` says which, so a file that names them wins.
+ */
+export function pinFileMatches(fileName: string, part: string): { full: boolean; ignored?: string } | undefined {
+  const exact = pinFileMatchesExactly(fileName, part);
+  if (exact) return exact;
+  const want = part.toUpperCase();
+  for (let cut = 1; cut <= 3 && want.length - cut > 9; cut++) {
+    const hit = pinFileMatchesExactly(fileName, want.slice(0, -cut));
+    if (hit?.full && /^[A-Z0-9]+$/.test(want.slice(-cut))) return { full: true, ignored: want.slice(-cut) };
+  }
+  return undefined;
+}
+
+function pinFileMatchesExactly(fileName: string, part: string): { full: boolean } | undefined {
   const name = fileName.replace(/\.xml$/, "");
   const want = part.toUpperCase();
   let i = 0;
@@ -1405,6 +1635,38 @@ export function parseGpioModes(xml: string): Record<string, Record<string, numbe
   return out;
 }
 
+/** Registers and fields of some peripherals of an SVD, with the clock-enable bits of others (see Devices.registers). */
+function registersOf(map: Map<string, SvdPeripheral>, names: string[], enables: string[]): PeripheralRegisters[] {
+  const sets = names
+    .map((n) => map.get(n.toUpperCase()) ?? [...map.values()].find((p) => p.name.toUpperCase() === n.toUpperCase()))
+    .filter((p): p is SvdPeripheral => Boolean(p))
+    // Some SVDs prefix register names with the peripheral ("TIM2_CR1"); code writes TIM2->CR1.
+    .map((p) => ({ peripheral: p.name, ...(p.base ? { base: p.base } : {}), ...(p.description ? { description: p.description } : {}), registers: p.registers.map((r) => ({ ...r, name: r.name.startsWith(`${p.name}_`) ? r.name.slice(p.name.length + 1) : r.name })), ...(p.interrupts.length ? { interrupts: p.interrupts } : {}) }));
+  // The clock-enable bits of the peripherals in use, from the clock controller: which register holds each varies by family.
+  // The controller is the one the SVD shows (see clockControl): RCC on ST's chips, another name elsewhere.
+  const control = enables.length ? clockControl(map) : undefined;
+  const ctl = control ? map.get(control.controller) : undefined;
+  if (control && ctl && !sets.some((x) => x.peripheral === ctl.name)) {
+    const wanted = new Set(enables.map((e) => e.toUpperCase()));
+    // Each register with only the enable bits asked for, and where they are.
+    const only = (r: SvdRegister, keep: (f: string) => boolean) => {
+      const fields = r.fields.filter(keep);
+      const info = r.fieldInfo?.filter((f) => fields.includes(f.name));
+      return { name: ownName(ctl, r.name), fields, ...(info?.length ? { fieldInfo: info } : {}), ...(r.offset !== undefined ? { offset: r.offset } : {}), ...(r.reset !== undefined ? { reset: r.reset } : {}) };
+    };
+    const registers = control.convention === "suffix"
+      ? ctl.registers
+        .map((r) => only(r, (f) => enableMatches(f, enables)))
+        // A per-core copy (C1_APB2ENR) is left out where the plain register holds the same bits.
+        .filter((r) => r.fields.length && /EN/.test(r.name) && !/SMEN|LPEN/.test(r.name) && !(CORE_COPY.test(r.name) && ctl.registers.some((x) => ownName(ctl, x.name) === r.name.replace(CORE_COPY, ""))))
+      : ctl.registers
+        .map((r) => only(r, (f) => control.gates.some((g) => g.register === ownName(ctl, r.name) && g.field === f && wanted.has(g.peripheral.toUpperCase()))))
+        .filter((r) => r.fields.length);
+    if (registers.length) sets.push({ peripheral: ctl.name, description: `clock enables for ${enables.join(", ")}`, registers });
+  }
+  return sets;
+}
+
 // ── The service ──────────────────────────────────────────────────────────────────────────────
 
 /** An SVD and where it came from. */
@@ -1426,16 +1688,156 @@ export function stPart(part: string): { stem?: string; family?: string } {
   return rest.length >= 2 ? { family: series, stem: `stm32${series}${rest.slice(0, 2)}` } : {};
 }
 
+/** ST's flash-size letters in rising order: 4 (16 KB), 6, 8, B (128 KB), Z, C, D, E (512 KB), F, G (1 MB), H, I. */
+const FLASH_ORDER = "468BZCDEFGHI";
+
+/**
+ * Of the device headers in a family folder, the one for a part (stm32f103xb.h for STM32F103C8). The rest of a
+ * header's name after the part's stem is matched letter by letter, x for any letter (stm32f410rx.h for STM32F410RB),
+ * the most particular first. A family split by flash density names each header after the largest size it covers
+ * (stm32f103x6.h for 16 and 32 KB, xb for 64 and 128 KB, xe up to 512 KB, xg to 1 MB): a part with no header of its
+ * own size takes the smallest above it, and one whose number gives no size the largest, which has every peripheral.
+ */
+export function deviceHeaderFor(files: string[], part: string): string | undefined {
+  const { stem } = stPart(part);
+  if (!stem) return undefined;
+  const rest = part.trim().toLowerCase().slice(stem.length);
+  const headers = files.filter((f) => f.startsWith(stem) && f.endsWith(".h")).sort();
+  if (headers.length <= 1) return headers[0];
+  const tail = (f: string) => f.slice(stem.length, -2);
+  const named = (f: string) => [...tail(f)].filter((c) => c !== "x").length;
+  const fits = headers.filter((f) => [...tail(f)].every((c, i) => c === "x" || c === rest[i])).sort((a, b) => named(b) - named(a));
+  if (fits.length) return fits[0];
+  const sized = headers
+    .map((f) => ({ f, at: FLASH_ORDER.indexOf((/^x([0-9a-z])$/.exec(tail(f))?.[1] ?? "?").toUpperCase()) }))
+    .filter((x) => x.at >= 0)
+    .sort((a, b) => a.at - b.at);
+  const flash = FLASH_ORDER.indexOf((rest[1] ?? "?").toUpperCase());
+  return (flash >= 0 ? sized.find((x) => x.at >= flash) : undefined)?.f ?? sized[sized.length - 1]?.f ?? headers[0];
+}
+
+/** Whether a fetched text is a whole XML file of the kind asked for (its root element opened and closed), not a page put in its place. */
+const whole = (text: string, root: string) => new RegExp(`<${root}\\b`).test(text) && new RegExp(`</${root}>\\s*(?:<!--[\\s\\S]*?-->\\s*)*$`).test(text);
+
+/** An SVD that is whole: one with peripherals, not cut short (a download stopped part-way leaves no </device>). */
+const svdWhole = (xml: string) => xml.includes("<peripheral") && whole(xml, "device");
+
+/** A failure already put in words for a person: passed on as it is. */
+class Said extends Error {}
+
+/**
+ * What went wrong in a fetch or a tool, in words a person can act on: what could not be reached and why, or which
+ * tool is missing. Never the command line.
+ */
+export function failureText(e: unknown): string {
+  if (e instanceof Said) return e.message;
+  const err = (e ?? {}) as { name?: string; message?: string; code?: unknown; killed?: boolean; path?: string; syscall?: string; stderr?: unknown; cause?: { code?: unknown; message?: string } };
+  const code = typeof err.cause?.code === "string" ? err.cause.code : typeof err.code === "string" ? err.code : "";
+  const all = `${err.message ?? ""} ${err.cause?.message ?? ""} ${String(err.stderr ?? "")} ${code}`;
+  if (code === "ENOENT" && /^spawn/.test(err.syscall ?? "")) return `${err.path ?? "a tool it needs"} is not installed on this machine`;
+  if (err.name === "TimeoutError" || err.killed || /timed? ?out|TIMEOUT/i.test(all)) return "it timed out";
+  if (/ENOTFOUND|EAI_AGAIN|could not resolve host/i.test(all)) return "the host's name could not be resolved (no network, or a DNS or proxy problem)";
+  // Not git's "unable to access", which it says before every cause (a certificate, a refusal, an HTTP status).
+  if (/ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EPIPE|connection (?:was )?(?:refused|reset|closed)|other side closed/i.test(all)) return `the connection failed${code ? ` (${code})` : ""}: no network, or a proxy or firewall in the way`;
+  if (/CERT|certificate|SSL|TLS/i.test(all)) return "the secure connection could not be set up (a proxy or a certificate problem)";
+  // A tool's own first line of complaint, without "fatal:" and without the command that was run.
+  const said = String(err.stderr ?? "").split("\n").map((x) => x.replace(/^(?:fatal|error):\s*/i, "").trim()).find(Boolean);
+  return (said ?? (err.message ?? String(e)).replace(/^Command failed:[^\n]*\n?/, "").trim() ?? "").slice(0, 200) || "it failed";
+}
+
+/** Writes a file whole or not at all: a process stopped part-way leaves no half-written file under its name. */
+async function writeWhole(file: string, data: string | Uint8Array): Promise<void> {
+  const tmp = `${file}.${process.pid}-${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    await writeFile(tmp, data);
+    await rename(tmp, file);
+  } finally {
+    await rm(tmp, { force: true }).catch(() => undefined);
+  }
+}
+
+/** The SVD index's version: an entry of an older one is looked up again where a source can be reached. */
+const SVD_INDEX = 3;
+/** How long a lookup that failed for a reason that may pass (the network, a tool) is kept before it is made again. */
+const RETRY_MS = 60_000;
+const DAY = 24 * 3600_000;
+
+/** What a look-up of a chip's SVD came to: the SVD, or why there is none and whether another try may find it. */
+type SvdLookup = { found: SvdFound; why?: undefined; /** An older reader's entry, used because the sources could not be asked. */ stale?: boolean } | { found?: undefined; why: string; transient: boolean };
+/** What ST's pin data says of a part. */
+type PinData = { pins: Record<string, string[]>; af?: Record<string, Record<string, number>>; peripherals: string[]; package?: string; file: string; others: string[]; afMissing?: { why: string; transient: boolean } };
+
 export class Devices {
-  private memo = new Map<string, Promise<DeviceFacts>>();
+  private memo = new Map<string, { facts: Promise<DeviceFacts>; retryAt?: number }>();
 
   constructor(
     private readonly cacheDir: string,
-    private readonly opts: { fetch?: Fetch; packRoots?: string[]; offline?: boolean; packIndexUrl?: string; cmsisRoot?: string; /** Where the vendor's LL driver headers are, one folder per family (default: ll/ under the CMSIS root). */ llRoot?: string; /** A folder or address holding the vendor's configuration database, for clock limits (default: DEPLOYABLE_CUBEMX_DB; none: no limits). */ cubeDb?: string; /** Lists the file names in a folder of a git repository (default: a tree-only clone under the cache). */ list?: (repo: string, folder: string) => Promise<string[]> } = {},
+    private readonly opts: { fetch?: Fetch; packRoots?: string[]; offline?: boolean; packIndexUrl?: string; cmsisRoot?: string; /** Where the vendor's LL driver headers are, one folder per family (default: ll/ under the CMSIS root). */ llRoot?: string; /** A folder or address holding the vendor's configuration database, for clock limits (default: DEPLOYABLE_CUBEMX_DB; none: no limits). */ cubeDb?: string; /** Lists the file names in a folder of a git repository (default: a tree-only clone under the cache). */ list?: (repo: string, folder: string) => Promise<string[]>; /** How long facts that could not all be fetched are kept in memory before they are looked up again, in ms (default a minute). */ retryMs?: number } = {},
   ) {}
 
   private get fetch(): Fetch {
     return this.opts.fetch ?? ((url) => fetch(url, { signal: AbortSignal.timeout(60_000) }));
+  }
+
+  /**
+   * A fetch whose failures say what could not be reached and why. Undefined where the server says the file is not
+   * there (404, 410): a fact about the source. Anything else that is not the file (a refusal, a limit, an error of
+   * the server or of the network) is thrown, as a failure that may pass.
+   */
+  private async get(url: string): Promise<Awaited<ReturnType<Fetch>> | undefined> {
+    const host = /^https?:\/\/([^/]+)/.exec(url)?.[1] ?? url;
+    let res: Awaited<ReturnType<Fetch>>;
+    try { res = await this.fetch(url); } catch (e) { throw new Said(`could not reach ${host}: ${failureText(e)}`); }
+    if (res.ok) return res;
+    if (res.status === 404 || res.status === 410) return undefined;
+    throw new Said(`${host} answered HTTP ${res.status}${res.status === 429 ? " (too many requests)" : res.status === 403 || res.status === 407 ? " (refused, perhaps by a proxy)" : res.status >= 500 ? " (a server error)" : ""}`);
+  }
+
+  /**
+   * Downloads a file to `to`, whole or not at all. A large download (a CMSIS pack is tens to hundreds of MB) may take
+   * as long as it keeps coming; one that stalls for a minute is given up. False where the server has no such file.
+   * One download per file at a time: two parts of one pack looked up together share it.
+   */
+  private download(url: string, to: string): Promise<boolean> {
+    const running = this.downloads.get(to);
+    if (running) return running;
+    const once = this.downloadOnce(url, to).finally(() => this.downloads.delete(to));
+    this.downloads.set(to, once);
+    return once;
+  }
+  private downloads = new Map<string, Promise<boolean>>();
+
+  private async downloadOnce(url: string, to: string): Promise<boolean> {
+    if (this.opts.fetch) {
+      const res = await this.get(url);
+      if (!res) return false;
+      await writeWhole(to, Buffer.from(await res.arrayBuffer()));
+      return true;
+    }
+    const host = /^https?:\/\/([^/]+)/.exec(url)?.[1] ?? url;
+    const stall = new AbortController();
+    let timer = setTimeout(() => stall.abort(), 60_000);
+    const tmp = `${to}.${process.pid}-${Math.random().toString(36).slice(2, 8)}.part`;
+    try {
+      const res = await fetch(url, { signal: stall.signal }).catch((e: unknown) => { throw new Said(`could not reach ${host}: ${failureText(e)}`); });
+      if (res.status === 404 || res.status === 410) return false;
+      if (!res.ok || !res.body) throw new Said(`${host} answered HTTP ${res.status}`);
+      const out = await open(tmp, "w");
+      try {
+        for await (const chunk of res.body) {
+          clearTimeout(timer);
+          timer = setTimeout(() => stall.abort(), 60_000);
+          await out.write(chunk);
+        }
+      } finally { await out.close(); }
+      await rename(tmp, to);
+      return true;
+    } catch (e) {
+      throw stall.signal.aborted ? new Said(`the download from ${host} stalled for a minute`) : e;
+    } finally {
+      clearTimeout(timer);
+      await rm(tmp, { force: true }).catch(() => undefined);
+    }
   }
 
   /**
@@ -1541,64 +1943,89 @@ export class Devices {
   }
 
   private clones = new Map<string, Promise<string>>();
-  /** The file names in a folder of a git repository, without their contents: a tree-only clone, made once under `dir`. */
-  private async treeList(dir: string, url: string, folder: string): Promise<string[]> {
+  /**
+   * The file names in a folder of a git repository, without their contents: a tree-only clone, made once under
+   * `dir`; with `fresh`, the repository's latest tree is fetched into it first.
+   */
+  private async treeList(dir: string, url: string, folder: string, fresh = false): Promise<string[]> {
     const repo = path.join(dir, "repo");
     if (!this.clones.has(repo)) {
       const cloning = (async () => {
         await mkdir(dir, { recursive: true });
-        if (!existsSync(repo)) await run("git", ["clone", "-q", "--depth", "1", "--filter=blob:none", "--no-checkout", url, repo], { timeout: 120_000 });
+        // A clone cut short leaves a folder without a usable tree: it is made again.
+        if (existsSync(repo) && !(existsSync(path.join(repo, ".git")) && (await run("git", ["-C", repo, "rev-parse", "--verify", "-q", "HEAD^{tree}"]).then(() => true, () => false)))) await rm(repo, { recursive: true, force: true });
+        if (!existsSync(repo)) await run("git", ["clone", "-q", "--depth", "1", "--filter=blob:none", "--no-checkout", url, repo], { timeout: 120_000 }).catch(async (e: unknown) => { await rm(repo, { recursive: true, force: true }).catch(() => undefined); throw e; });
         return repo;
       })();
       this.clones.set(repo, cloning);
       cloning.catch(() => this.clones.delete(repo));
     }
-    const { stdout } = await run("git", ["-C", await this.clones.get(repo)!, "ls-tree", "--name-only", "HEAD", `${folder}/`], { maxBuffer: 8 * 1024 * 1024 });
+    const at = await this.clones.get(repo)!;
+    if (fresh) await run("git", ["-C", at, "fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", "HEAD"], { timeout: 120_000 });
+    const { stdout } = await run("git", ["-C", at, "ls-tree", "--name-only", fresh ? "FETCH_HEAD" : "HEAD", `${folder}/`], { maxBuffer: 8 * 1024 * 1024 });
     return stdout.split("\n").filter(Boolean).map((f) => f.slice(folder.length + 1));
   }
 
-  /** The facts for a part, cached. */
+  /**
+   * The facts for a part, cached. Facts that could not all be fetched (the network or a tool failed) are kept for a
+   * minute only, so that one request's lookups are shared and a later request looks again.
+   */
   facts(part: string): Promise<DeviceFacts> {
     const key = part.trim().toUpperCase();
-    if (!this.memo.has(key)) this.memo.set(key, this.load(key).catch((e) => ({ part: key, peripherals: [], sources: [], missing: [`device data: ${(e as Error).message}`] })));
-    return this.memo.get(key)!;
+    const known = this.memo.get(key);
+    if (known && (known.retryAt === undefined || Date.now() < known.retryAt)) return known.facts;
+    const entry = {} as { facts: Promise<DeviceFacts>; retryAt?: number };
+    const again = () => { entry.retryAt = Date.now() + (this.opts.retryMs ?? RETRY_MS); };
+    entry.facts = this.load(key).then(
+      ({ facts, settled }) => { if (!settled) again(); return facts; },
+      (e: unknown) => { again(); return { part: key, peripherals: [], sources: [], missing: [`device data: ${failureText(e)}`] }; },
+    );
+    this.memo.set(key, entry);
+    return entry.facts;
   }
 
   /** Registers and fields of some peripherals, from the SVD. */
   async registers(part: string, names: string[], enables: string[] = []): Promise<PeripheralRegisters[]> {
-    const svd = await this.svd(part.trim().toUpperCase());
-    if (!svd) return [];
-    const map = parseSvd(svd.xml);
-    const sets = names
-      .map((n) => map.get(n.toUpperCase()) ?? [...map.values()].find((p) => p.name.toUpperCase() === n.toUpperCase()))
-      .filter((p): p is SvdPeripheral => Boolean(p))
-      // Some SVDs prefix register names with the peripheral ("TIM2_CR1"); code writes TIM2->CR1.
-      .map((p) => ({ peripheral: p.name, ...(p.base ? { base: p.base } : {}), ...(p.description ? { description: p.description } : {}), registers: p.registers.map((r) => ({ ...r, name: r.name.startsWith(`${p.name}_`) ? r.name.slice(p.name.length + 1) : r.name })), ...(p.interrupts.length ? { interrupts: p.interrupts } : {}) }));
-    // The clock-enable bits of the peripherals in use, from the clock controller: which register holds each varies by family.
-    // The controller is the one the SVD shows (see clockControl): RCC on ST's chips, another name elsewhere.
-    const control = enables.length ? clockControl(map) : undefined;
-    const ctl = control ? map.get(control.controller) : undefined;
-    if (control && ctl && !sets.some((x) => x.peripheral === ctl.name)) {
-      const wanted = new Set(enables.map((e) => e.toUpperCase()));
-      const registers = control.convention === "suffix"
-        ? ctl.registers
-          .map((r) => ({ name: ownName(ctl, r.name), fields: r.fields.filter((f) => enableMatches(f, enables)) }))
-          .filter((r) => r.fields.length && /EN/.test(r.name) && !/SMEN|LPEN/.test(r.name))
-        : ctl.registers
-          .map((r) => ({ name: ownName(ctl, r.name), fields: r.fields.filter((f) => control.gates.some((g) => g.register === ownName(ctl, r.name) && g.field === f && wanted.has(g.peripheral.toUpperCase()))) }))
-          .filter((r) => r.fields.length);
-      if (registers.length) sets.push({ peripheral: ctl.name, description: `clock enables for ${enables.join(", ")}`, registers });
-    }
-    return sets;
+    const lookup = await this.svd(part.trim().toUpperCase());
+    return lookup.found ? registersOf(parseSvd(lookup.found.xml), names, enables) : [];
+  }
+
+  /**
+   * The reply to a question for registers: the registers block (see registersBlock), and in words what is not in it
+   * and why: no SVD, and why there is none; peripherals the SVD does not have, with those it has. With `only`, the
+   * named peripherals' registers are cut to those (CR1, ISR; CCMR1 takes its views CCMR1_Input and CCMR1_Output),
+   * so that one register's every field fits.
+   */
+  async registersText(part: string, names: string[], enables: string[] = [], budget = 6000, only: string[] = []): Promise<string> {
+    const key = part.trim().toUpperCase();
+    const lookup = await this.svd(key);
+    if (!lookup.found) return `No register data for ${names.join(", ")} on ${key}: ${lookup.why}.`;
+    const map = parseSvd(lookup.found.xml);
+    const wanted = only.map((r) => r.trim().toUpperCase()).filter(Boolean);
+    // A register by its name, with its views (CCMR1_Output), a cluster's registers (PSEL_RTS) or an array's (PIN_CNF[3]).
+    const picked = (r: string) => wanted.some((w) => r.toUpperCase() === w || r.toUpperCase().startsWith(`${w}_`) || r.toUpperCase().startsWith(`${w}[`));
+    // The peripherals asked for, then the clock controller's enable bits where those were asked for too.
+    const asked = registersOf(map, names, []);
+    const all = registersOf(map, names, enables);
+    const cut = asked.map((p) => ({ ...p, registers: p.registers.filter((r) => picked(r.name)) }));
+    const sets = wanted.length ? [...cut, ...all.slice(asked.length)] : all;
+    const block = registersBlock(sets, budget, await this.vendor(key).catch(() => undefined), [...names, ...enables]);
+    const known = new Set([...map.keys()].map((n) => n.toUpperCase()));
+    const unknown = [...names, ...enables].filter((n) => !known.has(n.toUpperCase()));
+    const notes = [
+      unknown.length ? `${unknown.join(", ")}: not in this chip's SVD (${lookup.found.device}). Its peripherals: ${[...map.keys()].sort().join(", ")}.` : "",
+      ...(wanted.length ? cut.flatMap((p, i) => (p.registers.length ? [] : [`${p.peripheral} has none of the registers ${only.join(", ")}; it has ${asked[i]!.registers.map((r) => r.name).join(", ")}.`])) : []),
+    ];
+    return [block, ...notes].filter(Boolean).join("\n") || `No register data for ${names.join(", ")} on ${key}.`;
   }
 
   /**
    * The code's register accesses checked against the SVD (see checkRegisterUses), and what each means in the
    * vendor's words (see describeRegisterUses), where the bench has the chip's CMSIS header and its family's LL headers.
    */
-  async checkCode(part: string, uses: RegisterUse[]): Promise<{ checked: boolean; problems: string[]; meanings: string[]; waits: VendorDelay[]; resets?: RegisterReset[]; enumerated?: EnumeratedRegister[]; kernelClocks?: KernelClock[]; selections: Selection[]; settings: FieldSettings[] }> {
-    const svd = await this.svd(part.trim().toUpperCase()).catch(() => undefined);
-    const map = svd ? parseSvd(svd.xml) : undefined;
+  async checkCode(part: string, uses: RegisterUse[]): Promise<{ checked: boolean; reason?: string; problems: string[]; meanings: string[]; waits: VendorDelay[]; resets?: RegisterReset[]; enumerated?: EnumeratedRegister[]; kernelClocks?: KernelClock[]; selections: Selection[]; settings: FieldSettings[] }> {
+    const lookup = await this.svd(part.trim().toUpperCase());
+    const map = lookup.found ? parseSvd(lookup.found.xml) : undefined;
     const vendor = await this.vendor(part).catch(() => undefined);
     const meanings = describeRegisterUses(map, vendor, uses);
     // The waits the vendor's driver requires for the peripherals these accesses are on, as data for the conductor's check.
@@ -1606,7 +2033,7 @@ export class Devices {
     // The selections the code writes, by the driver's name for each on the instance written, and the settings the
     // driver lists for the fields of the registers written: data for the conductor's checks.
     const chosen = selectionsOf(map, vendor, uses);
-    if (!map) return { checked: false, problems: [], meanings, waits, ...chosen };
+    if (!map) return { checked: false, reason: `nothing was checked against the SVD: ${lookup.why}`, problems: [], meanings, waits, ...chosen };
     // What the registers written whole hold after reset: data for the conductor's check of what such a write clears.
     // The fields of the registers used in which the SVD marks a value as reserved or not allowed, with all their values:
     // data for the conductor's check of a field written with, or awaited at, such a value.
@@ -1627,10 +2054,13 @@ export class Devices {
   vendor(part: string): Promise<VendorMeanings | undefined> {
     const key = part.trim().toUpperCase();
     if (!this.vendorMemo.has(key)) {
-      this.vendorMemo.set(key, (async () => {
+      const meanings = (async () => {
         const found = await this.vendorHeaders(key);
         return found?.ll.length ? vendorMeanings(found.cmsis, found.ll, [found.define, "USE_FULL_LL_DRIVER"]) : undefined;
-      })().catch(() => undefined));
+      })().catch(() => undefined);
+      this.vendorMemo.set(key, meanings);
+      // Headers that could not be had are asked for again next time (a fetch that failed is itself retried at most hourly).
+      void meanings.then((m) => { if (!m && this.vendorMemo.get(key) === meanings) this.vendorMemo.delete(key); });
     }
     return this.vendorMemo.get(key)!;
   }
@@ -1643,11 +2073,11 @@ export class Devices {
     return !this.opts.offline && !this.opts.llRoot && !process.env.DEPLOYABLE_LL_ROOT;
   }
 
-  /** The device header (stm32g431xx.h for STM32G431RB) in a folder of device headers by family. */
-  private async deviceHeaderIn(root: string, stem: string, only?: string): Promise<{ family: string; text: string; define: string } | undefined> {
+  /** The device header (stm32g431xx.h for STM32G431RB, stm32f103xb.h for STM32F103C8) in a folder of device headers by family. */
+  private async deviceHeaderIn(root: string, part: string, only?: string): Promise<{ family: string; text: string; define: string } | undefined> {
     for (const dir of only ? [only] : await readdir(root).catch(() => [] as string[])) {
       const files = await readdir(path.join(root, dir)).catch(() => [] as string[]);
-      const f = files.find((x) => x.startsWith(stem) && x.endsWith(".h"));
+      const f = deviceHeaderFor(files, part);
       // The name the build defines for this header: STM32L476xx for stm32l476xx.h, STM32F100xB for stm32f100xb.h.
       if (f) return { family: dir, text: await readFile(path.join(root, dir, f), "utf8").catch(() => ""), define: f.replace(/\.h$/, "").replace(/[^x]/g, (c) => c.toUpperCase()) };
     }
@@ -1666,11 +2096,11 @@ export class Devices {
     const imageRoot = this.opts.cmsisRoot ?? process.env.CMSIS_ROOT ?? "/opt/cmsis";
     const llRoot = this.opts.llRoot ?? process.env.DEPLOYABLE_LL_ROOT ?? path.join(imageRoot, "ll");
     const fromImage = async () => {
-      const cmsis = await this.deviceHeaderIn(path.join(imageRoot, "device"), stem);
+      const cmsis = await this.deviceHeaderIn(path.join(imageRoot, "device"), part);
       return cmsis ? { cmsis: cmsis.text, define: cmsis.define, ll: await this.llIn(path.join(llRoot, cmsis.family)) } : undefined;
     };
     const fromCache = async () => {
-      const cmsis = await this.deviceHeaderIn(path.join(this.vendorCache, "device"), stem, family);
+      const cmsis = await this.deviceHeaderIn(path.join(this.vendorCache, "device"), part, family);
       const ll = cmsis ? await this.llIn(path.join(this.vendorCache, "ll", family)) : [];
       return cmsis && ll.length ? { cmsis: cmsis.text, define: cmsis.define, ll } : undefined;
     };
@@ -1735,18 +2165,18 @@ export class Devices {
   private async cmsisHeader(part: string): Promise<{ family: string; text: string } | undefined> {
     const { stem } = stPart(part);
     if (!stem) return undefined;
-    return (await this.deviceHeaderIn(path.join(this.opts.cmsisRoot ?? process.env.CMSIS_ROOT ?? "/opt/cmsis", "device"), stem))
-      ?? (await this.deviceHeaderIn(path.join(this.vendorCache, "device"), stem));
+    return (await this.deviceHeaderIn(path.join(this.opts.cmsisRoot ?? process.env.CMSIS_ROOT ?? "/opt/cmsis", "device"), part))
+      ?? (await this.deviceHeaderIn(path.join(this.vendorCache, "device"), part));
   }
 
   /** Where the SVD puts the fields of register-bit names the compiler did not know (see symbolHints). */
   async symbolHints(part: string, names: string[]): Promise<string[]> {
-    const svd = await this.svd(part.trim().toUpperCase()).catch(() => undefined);
+    const svd = (await this.svd(part.trim().toUpperCase())).found;
     if (!svd) return [];
     // ST's CMSIS device header for the part, where the bench has it: stm32g431xx.h for STM32G431RB.
     const header = (await this.cmsisHeader(part.trim().toUpperCase()))?.text ?? "";
     const defined = header ? (n: string) => new RegExp(`^\\s*#\\s*define\\s+${n}\\b`, "m").test(header) : undefined;
-    return symbolHints(parseSvd(svd.xml), names, defined);
+    return symbolHints(parseSvd(svd.xml), names, defined, header ? headerPositions(header) : undefined);
   }
 
   /**
@@ -1754,8 +2184,9 @@ export class Devices {
    * addresses, their reset values and the processor core all come from the chip's SVD.
    */
   async trace(part: string, firmware: string, seconds?: number, signal?: AbortSignal, report?: string[], stimuli?: StimulusAsked[]): Promise<TraceReport & TraceJudgement & { settings?: string[]; writeLines?: Record<string, string[]>; console?: string; undescribed?: string[]; stimulated?: Stimulated } & Partial<TraceFields>> {
-    const svd = await this.svd(part.trim().toUpperCase()).catch(() => undefined);
-    if (!svd) return { ran: false, reason: "no SVD for this chip", events: [], truncated: false, written: {}, irqsEnabled: [], unnamed: [], presetReady: [], findings: [], notDecided: ["The firmware's register accesses were not traced: no SVD for this chip."] };
+    const lookup = await this.svd(part.trim().toUpperCase());
+    const svd = lookup.found;
+    if (!svd) return { ran: false, reason: `no SVD for this chip: ${lookup.why}`, events: [], truncated: false, written: {}, irqsEnabled: [], unnamed: [], presetReady: [], findings: [], notDecided: [`The firmware's register accesses were not traced: there is no SVD for this chip (${lookup.why}).`] };
     const cpu = parseSvdDevice(svd.xml).cpu;
     const map = parseSvd(svd.xml);
     // Stimuli are named by the caller and placed by the SVD. With one that cannot be placed, the image is traced
@@ -1763,13 +2194,7 @@ export class Devices {
     const wanted = stimuli?.length ? resolveStimuli(registerMap(map.values()), stimuli) : undefined;
     const ran = await traceFirmware({ firmware, peripherals: map.values(), ...(cpu?.core ? { core: cpu.core } : {}), ...(cpu?.fpu ? { fpu: cpu.fpu } : {}), ...(seconds !== undefined ? { seconds } : {}), ...(wanted?.stimuli.length ? { stimuli: wanted.stimuli } : {}), ...(signal ? { signal } : {}) });
     // The clock gates, from the SVD's own clock controller, with each gate's bit.
-    const control = clockControl(map);
-    const controller = control ? map.get(control.controller) : undefined;
-    const gates: TraceGate[] = [];
-    for (const g of control?.gates ?? []) {
-      const offset = controller?.registers.find((r) => ownName(controller, r.name) === g.register)?.fieldInfo?.find((f) => f.name === g.field)?.offset;
-      if (offset !== undefined) gates.push({ peripheral: g.peripheral, register: `${control!.controller}.${g.register}`, field: g.field, mask: (1 << offset) >>> 0, on: g.on });
-    }
+    const gates = traceGates(map);
     const irqNames: Record<number, string> = {};
     for (const p of map.values()) for (const i of p.interrupts) irqNames[i.value] ??= i.name;
     const registers = registerMap(map.values());
@@ -1789,24 +2214,33 @@ export class Devices {
   }
 
   /** Register settings checked against the chip's SVD (see checkSettings). Nothing is checked without an SVD. */
-  async checkSettings(part: string, settings: Setting[]): Promise<{ checked: boolean; problems: string[]; meanings?: SettingMeaning[] }> {
-    const svd = await this.svd(part.trim().toUpperCase()).catch(() => undefined);
-    if (!svd) return { checked: false, problems: [] };
+  async checkSettings(part: string, settings: Setting[]): Promise<{ checked: boolean; reason?: string; problems: string[]; meanings?: SettingMeaning[] }> {
+    const lookup = await this.svd(part.trim().toUpperCase());
+    const svd = lookup.found;
+    if (!svd) return { checked: false, reason: `nothing was checked: ${lookup.why}`, problems: [] };
     const meanings: SettingMeaning[] = [];
     const problems = checkSettings(parseSvd(svd.xml), settings, await this.vendor(part).catch(() => undefined), meanings);
     return { checked: true, problems, ...(meanings.length ? { meanings } : {}) };
   }
 
-  private async load(part: string): Promise<DeviceFacts> {
+  private async load(part: string): Promise<{ facts: DeviceFacts; settled: boolean }> {
     // Versioned, so facts read by an older parser are read again.
     // Facts read with a database of clock limits set up are kept apart from those read without one.
-    const cached = path.join(this.cacheDir, "facts", `${part.replace(/[^A-Z0-9_-]/g, "_")}.v9${this.cubeDb ? "-limits" : ""}.json`);
+    const cached = path.join(this.cacheDir, "facts", `${part.replace(/[^A-Z0-9_-]/g, "_")}.v10${this.cubeDb ? "-limits" : ""}.json`);
     try {
-      const hit = JSON.parse(await readFile(cached, "utf8")) as DeviceFacts & { at: number };
-      if (Date.now() - hit.at < 30 * 24 * 3600_000 && hit.peripherals.length) return hit;
+      const { at, ...hit } = JSON.parse(await readFile(cached, "utf8")) as DeviceFacts & { at: number };
+      if (Date.now() - at < 30 * DAY && hit.peripherals.length) return { facts: hit, settled: true };
     } catch { /* not cached */ }
     const facts: DeviceFacts = { part, peripherals: [], sources: [], missing: [] };
-    const svd = await this.svd(part).catch((e) => (facts.missing.push(`SVD: ${(e as Error).message}`), undefined));
+    // Whether everything was either found or is known not to exist: only then are the facts kept on disk. A source
+    // that could not be reached says nothing about the chip, and is asked again.
+    let settled = true;
+    const lookup = await this.svd(part);
+    const svd = lookup.found;
+    if (!svd) {
+      facts.missing.push(`SVD: ${lookup.why}`);
+      if (lookup.transient) settled = false;
+    } else if (lookup.stale) settled = false;
     if (svd) {
       facts.device = svd.device;
       if (svd.vendor) facts.vendor = svd.vendor;
@@ -1841,23 +2275,37 @@ export class Devices {
         if (Object.keys(clock.selects).length) facts.clockSelects = clock.selects;
       } else facts.missing.push("clock enables: the SVD shows no clock controller with per-peripheral enables, so clock enables were not checked");
       facts.sources.push(`peripherals and registers: ${svd.origin}`);
-    } else if (!facts.missing.length) facts.missing.push("SVD: no CMSIS pack found for this part");
+      if (about.corrected) facts.sources.push(`processor core: ${about.corrected}`);
+    }
     if (/^STM32/i.test(part)) {
-      const pins = await this.stPins(part).catch((e) => (facts.missing.push(`pins: ${(e as Error).message}`), undefined));
-      if (pins) {
+      const pins = await this.stPins(part).catch((e: unknown) => ({ why: failureText(e), transient: true }));
+      if ("why" in pins) {
+        facts.missing.push(`pins: ${pins.why}`);
+        if (pins.transient) settled = false;
+      } else {
         facts.pins = pins.pins;
         if (pins.af && Object.keys(pins.af).length) facts.af = pins.af;
         if (pins.package) facts.package = pins.package;
         // The pin data lists the device's peripherals too; use it when no SVD was found.
         if (!facts.peripherals.length) facts.peripherals = [...new Set(pins.peripherals)].sort();
-        facts.sources.push(`pins: ST open pin data (${pins.file}${pins.af && Object.keys(pins.af).length ? ", with alternate-function numbers" : ""})`);
+        // A part number that does not say the package matches several files: which was taken, and how to choose.
+        const choice = pins.others.length ? `; ${part} also matches ${pins.others.slice(0, 4).join(", ")}${pins.others.length > 4 ? ", …" : ""}: give the full part number, with its package letter, to choose` : "";
+        facts.sources.push(`pins: ST open pin data (${pins.file}${pins.af && Object.keys(pins.af).length ? ", with alternate-function numbers" : ""}${choice})`);
+        if (pins.afMissing) {
+          facts.missing.push(`alternate-function numbers: ${pins.afMissing.why}`);
+          if (pins.afMissing.transient) settled = false;
+        }
         // The clocks each peripheral may be given, where the bench's owner has pointed it at the vendor's database.
         if (this.cubeDb) {
-          const limits = await this.clockLimits(pins.file).catch(() => [] as ClockLimit[]);
+          const { limits, unreachable } = await this.clockLimits(pins.file).catch((e: unknown) => ({ limits: [] as ClockLimit[], unreachable: failureText(e) }));
           if (limits.length) {
             facts.clockLimits = limits;
             facts.sources.push(`peripheral clock limits: ST's STM32CubeMX database (${[...new Set(limits.map((l) => l.peripheral))].join(", ")}; read from ${/^https?:/i.test(this.cubeDb) ? new URL(this.cubeDb).host : "a folder on the bench"})`);
-          } else facts.missing.push("peripheral clock limits: the vendor's database the bench is set up with gives none for this chip's peripherals in a form Deployable reads");
+          }
+          if (unreachable) {
+            facts.missing.push(`peripheral clock limits: some of the vendor's database could not be read (${unreachable})`);
+            settled = false;
+          } else if (!limits.length) facts.missing.push("peripheral clock limits: the vendor's database the bench is set up with gives none for this chip's peripherals in a form Deployable reads");
         }
       }
     } else facts.missing.push("pins: no pin data published for this vendor yet");
@@ -1867,25 +2315,25 @@ export class Devices {
       facts.missing.push("device header: no source known for this vendor's CMSIS device header yet, so names the compiler does not know are looked up in the SVD alone");
       facts.missing.push("vendor driver headers: no source known for this vendor's driver headers yet, so register values are not explained in the vendor's words");
     }
-    if (facts.peripherals.length) {
+    if (facts.peripherals.length && settled) {
       await mkdir(path.dirname(cached), { recursive: true });
-      await writeFile(cached, JSON.stringify({ ...facts, at: Date.now() }));
+      await writeWhole(cached, JSON.stringify({ ...facts, at: Date.now() }));
     }
-    return facts;
+    return { facts, settled };
   }
 
   // The SVD, through the three sources in order.
-  private svd(part: string): Promise<SvdFound | undefined> {
+  private svd(part: string): Promise<SvdLookup> {
     // One lookup per part at a time: the facts and the register checks of one request ask together.
     const running = this.svdLookups.get(part);
     if (running) return running;
-    const lookup = this.findSvd(part).finally(() => this.svdLookups.delete(part));
+    const lookup = this.findSvd(part).catch((e: unknown): SvdLookup => ({ why: `the SVD could not be read: ${failureText(e)}`, transient: true })).finally(() => this.svdLookups.delete(part));
     this.svdLookups.set(part, lookup);
     return lookup;
   }
-  private svdLookups = new Map<string, Promise<SvdFound | undefined>>();
+  private svdLookups = new Map<string, Promise<SvdLookup>>();
 
-  private async findSvd(part: string): Promise<SvdFound | undefined> {
+  private async findSvd(part: string): Promise<SvdLookup> {
     const svdCache = path.join(this.cacheDir, "svd");
     const index = path.join(svdCache, `${part.replace(/[^A-Z0-9_-]/g, "_")}.json`);
     type Entry = { file: string; device: string; vendor?: string; family?: string; origin: string; v?: number };
@@ -1893,35 +2341,54 @@ export class Devices {
     try {
       const hit = JSON.parse(await readFile(index, "utf8")) as Entry;
       const cached = { xml: await readFile(path.join(svdCache, hit.file), "utf8"), device: hit.device, ...(hit.vendor ? { vendor: hit.vendor } : {}), ...(hit.family ? { family: hit.family } : {}), origin: hit.origin };
-      // An entry written before the pack's series name was kept is looked up once more, where a pack can be reached;
-      // it is used as it is where none can.
-      if (hit.v === 2) return cached;
-      old = cached;
-      oldEntry = hit;
+      // An entry written by an older reader (one without the pack's series name, or with the pack's publisher for
+      // the chip's maker) is looked up once more, where a pack can be reached; it is used as it is where none can.
+      // A file cut short is no SVD: not used, not even where nothing else can be had.
+      if (svdWhole(cached.xml)) {
+        if (hit.v === SVD_INDEX) return { found: cached };
+        old = cached;
+        oldEntry = hit;
+      }
     } catch { /* not cached */ }
+    // Each source either has the part, or says it has not, or cannot be asked (the network, a tool): the last is
+    // kept apart, because it says nothing about the chip.
+    const problems: string[] = [];
+    const ask = async (source: string, look: () => Promise<(SvdFound & { svdPath: string }) | undefined>) => {
+      try { return await look(); } catch (e) { problems.push(`${source}: ${failureText(e)}`); return undefined; }
+    };
     // The pack's source on GitHub first where it exists: it serves the SVD file alone, while the pack index means
     // downloading the whole pack (tens of MB) to take one file out of it.
-    const found = (await this.fromLocalPacks(part)) ?? (this.opts.offline ? undefined : ((await this.fromGitHub(part).catch(() => undefined)) ?? (await this.fromPackIndex(part).catch(() => undefined))));
+    const found = (await ask("installed packs", () => this.fromLocalPacks(part)))
+      ?? (this.opts.offline ? undefined : ((await ask("Open-CMSIS-Pack on GitHub", () => this.fromGitHub(part))) ?? (await ask("Arm's pack index", () => this.fromPackIndex(part)))));
     if (!found) {
-      // Not asked again when the pack could have been reached and did not have it.
-      if (oldEntry && !this.opts.offline) await writeFile(index, JSON.stringify({ ...oldEntry, v: 2 })).catch(() => undefined);
-      return old;
+      if (old) {
+        // Not asked again when every source could be asked and none had it.
+        if (oldEntry && !this.opts.offline && !problems.length) await writeWhole(index, JSON.stringify({ ...oldEntry, v: SVD_INDEX })).catch(() => undefined);
+        // Otherwise it serves for now, and is looked up again later: what an older reader kept (the pack's publisher
+        // for the chip's maker) is not to be kept as facts for a month.
+        return { found: old, ...(problems.length || this.opts.offline ? { stale: true } : {}) };
+      }
+      if (this.opts.offline) return { why: "the bench works offline, and no CMSIS pack installed on this machine has this part", transient: true };
+      if (problems.length) return { why: `not found, and not every source could be asked (${problems.join("; ")}): this says nothing about the chip, and it is looked up again on the next request`, transient: true };
+      return { why: "no CMSIS pack found for this part (looked in the packs installed on this machine, Open-CMSIS-Pack on GitHub and Arm's pack index); check the part number", transient: false };
     }
     await mkdir(svdCache, { recursive: true });
-    const file = `${path.basename(found.svdPath).replace(/[^A-Za-z0-9_.-]/g, "_")}`;
-    await writeFile(path.join(svdCache, file), found.xml);
-    await writeFile(index, JSON.stringify({ file, device: found.device, vendor: found.vendor, family: found.family, origin: found.origin, v: 2 }));
-    return found;
+    const file = `${path.basename(found.svdPath.replace(/\\/g, "/")).replace(/[^A-Za-z0-9_.-]/g, "_")}`;
+    await writeWhole(path.join(svdCache, file), found.xml);
+    await writeWhole(index, JSON.stringify({ file, device: found.device, vendor: found.vendor, family: found.family, origin: found.origin, v: SVD_INDEX }));
+    const { svdPath: _p, ...svd } = found;
+    return { found: svd };
   }
 
   private async fromLocalPacks(part: string) {
     const roots = [...(this.opts.packRoots ?? []), process.env.CMSIS_PACK_ROOT, path.join(os.homedir(), ".cache", "arm", "packs"), path.join(os.homedir(), ".local", "stm32cube", "packs")].filter((r): r is string => Boolean(r) && existsSync(r!));
     for (const root of roots) {
       for (const pdscPath of await findFiles(root, /\.pdsc$/i, 4)) {
-        const pdsc = await readFile(pdscPath, "utf8");
+        const pdsc = await readFile(pdscPath, "utf8").catch(() => "");
         const hit = svdInPdsc(pdsc, part);
         if (!hit) continue;
-        const svdPath = path.join(path.dirname(pdscPath), hit.svd);
+        // A pack description may write the path the Windows way (SVD\ACME1.svd).
+        const svdPath = path.join(path.dirname(pdscPath), ...hit.svd.split(/[\\/]+/));
         if (existsSync(svdPath)) return { xml: await readFile(svdPath, "utf8"), device: hit.device, vendor: hit.vendor, family: familyInPdsc(pdsc, hit.device), svdPath, origin: `installed pack ${path.basename(pdscPath, ".pdsc")}` };
       }
     }
@@ -1934,47 +2401,64 @@ export class Devices {
     const idxFile = path.join(cache, "index.pidx");
     let index = "";
     try {
-      if (Date.now() - (await stat(idxFile)).mtimeMs < 7 * 24 * 3600_000) index = await readFile(idxFile, "utf8");
+      if (Date.now() - (await stat(idxFile)).mtimeMs < 7 * DAY) index = await readFile(idxFile, "utf8");
     } catch { /* fetch it */ }
-    if (!index) {
-      const res = await this.fetch(this.opts.packIndexUrl ?? "https://www.keil.com/pack/index.pidx");
-      if (!res.ok) throw new Error(`pack index: HTTP ${res.status}`);
+    if (!whole(index, "index")) {
+      const at = this.opts.packIndexUrl ?? "https://www.keil.com/pack/index.pidx";
+      const res = await this.get(at);
+      if (!res) throw new Said(`there is no pack index at ${at} (HTTP 404)`);
       index = await res.text();
-      await writeFile(idxFile, index);
+      // A page put in its place (a proxy's or a sign-in page, answered "200 OK"), or one cut short, is not kept: it
+      // would say for a week that no pack has the part.
+      if (!whole(index, "index")) throw new Said(`${new URL(at).host} sent something other than a whole pack index`);
+      await writeWhole(idxFile, index);
     }
     for (const c of packCandidates(index, part)) {
       const base = c.url.endsWith("/") ? c.url : `${c.url}/`;
-      const pdscRes = await this.fetch(`${base}${c.vendor}.${c.name}.pdsc`);
-      if (!pdscRes.ok) continue;
+      const pdscRes = await this.get(`${base}${c.vendor}.${c.name}.pdsc`);
+      if (!pdscRes) continue;
       const pdsc = await pdscRes.text();
+      if (!whole(pdsc, "package")) throw new Said(`${new URL(base).host} sent something other than a whole pack description for ${c.vendor}.${c.name}`);
       const hit = svdInPdsc(pdsc, part);
       if (!hit) continue;
       const packFile = path.join(cache, `${c.vendor}.${c.name}.${c.version}.pack`);
-      if (!existsSync(packFile)) {
-        const packRes = await this.fetch(`${base}${c.vendor}.${c.name}.${c.version}.pack`);
-        if (!packRes.ok) continue;
-        await writeFile(packFile, Buffer.from(await packRes.arrayBuffer()));
-      }
+      // Written whole or not at all (see download), so a pack under its name is complete.
+      if (!existsSync(packFile) && !(await this.download(`${base}${c.vendor}.${c.name}.${c.version}.pack`, packFile))) continue;
       // A pack is a zip archive; only the SVD is taken out of it.
-      const { stdout } = await run("unzip", ["-p", packFile, hit.svd.replace(/\\/g, "/")], { maxBuffer: 64 * 1024 * 1024 });
-      if (stdout.includes("<peripheral")) return { xml: stdout, device: hit.device, vendor: hit.vendor, family: familyInPdsc(pdsc, hit.device), svdPath: hit.svd, origin: `${c.vendor}.${c.name} ${c.version} (Arm pack index)` };
+      const member = hit.svd.replace(/\\/g, "/");
+      const out = await run("unzip", ["-p", packFile, member], { maxBuffer: 64 * 1024 * 1024 }).catch(async (e: unknown) => {
+        const said = String((e as { stderr?: unknown }).stderr ?? "");
+        // The pack has no such file: it does not have this part's SVD after all.
+        if (/not matched|cannot find .*\bin\b/i.test(said) && !/zipfile|central directory/i.test(said)) return undefined;
+        if ((e as { code?: unknown }).code === "ENOENT") throw new Said("unzip is not installed on this machine, and a CMSIS pack is a zip archive");
+        // A damaged archive (one from before downloads were written whole) is deleted, to be fetched again.
+        await rm(packFile, { force: true }).catch(() => undefined);
+        throw new Said(`the pack ${c.vendor}.${c.name} ${c.version} could not be unpacked (${failureText(e)}); it was deleted and is downloaded again next time`);
+      });
+      if (out && svdWhole(out.stdout)) return { xml: out.stdout, device: hit.device, vendor: hit.vendor, family: familyInPdsc(pdsc, hit.device), svdPath: hit.svd, origin: `${c.vendor}.${c.name} ${c.version} (Arm pack index)` };
     }
     return undefined;
   }
 
   private async fromGitHub(part: string) {
-    // The packs whose sources Arm publishes on GitHub, by how part numbers start.
-    const repo = /^STM32([A-Z]\d)/i.exec(part) ? `STM32${part.slice(5, 7).toUpperCase()}xx_DFP` : undefined;
-    if (!repo) return undefined;
+    // The packs whose sources Arm publishes on GitHub, by how part numbers start: ST's, one per series
+    // (STM32G4xx_DFP, STM32WBxx_DFP, STM32WBAxx_DFP). A series without one is not found there (404) and is looked
+    // for in the pack index.
+    const { family } = stPart(part);
+    if (!family) return undefined;
+    const repo = `STM32${family.toUpperCase()}xx_DFP`;
     const raw = `https://raw.githubusercontent.com/Open-CMSIS-Pack/${repo}/main`;
-    const pdscRes = await this.fetch(`${raw}/Keil.${repo}.pdsc`);
-    if (!pdscRes.ok) return undefined;
+    const pdscRes = await this.get(`${raw}/Keil.${repo}.pdsc`);
+    if (!pdscRes) return undefined;
     const pdsc = await pdscRes.text();
+    if (!whole(pdsc, "package")) throw new Said(`raw.githubusercontent.com sent something other than a whole pack description for ${repo}`);
     const hit = svdInPdsc(pdsc, part);
     if (!hit) return undefined;
-    const svdRes = await this.fetch(`${raw}/${hit.svd.replace(/\\/g, "/")}`);
-    if (!svdRes.ok) return undefined;
-    return { xml: await svdRes.text(), device: hit.device, vendor: hit.vendor, family: familyInPdsc(pdsc, hit.device), svdPath: hit.svd, origin: `Keil.${repo} (Open-CMSIS-Pack on GitHub)` };
+    const svdRes = await this.get(`${raw}/${hit.svd.replace(/\\/g, "/")}`);
+    if (!svdRes) return undefined;
+    const xml = await svdRes.text();
+    if (!svdWhole(xml)) throw new Said(`the SVD ${hit.svd} from GitHub came incomplete`);
+    return { xml, device: hit.device, vendor: hit.vendor, family: familyInPdsc(pdsc, hit.device), svdPath: hit.svd, origin: `Keil.${repo} (Open-CMSIS-Pack on GitHub)` };
   }
 
   /** Where the bench's owner keeps the vendor's configuration database: a folder or an address (see clocklimits.ts). */
@@ -1983,30 +2467,40 @@ export class Devices {
     return at || undefined;
   }
 
-  /** The clock limits of a chip's peripherals: the rules of each peripheral file its pin file names, read once and kept. */
-  private async clockLimits(pinFile: string): Promise<ClockLimit[]> {
+  /**
+   * The clock limits of a chip's peripherals: the rules of each peripheral file its pin file names, read once and
+   * kept. `unreachable` says why some file could not be read from a remote copy (that may pass; nothing is kept then).
+   */
+  private async clockLimits(pinFile: string): Promise<{ limits: ClockLimit[]; unreachable?: string }> {
     const db = this.cubeDb;
-    if (!db) return [];
+    if (!db) return { limits: [] };
     const mcu = await readFile(path.join(this.cacheDir, "st-pins", `${pinFile}.xml`), "utf8").catch(() => "");
     const dir = path.join(this.cacheDir, "st-ip");
     const remote = /^https?:/i.test(db);
+    let unreachable: string | undefined;
+    let found = 0;
+    const absent: string[] = [];
     const read = async (file: string): Promise<string> => {
       if (!remote) {
         for (const at of [path.join(db, "IP", file), path.join(db, "mcu", "IP", file), path.join(db, file)]) {
           const text = await readFile(at, "utf8").catch(() => undefined);
-          if (text !== undefined) return text;
+          if (text !== undefined) { found++; return text; }
         }
         return "";
       }
       const local = path.join(dir, file);
       const kept = await readFile(local, "utf8").catch(() => undefined);
+      if (kept) found++;
       if (kept !== undefined || this.opts.offline) return kept ?? "";
-      const res = await this.fetch(`${db}/IP/${encodeURIComponent(file)}`).catch(() => undefined);
-      // A file the copy does not have is remembered as empty, so it is not asked for again.
-      const text = res?.ok ? await res.text() : res?.status === 404 ? "" : undefined;
-      if (text === undefined) return "";
+      // A file the copy does not have is remembered as empty, so it is not asked for again (see below); one that
+      // could not be fetched is not remembered at all.
+      const res = await this.get(`${db}/IP/${encodeURIComponent(file)}`).catch((e: unknown) => { unreachable ??= (e as Error).message; return null; });
+      if (res === null) return "";
+      if (!res) { absent.push(local); return ""; }
+      const text = await res.text();
       await mkdir(dir, { recursive: true });
-      await writeFile(local, text);
+      await writeWhole(local, text);
+      found++;
       return text;
     };
     const out: ClockLimit[] = [];
@@ -2019,57 +2513,109 @@ export class Devices {
         for (const l of text ? parsePrescalerLimits(text) : []) out.push({ peripheral: f.peripheral, instances: f.instances, ...l });
       });
     }
-    return out;
+    // A folder or address with none of the chip's files is not the database (a wrong setting, a drive not mounted):
+    // said, and nothing is remembered of it, so the limits are read once it is set right.
+    if (files.length && !found && !unreachable) {
+      unreachable = `${remote ? new URL(db).host : db} has none of this chip's peripheral files (such as ${files[0]!.file}); DEPLOYABLE_CUBEMX_DB should name the db/mcu folder of an installed STM32CubeMX, or a copy of it`;
+    } else if (absent.length) {
+      await mkdir(dir, { recursive: true });
+      for (const local of absent) await writeWhole(local, "");
+    }
+    return { limits: out, ...(unreachable ? { unreachable } : {}) };
   }
 
-  private async stPins(part: string): Promise<{ pins: Record<string, string[]>; af?: Record<string, Record<string, number>>; peripherals: string[]; package?: string; file: string } | undefined> {
+  /** When ST's list of pin-data files was last asked for again in this process (see stPins). */
+  private pinListAsked = 0;
+
+  /**
+   * ST's pin data for a part: the file that covers it, or why there is none and whether that may change. The list
+   * of files is kept under the cache and asked for again once a month, and sooner (a day after the last time, at
+   * most every ten minutes) when it has no file for the part: ST adds parts to it.
+   */
+  private async stPins(part: string): Promise<PinData | { why: string; transient: boolean }> {
     const dir = path.join(this.cacheDir, "st-pins");
     const listFile = path.join(dir, "files.txt");
-    let files: string[] = [];
+    const repo = "https://github.com/STMicroelectronics/STM32_open_pin_data";
+    // The list of files, without their contents: a tree-only clone of ST's repository.
+    const relist = async (fresh: boolean) => {
+      const listed = await (this.opts.list ? this.opts.list(repo, "mcu") : this.treeList(dir, repo, "mcu", fresh))
+        .catch((e: unknown) => { throw new Said(`could not list ST's pin-data files on github.com: ${failureText(e)}`); });
+      const names = listed.filter((f) => /^STM32.*\.xml$/.test(f));
+      if (!names.length) throw new Said("ST's pin data lists no files");
+      await mkdir(dir, { recursive: true });
+      await writeWhole(listFile, names.join("\n"));
+      return names;
+    };
+    let files: string[] | undefined, age = 0;
     try {
       files = (await readFile(listFile, "utf8")).split("\n").filter(Boolean);
-    } catch {
-      if (this.opts.offline) return undefined;
-      // The list of files, without their contents: a tree-only clone of ST's repository.
-      files = (await this.treeList(dir, "https://github.com/STMicroelectronics/STM32_open_pin_data", "mcu")).filter((f) => /^STM32.*\.xml$/.test(f));
-      await writeFile(listFile, files.join("\n"));
+      age = Date.now() - (await stat(listFile)).mtimeMs;
+    } catch { /* not listed yet */ }
+    if (!files?.length) {
+      if (this.opts.offline) return { why: "the bench works offline and has no copy of ST's pin data", transient: true };
+      files = await relist(false);
+      age = 0;
     }
-    const matches = files.map((f) => ({ f, m: pinFileMatches(f, part) })).filter((x) => x.m);
-    if (!matches.length) return undefined;
-    // The usual package when the part number does not say: plain LQFP ("Tx") before BGA, CSP and variants.
+    const matching = (list: string[]) => list.map((f) => ({ f, m: pinFileMatches(f, part) })).filter((x): x is { f: string; m: NonNullable<ReturnType<typeof pinFileMatches>> } => Boolean(x.m));
+    let matches = matching(files);
+    let behind = false;
+    if ((!matches.length && age > DAY) || age > 30 * DAY) {
+      if (!this.opts.offline && Date.now() - this.pinListAsked > 10 * 60_000) {
+        this.pinListAsked = Date.now();
+        const fresh = await relist(true).catch(() => undefined);
+        if (fresh) { files = fresh; matches = matching(files); } else behind = true;
+      } else behind = true;
+    }
+    if (!matches.length) {
+      // The files that cover the longest start of the part number: what was probably meant.
+      let near: string[] = [];
+      for (let k = part.length - 1; k >= 9 && !near.length; k--) near = files.filter((f) => pinFileMatches(f, part.slice(0, k))).slice(0, 6);
+      const named = near.map((f) => f.replace(/\.xml$/, ""));
+      return {
+        why: `no file of ST's pin data matches ${part}${named.length ? ` (the nearest: ${named.join(", ")})` : ""}, so pins and alternate functions were not checked${behind ? `; the bench's list of ST's files is ${Math.round(age / DAY)} days old and could not be fetched again` : ""}`,
+        transient: behind,
+      };
+    }
+    // The usual package when the part number does not say: plain LQFP ("Tx") before BGA, CSP and variants. A file
+    // that names the whole part number beats one that passes over its last letters (see pinFileMatches).
     const rank = (f: string) => (/\)Tx\.xml$|[A-Z]Tx\.xml$/.test(f) ? 0 : /Tx[A-Z]+\.xml$/.test(f) ? 2 : 1);
-    const file = matches.sort((a, b) => Number(b.m!.full) - Number(a.m!.full) || rank(a.f) - rank(b.f))[0]!.f;
+    matches.sort((a, b) => Number(b.m.full) - Number(a.m.full) || (a.m.ignored?.length ?? 0) - (b.m.ignored?.length ?? 0) || rank(a.f) - rank(b.f));
+    const file = matches[0]!.f;
+    // Other files the part number covers as well, where it does not name the package.
+    const others = matches[0]!.m.full ? [] : matches.slice(1).map((x) => x.f.replace(/\.xml$/, ""));
     const local = path.join(dir, file);
-    let xml = "";
-    try {
-      xml = await readFile(local, "utf8");
-    } catch {
-      if (this.opts.offline) return undefined;
-      const res = await this.fetch(`https://raw.githubusercontent.com/STMicroelectronics/STM32_open_pin_data/master/mcu/${encodeURIComponent(file).replace(/%2F/g, "/")}`);
-      if (!res.ok) throw new Error(`ST pin data: HTTP ${res.status}`);
+    let xml = await readFile(local, "utf8").catch(() => undefined);
+    if (xml === undefined || !/<Pin\b/.test(xml)) {
+      if (this.opts.offline) return { why: `the bench works offline and has not fetched ST's pin data for ${file.replace(/\.xml$/, "")}`, transient: true };
+      const res = await this.get(`https://raw.githubusercontent.com/STMicroelectronics/STM32_open_pin_data/master/mcu/${encodeURIComponent(file).replace(/%2F/g, "/")}`);
+      // Listed but not there: the list is out of date. It is asked for again now, for the next request.
+      if (!res) {
+        await relist(true).catch(() => undefined);
+        return { why: `ST's pin data no longer has ${file.replace(/\.xml$/, "")}, which the bench's list of its files named`, transient: true };
+      }
       xml = await res.text();
-      await writeFile(local, xml);
+      await mkdir(dir, { recursive: true });
+      await writeWhole(local, xml);
     }
     // The chip's GPIO data file names the alternate-function number of every pin and signal.
     const gpio = /<IP\b[^>]*\bName="GPIO"[^>]*\bVersion="([^"]+)"/.exec(xml)?.[1] ?? /<IP\b[^>]*\bVersion="([^"]+)"[^>]*\bName="GPIO"/.exec(xml)?.[1];
     let af: Record<string, Record<string, number>> | undefined;
+    let afMissing: PinData["afMissing"];
     if (gpio && /^[\w.-]+$/.test(gpio)) {
       const modesFile = path.join(dir, `GPIO-${gpio}_Modes.xml`);
-      let modes = "";
-      try {
-        modes = await readFile(modesFile, "utf8");
-      } catch {
-        if (!this.opts.offline) {
-          const res = await this.fetch(`https://raw.githubusercontent.com/STMicroelectronics/STM32_open_pin_data/master/mcu/IP/GPIO-${gpio}_Modes.xml`).catch(() => undefined);
-          if (res?.ok) {
+      let modes = await readFile(modesFile, "utf8").catch(() => "");
+      if (!modes && !this.opts.offline) {
+        try {
+          const res = await this.get(`https://raw.githubusercontent.com/STMicroelectronics/STM32_open_pin_data/master/mcu/IP/GPIO-${gpio}_Modes.xml`);
+          if (res) {
             modes = await res.text();
-            await writeFile(modesFile, modes);
-          }
-        }
-      }
+            await writeWhole(modesFile, modes);
+          } else afMissing = { why: `ST's pin data has no GPIO file GPIO-${gpio}_Modes.xml`, transient: false };
+        } catch (e) { afMissing = { why: `ST's GPIO data could not be fetched (${(e as Error).message})`, transient: true }; }
+      } else if (!modes) afMissing = { why: "the bench works offline and has not fetched ST's GPIO data for this chip", transient: true };
       if (modes) af = parseGpioModes(modes);
     }
-    return { ...parsePinData(xml), ...(af ? { af } : {}), file: file.replace(/\.xml$/, "") };
+    return { ...parsePinData(xml), ...(af ? { af } : {}), file: file.replace(/\.xml$/, ""), others, ...(afMissing ? { afMissing } : {}) };
   }
 }
 
@@ -2088,8 +2634,59 @@ async function findFiles(root: string, re: RegExp, depth: number): Promise<strin
   return out;
 }
 
-/** The registers of some peripherals as a short block for a model: names, and the field names of each register. */
+const ACCESS_MARK: Record<string, string> = { "read-only": "ro", "write-only": "wo", "read-write": "rw", writeOnce: "w1", "read-writeOnce": "rw1" };
+const WRITE_MARK: Record<string, string> = { oneToClear: "w1c", oneToSet: "w1s", oneToToggle: "w1t", zeroToClear: "w0c", zeroToSet: "w0s", zeroToToggle: "w0t", clear: "wc", set: "ws" };
+
+/**
+ * A register's fields as a model needs them to write code without recalling anything: every field, lowest bit first,
+ * with its bit or bits (UE[0] M0[12] DEDT[20:16]), by the header's name where it has one (byOffset), and how it may be
+ * written where that is not plain read-write. Access all fields share is said once, before the list.
+ */
+/**
+ * The device header's names for a register's fields, by bit position: a field under another name (byOffset), one
+ * header field over several of the SVD's (spans), and an SVD field the header names bit by bit (splits).
+ */
+interface HeaderNames { prefix: string; byOffset: Map<number, string>; spans: Map<number, { name: string; width: number }>; splits: Map<number, string[]> }
+
+function fieldsText(r: PeripheralRegisters["registers"][number], hn?: HeaderNames): string {
+  const byOffset = hn?.byOffset, spans = hn?.spans;
+  const info = r.fieldInfo ?? [];
+  if (!info.length) return r.fields.length ? `: ${r.fields.join(" ")}` : "";
+  const accesses = [...new Set(info.map((f) => f.access ?? ""))];
+  const common = accesses.length === 1 && accesses[0] ? accesses[0] : undefined;
+  const sorted = [...info].sort((a, b) => (a.offset ?? 99) - (b.offset ?? 99));
+  const marksOf = (f: FieldInfo) => [
+    ...(f.access && f.access !== common && (f.access !== "read-write" || common) ? [ACCESS_MARK[f.access] ?? f.access] : []),
+    ...(f.writeAction ? [WRITE_MARK[f.writeAction] ?? f.writeAction] : []),
+  ].join(",");
+  const words: string[] = [];
+  let skipTo = -1;
+  for (const f of sorted) {
+    if (f.offset !== undefined && f.offset < skipTo) continue;
+    // A field the header names as one over several of the SVD's (DEDT[20:16] for DEDT0 … DEDT4): written as the header's.
+    const span = f.offset !== undefined ? spans?.get(f.offset) : undefined;
+    if (span) {
+      skipTo = f.offset! + span.width;
+      const marks = [...new Set(sorted.filter((x) => x.offset !== undefined && x.offset >= f.offset! && x.offset < skipTo).map(marksOf))];
+      words.push(`${span.name}[${skipTo - 1}:${f.offset}]${marks.length === 1 && marks[0] ? `:${marks[0]}` : ""}`);
+      continue;
+    }
+    const marks = marksOf(f);
+    const split = f.offset !== undefined ? hn?.splits.get(f.offset) : undefined;
+    if (split) {
+      split.forEach((n, i) => words.push(`${n}[${f.offset! + i}]${marks ? `:${marks}` : ""}`));
+      continue;
+    }
+    const name = (f.offset !== undefined ? byOffset?.get(f.offset) : undefined) ?? f.name;
+    const bits = f.offset === undefined ? "" : f.width > 1 ? `[${f.offset + f.width - 1}:${f.offset}]` : `[${f.offset}]`;
+    words.push(`${name}${bits}${marks ? `:${marks}` : ""}`);
+  }
+  return `${common && common !== "read-write" ? ` ${ACCESS_MARK[common] ?? common}` : ""}: ${words.join(" ")}`;
+}
+
+/** The registers of some peripherals as a short block for a model: each register's place, reset and fields with their bits. */
 export function registersBlock(sets: PeripheralRegisters[], budget = 3500, vendor?: VendorMeanings, inUse: string[] = []): string {
+  if (!sets.length) return "";
   const lines: string[] = [];
   let used = 0;
   // The vendor driver's names for a field's values, where the SVD lists none (trigger sources, DMA requests, dividers):
@@ -2097,8 +2694,7 @@ export function registersBlock(sets: PeripheralRegisters[], budget = 3500, vendo
   const shown = new Set<string>();
   const vendorValues = (peripheral: string, field: string): string | undefined => {
     if (!vendor) return undefined;
-    const kind = /^[A-Z]+/.exec(peripheral.toUpperCase())?.[0] ?? "";
-    const key = [...vendor.values.keys()].find((k) => k.split("_")[0] === kind && k.endsWith(`_${field}`));
+    const key = vendorKey(vendor.values.keys(), peripheral, field);
     const mine = `_${peripheral.toUpperCase()}_`;
     const every = key ? vendor.values.get(key)! : [];
     const all = every.some((v) => v.name.includes(mine)) ? every.filter((v) => v.name.includes(mine)) : every;
@@ -2117,20 +2713,30 @@ export function registersBlock(sets: PeripheralRegisters[], budget = 3500, vendo
   // Bits that work the other way round from their name: clearing them switches the feature on.
   const inverted = (peripheral: string, register: string, field: string): string | undefined => {
     if (!vendor) return undefined;
-    const kind = /^[A-Z]+/.exec(peripheral.toUpperCase())?.[0] ?? "";
-    const b = vendor.bits.get(`${kind}_${register}_${field}`);
+    // By the header's kind for the peripheral: I2C for I2C1, GPIO for GPIOA (I2C_CR1_ANFOFF).
+    const reg = register.toUpperCase().replace(/_(?:OUTPUT|INPUT|ALTERNATE\d*)$/i, "");
+    const b = kindsOf(peripheral).map((k) => vendor.bits.get(`${k}_${reg}_${field.toUpperCase()}`)).find(Boolean);
     return b?.clear && /^Enable\b/i.test(b.clear) && b.set && /^Disable\b/i.test(b.set) ? `    ${field}: CLEAR this bit to ${b.clear.replace(/\s*\(LL_\w+\)$/, "").replace(/^E/, "e")}; setting it does the opposite` : undefined;
   };
   // The names the vendor's header gives a register's fields, which are what the code must be written with. The SVD
   // often spells them differently (MODER5 in the SVD, GPIO_MODER_MODE5 in the header), and a model shown one
   // spelling invents the other. Fields are matched by bit position, so no table of spellings is kept.
-  const headerNames = (peripheral: string, register: string, info: FieldInfo[]): { prefix: string; byOffset: Map<number, string> } | undefined => {
+  const headerNames = (peripheral: string, register: string, info: FieldInfo[]): HeaderNames | undefined => {
     if (!vendor) return undefined;
-    const up = peripheral.toUpperCase();
-    const kinds = [...new Set([up, up.replace(/\d+$/, ""), up.replace(/^(GPIO)[A-Z]$/, "$1"), /^[A-Z]+/.exec(up)?.[0] ?? up])];
+    const kinds = kindsOf(peripheral);
     const reg = register.toUpperCase().replace(/_(?:OUTPUT|INPUT|ALTERNATE\d*)$/i, "");
     const regs = [...new Set([reg, reg.replace(/^C\d+(CR|FR)$/, "Cx$1"), reg.replace(/^(CCR|CNDTR|CPAR|CMAR)\d+$/, "$1"), reg.replace(/^RG\d+CR$/, "RGxCR"), reg.replace(/\d+$/, "")])];
-    let bestFit: { prefix: string; byOffset: Map<number, string> } | undefined;
+    // How many bits a header field's mask covers from its position on (3 for OC1M, whose fourth bit lies apart; none
+    // for EXTI_EMR2_EM, a mask of several lines that leaves out bit 0 where its _Pos is).
+    const widthIn = (name: string, pos: number): number | undefined => {
+      const mask = vendor.evaluate(`${name}_Msk`);
+      if (mask === undefined) return undefined;
+      let w = 0;
+      while (pos + w < 32 && Math.floor(mask / 2 ** (pos + w)) % 2 === 1) w++;
+      return w;
+    };
+    let bestFit: HeaderNames | undefined;
+    let bestCount = 0;
     for (const k of kinds) for (const rg of regs) {
       const prefix = `${k}_${rg}_`;
       const byOffset = new Map<number, string>();
@@ -2140,14 +2746,41 @@ export function registersBlock(sets: PeripheralRegisters[], budget = 3500, vendo
         const direct = vendor.names.has(`${prefix}${f.name.toUpperCase()}_Pos`) && vendor.evaluate(`${prefix}${f.name.toUpperCase()}_Pos`) === f.offset ? f.name.toUpperCase() : undefined;
         if (direct) byOffset.set(f.offset, direct);
       }
+      // Header fields at the position of an SVD field under another name. Taken only where the widths agree: the
+      // header's USART_BRR_LPUART (20 bits at 0) is not the SVD's DIV_Fraction (4 bits at 0). A header field that
+      // covers several whole SVD fields (USART_CR1_DEDT over DEDT0 … DEDT4) stands for them all.
+      const spans = new Map<number, { name: string; width: number }>();
+      const splits = new Map<number, string[]>();
       if (byOffset.size < info.filter((f) => f.offset !== undefined).length) {
         for (const n of vendor.names) {
           if (!n.startsWith(prefix) || !n.endsWith("_Pos")) continue;
           const pos = vendor.evaluate(n);
-          if (pos !== undefined && !byOffset.has(pos) && info.some((f) => f.offset === pos)) byOffset.set(pos, n.slice(prefix.length, -4));
+          const f = pos !== undefined && !byOffset.has(pos) ? info.find((x) => x.offset === pos) : undefined;
+          if (!f || pos === undefined) continue;
+          const name = n.slice(prefix.length, -4);
+          const width = widthIn(n.slice(0, -4), pos);
+          if (width === undefined || width === f.width) { byOffset.set(pos, name); continue; }
+          const covered = info.filter((x) => x.offset !== undefined && x.offset >= pos && x.offset < pos + width);
+          const exact = covered.length > 1 && covered.every((x) => x.offset! + x.width <= pos + width && !byOffset.has(x.offset!)) && Math.max(...covered.map((x) => x.offset! + x.width)) === pos + width;
+          if (exact && ![...spans].some(([p, s]) => p < pos + width && pos < p + s.width)) spans.set(pos, { name, width });
+        }
+        // A field the header names under its own width is shown as that, not inside a wider one.
+        for (const [p, s] of spans) if ([...byOffset.keys()].some((o) => o >= p && o < p + s.width)) spans.delete(p);
+        // A field the header names only bit by bit, as bits of another (the SVD's OC1M_1 at bit 16 is the header's
+        // TIM_CCMR1_OC1M_3, while its TIM_CCMR1_OC1M_1 is bit 5; the SVD's TS_1[21:20] is TS_3 and TS_4): the
+        // header's names whose values are those bits.
+        const bits = [...vendor.names].filter((n) => n.startsWith(prefix) && /_\d+$/.test(n)).sort((a, b) => a.length - b.length);
+        for (const f of info) {
+          if (!f.width || f.offset === undefined || byOffset.has(f.offset) || [...spans].some(([p, s]) => f.offset! >= p && f.offset! < p + s.width)) continue;
+          const named = [...Array(f.width).keys()].map((i) => bits.find((x) => vendor.evaluate(x) === 2 ** (f.offset! + i))?.slice(prefix.length));
+          // All bits of one header field (TS_3, TS_4), or the field is not the header's.
+          if (!named.every(Boolean) || new Set(named.map((n) => n!.replace(/_\d+$/, ""))).size !== 1) continue;
+          if (f.width === 1) byOffset.set(f.offset, named[0]!);
+          else splits.set(f.offset, named as string[]);
         }
       }
-      if (byOffset.size > (bestFit?.byOffset.size ?? 0)) bestFit = { prefix, byOffset };
+      const count = byOffset.size + spans.size + splits.size;
+      if (count > bestCount) { bestFit = { prefix, byOffset, spans, splits }; bestCount = count; }
     }
     return bestFit;
   };
@@ -2167,7 +2800,13 @@ export function registersBlock(sets: PeripheralRegisters[], budget = 3500, vendo
     lines.push(block);
     used += block.length;
   }
+  // How fields are written below: positions and access, from the SVD.
+  const legend = "Each register: its offset from the peripheral's base (@), its value after reset, and its fields lowest bit first, as NAME[bit] or NAME[msb:lsb]; ro read-only, wo write-only, w1c write 1 to clear (other marks as the SVD names the write).";
+  lines.push(legend);
+  used += legend.length;
+  const left: string[] = [];
   for (const p of sets) {
+    if (used > budget) { left.push(p.peripheral); continue; }
     const head = `${p.peripheral}${p.base ? ` @ ${p.base}` : ""}${p.description ? ` — ${p.description}` : ""}`;
     lines.push(head);
     used += head.length;
@@ -2176,16 +2815,20 @@ export function registersBlock(sets: PeripheralRegisters[], budget = 3500, vendo
       lines.push(line);
       used += line.length;
     }
-    for (const r of p.registers) {
+    for (const [ri, r] of p.registers.entries()) {
       const hn = headerNames(p.peripheral, r.name, r.fieldInfo ?? []);
-      // Fields by the header's names where the header has them, in the SVD's order.
-      const shown = hn && hn.byOffset.size ? (r.fieldInfo ?? []).map((f) => (f.offset !== undefined ? hn.byOffset.get(f.offset) : undefined) ?? f.name) : r.fields;
-      const line = `  ${r.name}${hn && hn.byOffset.size ? ` [${hn.prefix}]` : ""}: ${shown.slice(0, 16).join(" ")}${shown.length > 16 ? " …" : ""}`;
-      if (used + line.length > budget) { lines.push("  …"); break; }
+      const line = `  ${r.name}${r.offset !== undefined ? ` @0x${r.offset.toString(16).toUpperCase().padStart(2, "0")}` : ""}${r.reset !== undefined ? `, reset 0x${(r.reset >>> 0).toString(16).toUpperCase().padStart(8, "0")}` : ""}${hn ? ` [${hn.prefix}]` : ""}${fieldsText(r, hn)}`;
+      if (used + line.length > budget) {
+        // Said, with what is left out: a register list cut without a word reads as the whole of it.
+        const rest = p.registers.slice(ri).map((x) => x.name);
+        lines.push(`  … ${rest.length} more register${rest.length === 1 ? "" : "s"} of ${p.peripheral} not shown for lack of room: ${rest.slice(0, 16).join(", ")}${rest.length > 16 ? ", …" : ""}`);
+        used = budget + 1;
+        break;
+      }
       lines.push(line);
       used += line.length;
       if (hn) {
-        const named = [...new Set([...hn.byOffset.values()])].map((f) => headerValues(hn.prefix, f)).filter((v) => v.length).slice(0, 6);
+        const named = [...new Set([...hn.byOffset.values(), ...[...hn.spans.values()].map((s) => s.name)])].map((f) => headerValues(hn.prefix, f)).filter((v) => v.length).slice(0, 6);
         for (const v of named) {
           const nline = `    named values: ${v.join(", ")}`;
           if (used + nline.length > budget) break;
@@ -2193,9 +2836,10 @@ export function registersBlock(sets: PeripheralRegisters[], budget = 3500, vendo
           used += nline.length;
         }
       }
-      // The values the SVD names for a field, with its own words: what to write, not what to remember.
+      // The values the SVD names for a field, with its own words: what to write, not what to remember. Values it
+      // says are not to be used are left out (see reservedWording); words that only mention one are kept.
       for (const f of r.fieldInfo ?? []) {
-        const vals = (f.values ?? []).filter((v) => !/forbidden|reserved|cannot be written|not allowed|wrong configuration/i.test(v.description));
+        const vals = (f.values ?? []).filter((v) => !reservedWording(v.description));
         if (vals.length < 2 || vals.length > 16 || /^(?:\w+ = \d+)$/.test(vals[0]!.description)) {
           const extra = (f.width > 1 && vals.length < 2 ? vendorValues(p.peripheral, f.name) : undefined) ?? (f.width === 1 ? inverted(p.peripheral, r.name, f.name) : undefined);
           if (extra && used + extra.length <= budget) { lines.push(extra); used += extra.length; }
@@ -2210,7 +2854,8 @@ export function registersBlock(sets: PeripheralRegisters[], budget = 3500, vendo
         used += vline.length;
       }
     }
-    if (used > budget) break;
   }
+  if (left.length) lines.push(`Not shown for lack of room: ${left.join(", ")}.`);
+  if (used > budget) lines.push("Ask again for fewer peripherals at a time, or with a larger budget (up to 24000), for what was left out.");
   return lines.join("\n");
 }

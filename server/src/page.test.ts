@@ -28,7 +28,7 @@ describe("the workbench page", () => {
     expect(html).toContain("Blink the LED twice a second, slowly, &lt;fast&gt;.");
     // The source keeps the person's commas: it is built from S and A numbers, not by splitting text.
     expect(html).toContain("From your words “Blink the LED twice a second, slowly” and your answer “two full cycles”");
-    expect(html).toContain("Shown by E1, emulated run in a simulated run, not on hardware. Decided by a rule from the run&#39;s own figures.");
+    expect(html).toContain("Shown by E1, a simulated run on pretend pins, not on hardware. Decided by a rule from the run&#39;s own figures.");
     expect(html).toContain('<li class="ok">pin led0 period_ms: measured 500</li>');
     expect(html).toContain("Only you can check this, at the board. Tell Claude what you see.");
     expect(html).toContain('<li class="done"><b>Requirements</b><small>2, held to your words</small></li>');

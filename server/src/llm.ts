@@ -40,6 +40,14 @@ export function relayBusy(env: NodeJS.ProcessEnv = process.env, now = Date.now()
 export const isFreeModel = (model: unknown) => typeof model === "string" && /^[\w.-]+\/[\w.:-]+:free$/.test(model);
 
 /**
+ * Whether a request can end up on a model that costs money: its model, or any of its fallbacks, is not free. The
+ * upstream moves to a fallback when the first model fails or is busy (free ones often are), so a paid fallback behind a
+ * free model is a paid call, and counts against the day's allowance like one.
+ */
+export const usesPaidModel = (body: { model?: unknown; models?: unknown }) =>
+  !isFreeModel(body.model) || (Array.isArray(body.models) && body.models.some((m) => !isFreeModel(m)));
+
+/**
  * Models that cost money, which the bench's owner has chosen to allow with their own key: exact ids in
  * BENCH_PAID_MODELS, separated by commas. None unless set; every model the owner lists is allowed (the list is
  * the owner's own choice, so it is not cut short). Everyone who holds a pass to this bench can then spend on
@@ -148,7 +156,7 @@ export async function relayChat(req: IncomingMessage, res: ServerResponse, key: 
   }
   const checked = forwardable(body);
   if (!checked.body) return fail(403, checked.error ?? "Not allowed.");
-  if (!isFreeModel(checked.body.model) && !paidCallAllowed()) return fail(429, paidCapMessage(paidDailyCalls()));
+  if (usesPaidModel(checked.body) && !paidCallAllowed()) return fail(429, paidCapMessage(paidDailyCalls()));
   body = checked.body;
 
   const abort = new AbortController();

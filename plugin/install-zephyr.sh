@@ -1,24 +1,67 @@
 #!/usr/bin/env bash
-# Installs Zephyr for Deployable into ~/.deployable/zephyr. Needs no administrator rights.
+# Installs Zephyr for Deployable into ~/.deployable/zephyr (or $DEPLOYABLE_ZEPHYR_DIR). Needs no administrator rights.
 #   install-zephyr.sh               Zephyr itself: enough for simulated runs (about 500 MB).
 #   install-zephyr.sh hal_stm32 …   Also the named Zephyr modules, which real boards need.
-# Safe to run again: what is already there is left alone. Deployable runs this by itself when it is needed.
+#   install-zephyr.sh --sdk arm     Also the compiler real boards with that kind of processor are built with: the
+#                                   Zephyr SDK with only that toolchain (about 100 to 200 MB). Takes arm, arm64,
+#                                   riscv, x86, arc, or a Zephyr SDK toolchain name such as arm-zephyr-eabi.
+# Safe to run again: what is already there is left alone, and an install that was cut short is finished. The last
+# step writes a mark that the install is complete; Deployable trusts nothing before it. Deployable runs this by
+# itself when it is needed.
 set -euo pipefail
 ROOT="${DEPLOYABLE_ZEPHYR_DIR:-$HOME/.deployable/zephyr}"
 VERSION="${ZEPHYR_VERSION:-v4.1.0}"
+DONE="$ROOT/.installed-$VERSION"
+sdk=""; modules=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --sdk) sdk="${2:-}"; shift 2 || { echo "--sdk needs a processor kind, such as --sdk arm"; exit 2; } ;;
+    --sdk=*) sdk="${1#--sdk=}"; shift ;;
+    -*) echo "Unknown option: $1"; exit 2 ;;
+    *) [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "Not a module name: $1"; exit 2; }; modules+=("$1"); shift ;;
+  esac
+done
+case "$sdk" in
+  "") ;;
+  arm) sdk=arm-zephyr-eabi ;;
+  arm64|aarch64) sdk=aarch64-zephyr-elf ;;
+  riscv|riscv64) sdk=riscv64-zephyr-elf ;;
+  x86|x86_64) sdk=x86_64-zephyr-elf ;;
+  arc) sdk=arc-zephyr-elf ;;
+  # A toolchain name: arm-zephyr-eabi, riscv64-zephyr-elf, or an Xtensa chip's own, xtensa-espressif_esp32_zephyr-elf.
+  *) [[ "$sdk" =~ ^[a-z0-9_]+(-[a-z0-9_]+)*[-_]zephyr-(eabi|elf)$ ]] || { echo "Unknown processor kind for --sdk: $sdk (arm, arm64, riscv, x86, arc, or a toolchain name)"; exit 2; } ;;
+esac
 for tool in python3 git cmake ninja; do command -v "$tool" >/dev/null || { echo "Missing: $tool. Install it and run this again."; exit 1; }; done
-if [ ! -f "$ROOT/ws/zephyr/west.yml" ]; then
+if [ ! -f "$DONE" ]; then
   echo "Installing Zephyr $VERSION (first time only)…"
-  rm -rf "$ROOT/ws" "$ROOT/venv"
   mkdir -p "$ROOT"
-  python3 -m venv "$ROOT/venv"
+  # Each step is skipped when it is already done, so an install that was cut short goes on from where it stopped.
+  [ -x "$ROOT/venv/bin/pip" ] || { rm -rf "$ROOT/venv"; python3 -m venv "$ROOT/venv"; }
   "$ROOT/venv/bin/pip" install --quiet west
-  git clone --quiet --depth 1 --branch "$VERSION" https://github.com/zephyrproject-rtos/zephyr "$ROOT/ws/zephyr"
-  (cd "$ROOT/ws" && "$ROOT/venv/bin/west" init -l zephyr >/dev/null)
+  if [ ! -f "$ROOT/ws/zephyr/west.yml" ]; then
+    # Cloned beside and then moved into place: a clone cut short is never taken for a whole one.
+    rm -rf "$ROOT/ws" "$ROOT/ws.tmp"
+    git clone --quiet --depth 1 --branch "$VERSION" https://github.com/zephyrproject-rtos/zephyr "$ROOT/ws.tmp/zephyr"
+    mv "$ROOT/ws.tmp" "$ROOT/ws"
+  fi
+  [ -f "$ROOT/ws/.west/config" ] || (cd "$ROOT/ws" && "$ROOT/venv/bin/west" init -l zephyr >/dev/null)
   "$ROOT/venv/bin/pip" install --quiet -r "$ROOT/ws/zephyr/scripts/requirements-base.txt"
+  touch "$DONE"
 fi
-if [ "$#" -gt 0 ]; then
-  echo "Fetching Zephyr modules: $*"
-  (cd "$ROOT/ws" && "$ROOT/venv/bin/west" update "$@" --narrow -o=--depth=1)
+if [ "${#modules[@]}" -gt 0 ]; then
+  echo "Fetching Zephyr modules: ${modules[*]}"
+  (cd "$ROOT/ws" && "$ROOT/venv/bin/west" update "${modules[@]}" --narrow -o=--depth=1)
+fi
+if [ -n "$sdk" ]; then
+  if [ -f "$ROOT/.installed-sdk-$sdk" ]; then
+    echo "The $sdk compiler is already installed."
+  else
+    echo "Installing the compiler for real boards: $sdk from the Zephyr SDK (first time only, about 100 to 200 MB)…"
+    # A toolchain folder left by an install that was cut short would be taken as whole: it goes first.
+    rm -rf "$ROOT"/zephyr-sdk-*/"$sdk"
+    # Only the one toolchain and no host tools: the rest of the SDK is for boards and tools Deployable does not use here.
+    (cd "$ROOT/ws" && "$ROOT/venv/bin/west" sdk install --no-hosttools --toolchains "$sdk" --install-base "$ROOT")
+    touch "$ROOT/.installed-sdk-$sdk"
+  fi
 fi
 echo "Zephyr $VERSION is ready in $ROOT."
