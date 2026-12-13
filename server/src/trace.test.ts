@@ -389,3 +389,32 @@ describe("a short answer about a trace", () => {
     expect(trace.leanStimulated({ stimulated: cut }, ["PORTA.OUT.O"])).toContain("PORTA.OUT.O: before the first stimulus: 1 (2x).");
   });
 });
+
+describe("the memory a traced image gets", () => {
+  // A Zephyr image for the STM32G431 (32 KB of RAM): its stack pointer starts at the top of the interrupt stack, and
+  // its C library hands the RAM above the image, up to __kernel_ram_end, to malloc.
+  const headers = [
+    "  LOAD           0x0000d4 0x08000000 0x08000000 0x0416c 0x0416c RWE 0x4",
+    "  LOAD           0x004240 0x20000000 0x0800416c 0x0006c 0x0006c RW  0x4",
+    "  LOAD           0x0042ac 0x080041d8 0x080041d8 0x00004 0x00004 R   0x1",
+    "  LOAD           0x000000 0x20000070 0x20000070 0x00000 0x01150 RW  0x40",
+  ].join("\n");
+  it("reaches the end of RAM the image's linker script gives, so a heap at the top of RAM is not lost", () => {
+    const symbols = "200011c0 B _end\n20008000 A __kernel_ram_end\n00007f90 A __kernel_ram_size\n";
+    expect(trace.ramEndOf(symbols)).toBe(0x20008000);
+    expect(trace.ramEndOf("20005000 D _estack\n")).toBe(0x20005000);
+    expect(trace.ramEndOf("08000000 T main\n")).toBeUndefined();
+    expect(trace.imageMemory(headers, 0x20001180)?.ram).toEqual({ start: 0x20000000, end: 0x20002000 });
+    expect(trace.imageMemory(headers, 0x20001180, 0x20008000)).toEqual({ flash: { start: 0x08000000, end: 0x08005000 }, ram: { start: 0x20000000, end: 0x20008000 } });
+    // An end below what the image already uses, or one far away, changes nothing.
+    expect(trace.imageMemory(headers, 0x20001180, 0x20001000)?.ram.end).toBe(0x20002000);
+    expect(trace.imageMemory(headers, 0x20001180, 0x40000000)?.ram.end).toBe(0x20002000);
+  });
+  it("does not report the processor's own system registers as findings, only as not checked", () => {
+    const report = { ran: true, events: [], truncated: false, written: {}, irqsEnabled: [], presetReady: [], unnamed: [{ address: 0xE0042004, op: "write" as const, pc: 0x8000100 }, { address: 0x40009000, op: "read" as const, pc: 0x8000200 }] };
+    const judged = judgeTrace(report as Parameters<typeof judgeTrace>[0], registers, []);
+    expect(judged.findings.join("\n")).toMatch(/0x40009000.*where the chip's SVD names no register/);
+    expect(judged.findings.join("\n")).not.toMatch(/0xE0042004/i);
+    expect(judged.notDecided.join("\n")).toMatch(/processor's own system registers[^]*0xE0042004/i);
+  });
+});

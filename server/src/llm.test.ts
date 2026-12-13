@@ -49,12 +49,18 @@ describe("the daily cap on paid model calls", () => {
     const relay = createServer((req, res) => void relayChat(req, res, "key"));
     await new Promise<void>((r) => relay.listen(0, "127.0.0.1", r));
     const url = `http://127.0.0.1:${(relay.address() as AddressInfo).port}/`;
-    const ask = (body: object) => fetch(url, { method: "POST", body: JSON.stringify({ messages: [{ role: "user", content: "hi" }], ...body }) }).then((r) => r.status);
+    const send = (body: object) => fetch(url, { method: "POST", body: JSON.stringify({ messages: [{ role: "user", content: "hi" }], ...body }) });
+    const ask = (body: object) => send(body).then((r) => r.status);
     try {
       const hidden = { model: "nonexistent/x:free", models: ["anthropic/claude-opus"] };
       expect(await ask(hidden)).toBe(200);
-      expect(await ask(hidden)).toBe(429);
-      expect(await ask({ model: "anthropic/claude-opus" })).toBe(429);
+      // Refused, and the reason names the paid fallback: "use free models" alone would puzzle someone who asked for one.
+      const refused = await send(hidden);
+      expect(refused.status).toBe(429);
+      expect(((await refused.json()) as { error: { message: string } }).error.message).toMatch(/asks for a free model, but names one that costs money among its fallbacks \(models\)/);
+      const paid = await send({ model: "anthropic/claude-opus" });
+      expect(paid.status).toBe(429);
+      expect(((await paid.json()) as { error: { message: string } }).error.message).not.toMatch(/fallbacks/);
       // Free models are not counted and not stopped.
       expect(await ask({ model: "nonexistent/x:free", models: ["meta/llama:free"] })).toBe(200);
       expect(seen).toHaveLength(2);

@@ -60,7 +60,7 @@ const onPath = (dir: string) => {
   if (existsSync(dir) && !(process.env.PATH ?? "").split(path.delimiter).includes(dir)) process.env.PATH = `${dir}${path.delimiter}${process.env.PATH ?? ""}`;
 };
 /** A program on the PATH; on Windows a program is a .exe. */
-const which = (cmd: string): string | undefined =>
+export const which = (cmd: string): string | undefined =>
   (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter).filter(Boolean).flatMap((d) => (process.platform === "win32" ? [`${path.join(d, cmd)}.exe`, path.join(d, cmd)] : [path.join(d, cmd)])).find((f) => existsSync(f));
 
 /**
@@ -545,14 +545,23 @@ export function boardFilesChanged(dir: string, board: string, buildDir = path.jo
   const kept = (name: string) => (new RegExp(`^${name}:[A-Z]+=(.*)$`, "m").exec(cache)?.[1] ?? "").split(/[;\s]+/).filter(Boolean).map((f) => path.resolve(dir, f));
   const listed = new Set([...kept("DTC_OVERLAY_FILE"), ...kept("CONF_FILE")]);
   if ([...listed].some((f) => !existsSync(f))) return true;
-  // The board's own files are named after it (boards/<board>_<qualifiers>.overlay or .conf); a file for another
-  // board (the simulated one's) is not this build's. Without one in boards/, Zephyr takes <board>.overlay or app.overlay.
-  const name = board.trim().split(/[@/]/)[0]!;
+  // The board's own files are named after it; a file for another board (the simulated one's) is not this build's.
+  // A board with qualifiers has exact names in Zephyr 4.1: the board and its qualifiers joined with _
+  // (native_sim_native_64, nrf5340dk_nrf5340_cpuapp), or the same without the SoC (native_sim_64), either followed
+  // by a revision. So native_sim.overlay is not read for native_sim/native/64, and counting it would set the
+  // folder up afresh on every build. A board given without qualifiers has a default SoC this module does not know,
+  // so any boards/<board>_*.overlay or .conf counts. Without one in boards/, Zephyr takes <board>.overlay or app.overlay.
+  const target = board.trim().replace(/^native_(sim|posix)(\/native)?$/, "native_$1/native/64"); // as planBuild builds it
+  const [named, ...rest] = target.split("/");
+  const name = named!.split("@")[0]!;
+  const qualifiers = rest.map((q) => q.split("@")[0]!).filter(Boolean);
+  const names = qualifiers.length ? [...new Set([[name, ...qualifiers].join("_"), [name, ...qualifiers.slice(1)].join("_")])] : [name];
+  const isOwn = (base: string) => names.some((n) => base === n || base.startsWith(`${n}_`));
   const own = [
-    ...list(path.join(dir, "boards")).filter((f) => /\.(overlay|conf)$/.test(f) && (f === `${name}.overlay` || f === `${name}.conf` || f.startsWith(`${name}_`))).map((f) => path.join(dir, "boards", f)),
+    ...list(path.join(dir, "boards")).filter((f) => /\.(overlay|conf)$/.test(f) && isOwn(f.replace(/\.(overlay|conf)$/, ""))).map((f) => path.join(dir, "boards", f)),
     ...list(path.join(dir, "socs")).filter((f) => /\.(overlay|conf)$/.test(f)).map((f) => path.join(dir, "socs", f)),
   ];
-  const overlays = own.some((f) => f.endsWith(".overlay")) ? [] : [`${name}.overlay`, "app.overlay"].map((f) => path.join(dir, f)).filter((f) => existsSync(f)).slice(0, 1);
+  const overlays = own.some((f) => f.endsWith(".overlay")) ? [] : [...names.map((n) => `${n}.overlay`), "app.overlay"].map((f) => path.join(dir, f)).filter((f) => existsSync(f)).slice(0, 1);
   return [...own, ...overlays].some((f) => !listed.has(path.resolve(f)));
 }
 

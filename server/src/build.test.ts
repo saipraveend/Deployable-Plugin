@@ -249,6 +249,32 @@ describe("the steps of a build", () => {
     expect((planBuild("build", { system: "zephyr", board: "nucleo_g431rb", pristine: true })[0] as { args: string[] }).args.slice(0, 3)).toEqual(["build", "-p", "always"]);
     expect((planBuild("build", { system: "zephyr", board: "nucleo_g431rb" })[0] as { args: string[] }).args.slice(0, 3)).toEqual(["build", "-p", "auto"]);
   });
+  it("count only the files Zephyr reads for a board with qualifiers, so the simulated board is not set up afresh on every run", () => {
+    // Zephyr 4.1 reads boards/native_sim_native_64.* and native_sim_64.* for native_sim/native/64, never native_sim.*.
+    const dir = tmp("project");
+    mkdirSync(path.join(dir, "build"));
+    mkdirSync(path.join(dir, "boards"));
+    writeFileSync(path.join(dir, "prj.conf"), "CONFIG_GPIO=y\n");
+    const cache = (files: string[]) => writeFileSync(path.join(dir, "build", "CMakeCache.txt"), `CONF_FILE:STRING=${[path.join(dir, "prj.conf"), ...files.filter((f) => f.endsWith(".conf"))].join(";")}\nDTC_OVERLAY_FILE:STRING=${files.filter((f) => f.endsWith(".overlay")).join(";")}\n`);
+    cache([]);
+    for (const f of ["native_sim.overlay", "native_sim.conf", "native_sim_native.conf"]) writeFileSync(path.join(dir, "boards", f), "\n");
+    for (const b of ["native_sim", "native_sim/native", "native_sim/native/64"]) expect(boardFilesChanged(dir, b), b).toBe(false);
+    const full = path.join(dir, "boards", "native_sim_native_64.overlay"), short = path.join(dir, "boards", "native_sim_64.conf");
+    writeFileSync(full, "/ { };\n");
+    expect(boardFilesChanged(dir, "native_sim/native/64")).toBe(true);
+    expect(boardFilesChanged(dir, "native_sim")).toBe(true);
+    cache([full]);
+    expect(boardFilesChanged(dir, "native_sim/native/64")).toBe(false);
+    writeFileSync(short, "CONFIG_ASSERT=y\n");
+    expect(boardFilesChanged(dir, "native_sim/native/64")).toBe(true);
+    cache([full, short]);
+    expect(boardFilesChanged(dir, "native_sim/native/64")).toBe(false);
+    // Another board with qualifiers: its full name, and its name without the SoC, followed by a revision.
+    writeFileSync(path.join(dir, "boards", "nrf5340dk_nrf5340.overlay"), "/ { };\n");
+    expect(boardFilesChanged(dir, "nrf5340dk/nrf5340/cpuapp")).toBe(false);
+    writeFileSync(path.join(dir, "boards", "nrf5340dk_cpuapp_0_14_0.overlay"), "/ { };\n");
+    expect(boardFilesChanged(dir, "nrf5340dk/nrf5340/cpuapp")).toBe(true);
+  });
   it("flash with the runner and probe asked for", () => {
     expect(planFlash({ system: "zephyr", runner: "openocd", probeId: "066DFF485550755187121722" })[0]).toMatchObject({ args: ["flash", "-d", "build", "-r", "openocd", "--dev-id", "066DFF485550755187121722"] });
     expect(() => planFlash({ system: "zephyr", runner: "--evil" })).toThrow(/Invalid runner/);

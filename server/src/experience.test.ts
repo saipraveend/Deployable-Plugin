@@ -5,7 +5,7 @@ import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { experienceStats, lessonScope, lessonsFor, noteLessonsShown, readLessons, recordRun, scoreShownLessons, withFileLock, type RunRecord } from "./experience.js";
 import { findExamples, recordExamples } from "./examples.js";
 import { readGraph, recordInGraph, tagLessons } from "./graph.js";
@@ -109,6 +109,96 @@ describe("lessons kept by several processes at once", () => {
     await pending;
     expect((await readLessons(root)).length).toBe(3);
   });
+
+  it("says so at once, instead of trying again for ever, when a stopped process's lock cannot be removed", async () => {
+    const root = await fresh();
+    // The lock's name fits in a folder entry, the name it is moved aside to does not: the move fails as it would on a
+    // read-only disk or in another user's folder.
+    const file = path.join(root, "x".repeat(240));
+    await writeFile(`${file}.lock`, `4242\nsome-other-host\n${Date.now() - 60_000}\nabc`);
+    const old = new Date(Date.now() - 60_000);
+    await utimes(`${file}.lock`, old, old);
+    const t = Date.now();
+    await expect(withFileLock(file, async () => "ran")).rejects.toThrow(/was left by a process that has stopped, and it cannot be removed \(ENAMETOOLONG\)/);
+    expect(Date.now() - t).toBeLessThan(2000);
+    // Left as it was, for the person to delete.
+    expect(await readFile(`${file}.lock`, "utf8")).toContain("some-other-host");
+  });
+
+  it("on Windows, lets go of its lock and replaces the file though another program holds them for a moment", async () => {
+    const root = await fresh();
+    const file = path.join(root, "lessons.json");
+    // A virus scanner or a file sync has the lock and the new file open as they are moved: refused twice each, then let be.
+    const fsp = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const refused: string[] = [];
+    vi.doMock("node:fs/promises", () => ({
+      ...fsp,
+      rename: async (from: string, to: string) => {
+        const kind = from.endsWith(".lock") ? "lock" : from.endsWith(".tmp") ? "tmp" : "";
+        if (kind && refused.filter((k) => k === kind).length < 2) {
+          refused.push(kind);
+          throw Object.assign(new Error(`EPERM: operation not permitted, rename '${from}'`), { code: "EPERM" });
+        }
+        return fsp.rename(from, to);
+      },
+      // And the lock, once moved aside, cannot be deleted yet.
+      rm: async (target: string, opts?: Parameters<typeof fsp.rm>[1]) => {
+        if (/\.lock\.\d+\.[0-9a-f]+$/.test(target)) throw Object.assign(new Error(`EPERM: operation not permitted, unlink '${target}'`), { code: "EPERM" });
+        return fsp.rm(target, opts);
+      },
+    }));
+    vi.resetModules();
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      const { withFileLock: locked, writeAtomic: write } = await import("./experience.js");
+      expect(await locked(file, async () => { await write(file, "[]"); return "done"; })).toBe("done");
+      expect(refused.sort()).toEqual(["lock", "lock", "tmp", "tmp"]);
+      expect(await readFile(file, "utf8")).toBe("[]");
+      expect(existsSync(`${file}.lock`)).toBe(false);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      vi.doUnmock("node:fs/promises");
+      vi.resetModules();
+    }
+  });
+
+  it("does not leave its lock behind when the disk refuses the lock file at close", async () => {
+    const root = await fresh();
+    const file = path.join(root, "lessons.json");
+    // A network disk over its quota takes the write and refuses it when the file is closed.
+    const fsp = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let refuse = true;
+    vi.doMock("node:fs/promises", () => ({
+      ...fsp,
+      open: async (...args: Parameters<typeof fsp.open>) => {
+        const fh = await fsp.open(...args);
+        if (refuse && String(args[0]).endsWith(".lock")) {
+          refuse = false;
+          const close = fh.close.bind(fh);
+          fh.close = async () => {
+            await close();
+            throw Object.assign(new Error("EDQUOT: disk quota exceeded, close"), { code: "EDQUOT" });
+          };
+        }
+        return fh;
+      },
+    }));
+    vi.resetModules();
+    try {
+      const { withFileLock: locked } = await import("./experience.js");
+      await expect(locked(file, async () => "ran")).rejects.toThrow(/EDQUOT/);
+      expect(refuse).toBe(false);
+      expect(existsSync(`${file}.lock`)).toBe(false);
+      // So the next change goes ahead at once, instead of waiting for the lock of a live process to grow old.
+      const t = Date.now();
+      expect(await locked(file, async () => "ran")).toBe("ran");
+      expect(Date.now() - t).toBeLessThan(1000);
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      vi.resetModules();
+    }
+  });
 });
 
 describe("damaged files cost only what is damaged", () => {
@@ -209,6 +299,26 @@ describe("the experience files stay bounded", () => {
     const r2 = await recordRun(root, run("b", [lesson(2)]));
     await tagLessons(root, r2.ids, "STM32G4", ["ADC"]);
     expect(Object.keys((await readGraph(root)).lessonTags)).toEqual(r2.ids);
+  });
+});
+
+describe("names given to the graph", () => {
+  it("keeps a family, peripheral or model named like a property of every object as an entry of its own", async () => {
+    const root = await fresh();
+    const every = Object.prototype as Record<string, unknown>;
+    try {
+      await recordInGraph(root, { scope: "b", family: "__proto__", kinds: ["shell"], failures: [], learned: [] });
+      await recordInGraph(root, { scope: "b", family: "constructor", kinds: ["ADC"], outcomes: [{ step: "code", model: "__proto__", reward: 1 }], failures: [], learned: [] });
+      // No object anywhere in the server gained a property.
+      expect([every.shell, every.ok, every.bad, every.at, (Object as unknown as Record<string, unknown>).ADC]).toEqual([undefined, undefined, undefined, undefined, undefined]);
+      const g = await readGraph(root);
+      expect(Object.getOwnPropertyDescriptor(g.uses, "__proto__")?.value).toEqual({ shell: 1 });
+      expect(Object.getOwnPropertyDescriptor(g.uses, "constructor")?.value).toEqual({ ADC: 1 });
+      expect(Object.getOwnPropertyDescriptor(g.models["code|constructor|ADC"], "__proto__")?.value).toMatchObject({ ok: 1, bad: 0 });
+    } finally {
+      for (const k of ["shell", "ok", "bad", "at"]) delete every[k];
+      delete (Object as unknown as Record<string, unknown>).ADC;
+    }
   });
 });
 

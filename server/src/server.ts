@@ -1,12 +1,12 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, findZephyr, renodeOnPath, toolchainProblem } from "./build.js";
+import { BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, findZephyr, renodeOnPath, toolchainProblem, which } from "./build.js";
 import { Devices, type DeviceFacts } from "./device.js";
 import { findExamples, recordExamples, scoreExamples } from "./examples.js";
 import { STEP_NAME, addRequirement, canvasState, fingerprint, linkEvidence, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeRequirement, replaceRequirements, sameRequest, writeReport, writeRequest, type Link } from "./canvas.js";
@@ -17,7 +17,7 @@ import { readRecording, recordingSignals } from "./recording.js";
 import { personsWords, unaskedKinds } from "./parts.js";
 import { boardAbout, buildSignature, firmwareFor, lessonOfBuild, noteBuildFailure, overlayFile, readTarget, traceText, writeTarget } from "./target.js";
 import { Engine, safeArg, type ActionResult } from "./engine.js";
-import { BOARD_PACKS } from "./packs.js";
+import { BOARD_PACKS, otherStarterFiles, starterList, starterReply } from "./packs.js";
 import { run } from "./exec.js";
 import type { Instrument } from "./scpi.js";
 import { listSerialPorts } from "./serial.js";
@@ -204,8 +204,10 @@ function reopenProject(opts: BridgeOptions, store: WorkspaceStore): void {
   opts.defaultProject = name;
 }
 
-const LEAN_ORDER = ["plan", "verify", "result_page", "requirement_witness", "recording", "requirement_link", "device_facts", "device_registers", "device_settings_check", "trace", "starter", "build", "simulate", "flash", "serial_capture"];
+const LEAN_ORDER = ["plan", "verify", "result_page", "requirement_witness", "recording", "requirement_link", "device_facts", "device_registers", "device_settings_check", "device_errata", "knowledge_search", "trace", "starter", "build", "simulate", "flash", "serial_capture"];
 const LEAN_TOOLS = new Set(LEAN_ORDER);
+/** Offered in lean mode only where the bench has a chip maker's knowledge source: without one they could only say so. */
+const KNOWLEDGE_TOOLS = new Set(["device_errata", "knowledge_search"]);
 const LEAN_INSTRUCTIONS = "Deployable builds and runs firmware and decides what passed. For a firmware request follow the firmware skill: plan, write the code, verify. Never call a simulated run a run on hardware.";
 
 const INSTRUCTIONS = `Deployable gives you an embedded bench and a canvas for proving firmware works.
@@ -238,7 +240,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
   // order. They are registered once every definition is known, at the end of this function.
   const deferred: unknown[][] = [];
   const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
-  if (opts.lean) (server as unknown as { registerTool: (...args: unknown[]) => unknown }).registerTool = (...args) => { if (LEAN_TOOLS.has(args[0] as string)) deferred.push(args); return undefined; };
+  const knows = Boolean(opts.knowledge?.list().length);
+  if (opts.lean) (server as unknown as { registerTool: (...args: unknown[]) => unknown }).registerTool = (...args) => { const n = args[0] as string; if (LEAN_TOOLS.has(n) && (knows || !KNOWLEDGE_TOOLS.has(n))) deferred.push(args); return undefined; };
   const engine = new Engine(opts);
   // A session resumed after the bench restarted still works on the folder its plan opened.
   if (opts.connector) reopenProject(opts, store);
@@ -330,7 +333,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const said = personsWords(record);
         for (const r of reqs) {
           const added = unaskedKinds(`${r.title} ${r.statement}`, said);
-          if (added.length) lines.push(`- ${r.id} (${r.title}) speaks of ${added.join(" and ")}, and neither the request nor an answer mentions one. Ask the person whether they want it, and pass their answer; otherwise remove it.`);
+          if (added.length) lines.push(`- ${r.id} (${r.title}) speaks of ${added.join(" and ")}, which neither the request nor an answer asks for. If the person turned it down, remove it; otherwise ask them whether they want it, and pass their answer.`);
         }
         if (!lines.length) {
           await writeFile(checkedFile(dir), JSON.stringify({ key: await checkKey(dir), at: new Date().toISOString() }) + "\n");
@@ -501,7 +504,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         project,
         system,
         action: z.enum(["build", "test", "clean"]).optional().describe("Defaults to build"),
-        board: z.string().optional().describe("Zephyr board or ESP-IDF target"),
+        board: z.string().optional().describe("Zephyr board or ESP-IDF target; the board the plan named when omitted"),
         environment: z.string().optional().describe("PlatformIO environment name"),
       },
       annotations: FETCHES,
@@ -509,7 +512,9 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     ({ project, system, action, board, environment }, extra) =>
       guard(() => store.exclusive(resolve(project), async () => {
         const dir = await dirOf(project);
-        return fromAction(await engine.build(dir, { system, action, board, environment }, { signal: extra.signal, onOutput: progressOf(extra as Extra) }));
+        // The board the plan named is the one built for unless another is given.
+        const forBoard = board ?? (await readTarget(dir)).board;
+        return fromAction(await engine.build(dir, { system, action, ...(forBoard ? { board: forBoard } : {}), environment }, { signal: extra.signal, onOutput: progressOf(extra as Extra) }));
       })),
   );
 
@@ -1125,14 +1130,18 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
   if (opts.connector) server.registerTool(
     "starter",
     {
-      description: "Starter code Deployable has checked for a board: start-up, clock, console and LED set-up, with a build file. Without `board` it lists the boards there is starter code for and which emulator can run each. With `board` it writes the files into the project and says where the application goes and what the starter code already does. Use it for bare-metal projects (no operating system); the files it writes are fixed and are not to be edited.",
-      inputSchema: { project, board: z.string().max(60).optional().describe("Starter id from the list, e.g. stm32f405-baremetal"), overwrite: z.boolean().optional().describe("Replace files of the same name that hold something else. Only when the person agreed") },
+      description: "Starter code Deployable has checked for a board, of two kinds: bare-metal starter code (start-up, clock, 1 ms tick, console UART and LED, with a Makefile; no operating system) and Zephyr project files (CMakeLists.txt and prj.conf for one board, plus boards/<board>.conf where QEMU runs the board at another clock). Without `board` it lists both kinds and which emulator can run each. With `board` it writes the files into the project and says where the application goes, what the starter already does, and what this computer lacks to build it. The bare-metal files are fixed and are not to be edited.",
+      inputSchema: {
+        project,
+        board: z.string().max(60).optional().describe("Starter id from the list, e.g. stm32f405-baremetal"),
+        overwrite: z.boolean().optional().describe("Replace files of the same name that hold something else. Only when the person agreed"),
+        full: z.boolean().optional().describe("Also give the long brief: every function the starter code offers and how it sets the chip up"),
+      },
       annotations: ACT,
     },
-    ({ project, board, overwrite }) =>
+    ({ project, board, overwrite, full }) =>
       guard(async () => {
-        const emu = (p: (typeof BOARD_PACKS)[number]) => [p.emulators.qemu ? `QEMU machine ${p.emulators.qemu.machine}` : "", p.emulators.renode ? `Renode ${p.emulators.renode.platform} (UART ${p.emulators.renode.uart}${p.emulators.renode.tested ? "" : ", not confirmed by a run"})` : ""].filter(Boolean).join("; ") || "no emulator; real board only";
-        if (!board) return text(BOARD_PACKS.map((p) => `${p.id}: ${p.name}; build system ${p.buildSystem}${p.board ? `, board ${p.board}` : ""}; runs on: ${emu(p)}`).join("\n"));
+        if (!board) return text(starterList());
         const pack = BOARD_PACKS.find((p) => p.id === board);
         if (!pack) return text(`No starter code called "${board}". Call starter without a board for the list.`, true);
         const dir = await dirOf(project);
@@ -1149,7 +1158,9 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           await mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
           await writeFile(path.join(dir, rel), content);
         }
-        return text(`Wrote ${Object.keys(pack.files).length} files of starter code for ${pack.name}: ${Object.keys(pack.files).join(", ")}. Do not edit them.\n\nWrite the application in ${pack.entry}.\nBuild: system ${pack.buildSystem}${pack.board ? `, board ${pack.board}` : ""}.\nRuns on: ${emu(pack)}.${pack.reserved ? `\nPins already in use: ${Object.entries(pack.reserved).map(([k, v]) => `${k} (${v})`).join(", ")}.` : ""}\n\n${pack.brief}`);
+        // Files of the other kind of starter left in the folder (a prj.conf makes a bare-metal folder look like Zephyr's).
+        const leftover = otherStarterFiles(pack).filter((f) => existsSync(path.join(dir, f)));
+        return text(starterReply(pack, { installed: (c) => Boolean(which(c)), leftover, full: Boolean(full) }));
       }),
   );
 
@@ -1216,7 +1227,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           op: z.enum(["=", ">=", "<="]).optional().describe("Default =: within the tolerance"),
           tolerancePercent: z.number().min(0).max(50).optional().describe("Default 2. Counts are exact"),
           after: z.string().max(40).optional().describe("For delay_ms: the input whose change starts each measured delay, e.g. sw0"),
-          edge: z.enum(["press", "release", "any"]).optional().describe("For delay_ms from a button: time from each press (the default), each release, or any change of it"),
+          edge: z.enum(["press", "release", "any"]).optional().describe("For delay_ms: which changes of `after` start a delay. For a button: each press (the default), each release, or any change. For a recording's channel or another pin it must be given: press is each rise to 1, release each fall to 0"),
           pattern: z.array(z.number().min(0)).max(400).optional().describe("For pattern_ms: how long the pin holds each level in turn, in ms, starting when it first goes high: on, off, on, off… The run must follow it, repeated expect times; a sequence played once (expect 1) may have an odd number of steps and end at rest"),
         })).max(30).optional(),
   };
@@ -1282,6 +1293,9 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           // Which lessons were shown, so a board build that fails the same way again counts against them.
           await noteLessonsShown(dir, lessonScope(target.board), lessons.map((l) => l.id)).catch(() => undefined);
           if (lessons.length) about += `\n\nEARLIER ON THIS BOARD (this computer's record of build fixes that worked; use what applies to this request and nothing else):\n${lessons.map((l) => `- ${l.text}`).join("\n")}`;
+        } else {
+          // No board: no lessons were shown, so a later build for one given straight to verify debits none of an older plan's.
+          await noteLessonsShown(dir, "", []).catch(() => undefined);
         }
         // When the request itself changed, a result of the old one says nothing of the new: the same words of a
         // requirement may now ask for another figure. Results are kept only for a list re-planned on the same request.

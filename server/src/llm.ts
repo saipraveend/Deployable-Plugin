@@ -124,8 +124,9 @@ export const relayBusyMessage = (perMinute: number, waitS: number) =>
   `This bench relays at most ${perMinute} model requests a minute for everyone using it (a brake against a runaway loop), and that many were made in the last minute. It is free again in ${waitS} s; the studio waits and asks again by itself. The bench's owner can raise the number with BENCH_RELAY_PER_MINUTE.`;
 export const relayTooLargeMessage = (maxBytes: number) =>
   `This request to the model is larger than the ${maxBytes / 1048576} MB this bench relays (the whole conversation and the project are sent each time). Start a new project, or remove large files from this one; the bench's owner can raise the size with BENCH_RELAY_MAX_MB.`;
-export const paidCapMessage = (perDay: number) =>
-  `This bench's owner allows ${perDay} calls a day to models that cost money, and today's are used up. The count starts again at 00:00 UTC. Until then, wait or use free models; the owner can raise the number with BENCH_PAID_DAILY_CALLS in the bench's .env.`;
+/** `fallback`: the request asked for a free model, and only a paid one among its fallbacks made it a paid call. */
+export const paidCapMessage = (perDay: number, fallback = false) =>
+  `This bench's owner allows ${perDay} calls a day to models that cost money, and today's are used up. The count starts again at 00:00 UTC. Until then, wait or use free models${fallback ? " only: this request asks for a free model, but names one that costs money among its fallbacks (models), which makes it a paid call, so leave that one out" : ""}; the owner can raise the number with BENCH_PAID_DAILY_CALLS in the bench's .env.`;
 
 export async function relayChat(req: IncomingMessage, res: ServerResponse, key: string, studio?: string): Promise<void> {
   const fail = (status: number, message: string) => {
@@ -156,7 +157,7 @@ export async function relayChat(req: IncomingMessage, res: ServerResponse, key: 
   }
   const checked = forwardable(body);
   if (!checked.body) return fail(403, checked.error ?? "Not allowed.");
-  if (usesPaidModel(checked.body) && !paidCallAllowed()) return fail(429, paidCapMessage(paidDailyCalls()));
+  if (usesPaidModel(checked.body) && !paidCallAllowed()) return fail(429, paidCapMessage(paidDailyCalls(), isFreeModel(checked.body.model)));
   body = checked.body;
 
   const abort = new AbortController();

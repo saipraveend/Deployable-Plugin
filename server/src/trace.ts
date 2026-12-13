@@ -440,8 +440,24 @@ const down = (n: number, to: number) => Math.floor(n / to) * to;
 const loadSegments = (programHeaders: string) => [...programHeaders.matchAll(/^\s*LOAD\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)\s+([RWE ]+?)\s+0x/gim)]
   .map((m) => ({ vaddr: Number(m[1]), paddr: Number(m[2]), filesz: Number(m[3]), memsz: Number(m[4]), flags: m[5]!.replace(/\s/g, "") }));
 
-/** Reads `readelf -lW` output and the image's initial stack pointer. Undefined when the image has no loadable part. */
-export function imageMemory(programHeaders: string, initialSp: number): ImageMemory | undefined {
+/**
+ * Where the image's linker script says RAM ends, from `nm` output: Zephyr's __kernel_ram_end, or the _estack,
+ * __StackTop or _eram of vendor and CMSIS linker scripts. Zephyr's C library hands the RAM above the image (up to
+ * there) to malloc, and the initial stack pointer is only the top of the interrupt stack.
+ */
+export function ramEndOf(symbols: string): number | undefined {
+  for (const name of ["__kernel_ram_end", "_estack", "__StackTop", "_eram"]) {
+    const m = new RegExp(`^([0-9a-fA-F]+)\\s+\\w\\s+${name}$`, "m").exec(symbols);
+    if (m) return Number.parseInt(m[1]!, 16);
+  }
+  return undefined;
+}
+
+/**
+ * Reads `readelf -lW` output, the image's initial stack pointer and, where the linker script says it (ramEndOf),
+ * where RAM ends. Undefined when the image has no loadable part.
+ */
+export function imageMemory(programHeaders: string, initialSp: number, ramEnd?: number): ImageMemory | undefined {
   const loads = loadSegments(programHeaders);
   const stored = loads.filter((l) => l.filesz > 0);
   if (!stored.length) return undefined;
@@ -451,6 +467,9 @@ export function imageMemory(programHeaders: string, initialSp: number): ImageMem
   const top = up(initialSp, 0x1000);
   const lowest = writable.length ? Math.min(...writable.map((l) => l.vaddr)) : top - 0x10000;
   const ram = { start: down(Math.min(lowest, top - 0x1000), 0x10000), end: Math.max(top, up(Math.max(0, ...writable.map((l) => l.vaddr + l.memsz)), 0x1000)) };
+  // RAM the image does not load but uses (a heap up to the end of RAM): unmapped, its writes would be lost and its
+  // reads give 0, and the firmware traced would not be the firmware built.
+  if (ramEnd !== undefined && ramEnd > ram.end && ramEnd - ram.start <= 0x1000_0000) ram.end = up(ramEnd, 0x1000);
   if (!(ram.end > ram.start) || ram.end - ram.start > 0x1000_0000) return undefined;
   return { flash, ram };
 }
@@ -662,7 +681,8 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = { run
     if (copied.exitCode !== 0) return none("the firmware image could not be read");
     const first = await readFile(bin);
     if (first.length < 8) return none("the firmware image is empty");
-    const memory = imageMemory(headers.output, first.readUInt32LE(0));
+    const nm = await tools.run("arm-none-eabi-nm", [req.firmware], { timeoutMs: 30_000, keepBytes: 16 * 1024 * 1024 });
+    const memory = imageMemory(headers.output, first.readUInt32LE(0), nm.exitCode === 0 ? ramEndOf(nm.output) : undefined);
     if (!memory) return none("the firmware image's memory layout could not be worked out");
     const stimuli = (req.stimuli ?? []).slice(0, MAX_STIMULI);
     // With stimuli: a stretch before each, and one after the last as long as the longest of those.
@@ -915,7 +935,12 @@ export function judgeTrace(report: TraceReport, registers: TraceRegister[], gate
   }
   if (report.truncated) notDecided.push("The trace was cut short (the firmware made more register accesses than are kept, as a loop that polls a register does): what it did after that point was not checked.");
 
-  for (const u of report.unnamed.slice(0, 10)) findings.push(`The firmware ${u.op === "read" ? "reads" : "writes"} ${hex(u.address)} ${at(u.pc)}, where the chip's SVD names no register.`);
+  // The processor's own system registers (debug, trace, the system control block beyond the NVIC) are often left out
+  // of a chip's SVD: an access there is not a finding, only something the trace did not check.
+  const isSystem = (a: number) => a >= 0xE000_0000 && a < 0xE010_0000;
+  for (const u of report.unnamed.filter((x) => !isSystem(x.address)).slice(0, 10)) findings.push(`The firmware ${u.op === "read" ? "reads" : "writes"} ${hex(u.address)} ${at(u.pc)}, where the chip's SVD names no register.`);
+  const system = report.unnamed.filter((x) => isSystem(x.address));
+  if (system.length) notDecided.push(`The firmware also uses the processor's own system registers, which the chip's SVD does not describe, so they were not checked: ${[...new Set(system.map((u) => `${hex(u.address)} ${at(u.pc)}`))].slice(0, 4).join("; ")}.`);
 
   // Bits outside every field, changed by a write; and writes to a register that can only be read.
   const current = new Map<string, number>();
@@ -967,7 +992,7 @@ export function settingRows(report: TraceReport, registers: TraceRegister[], lim
       const mask = ((1 << f.width) - 1) >>> 0;
       const value = (e.value >>> f.offset!) & mask, reset = (reg.reset >>> f.offset!) & mask;
       if (value === reset) return undefined;
-      const meaning = (f.values?.find((v) => v.value === value)?.description ?? "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+      const meaning = (f.values?.find((v) => v.value === value)?.description ?? ""); // already plain words: parseSvd decodes escapes
       return `${f.name} = ${value}${meaning ? ` (${meaning.slice(0, 80)})` : ""}`;
     }).filter((x): x is string => Boolean(x));
     const [peripheral, register] = [name.slice(0, name.indexOf(".")), name.slice(name.indexOf(".") + 1)];

@@ -34,6 +34,8 @@ const shown = (text: string) => JSON.stringify(text).slice(0, 200);
 export interface SimResult {
   ok: boolean;
   report: string;
+  /** Nothing was run (no emulator, a refused name, an image that cannot be read): not evidence about the code. */
+  notRun?: boolean;
 }
 
 const QEMU_MACHINE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -63,19 +65,19 @@ export function pickQemuMachine(requested: string, available: string[] | null): 
 }
 
 async function simulateQemu(input: SimRequest): Promise<SimResult> {
-  if (!QEMU_MACHINE.test(input.machine)) return { ok: false, report: `Invalid QEMU machine name: ${input.machine}` };
+  if (!QEMU_MACHINE.test(input.machine)) return { ok: false, report: `Invalid QEMU machine name: ${input.machine}`, notRun: true };
   const names = (await qemuMachines())?.map((line) => line.split(/\s+/)[0]!) ?? null;
   const choice = pickQemuMachine(input.machine, names);
   const req = { ...input, machine: choice.machine };
   // No semihosting: it would let firmware open files on this machine. The first UART goes to stdout;
   // guest errors (bad memory accesses) go to stderr, which often explains why firmware misbehaves.
   const args = ["-M", req.machine, "-kernel", req.firmware, "-nographic", "-monitor", "none", "-serial", "stdio", "-no-reboot", "-d", "guest_errors"];
-  if (req.send !== undefined && !SENDABLE.test(req.send)) return { ok: false, report: "The text to send must be 1 to 400 printable characters (with tabs and line ends)." };
+  if (req.send !== undefined && !SENDABLE.test(req.send)) return { ok: false, report: "The text to send must be 1 to 400 printable characters (with tabs and line ends).", notRun: true };
   const afterMs = Math.min(Math.max(req.sendAfterMs ?? 1000, 0), Math.max(0, req.seconds * 1000 - 500));
   const r = await run("qemu-system-arm", args, { timeoutMs: req.seconds * 1000, signal: req.signal, onOutput: req.onOutput, ...(req.send !== undefined ? { input: { text: req.send, afterMs } } : {}) });
   // Only the end of a long run's output is kept (a crash, which ends the printing, is in it); the report says so.
   const cut = r.truncated ? `[The firmware printed more than is kept; only the last part is shown and checked (${r.droppedBytes ?? 0} bytes before it were dropped).]` : "";
-  if (r.spawnError) return { ok: false, report: `Could not start qemu-system-arm: ${r.spawnError}\nInstall QEMU (system-arm) on the bridge machine to emulate.` };
+  if (r.spawnError) return { ok: false, report: `Could not start qemu-system-arm: ${r.spawnError}\nInstall QEMU (system-arm) on the bridge machine to emulate.`, notRun: true };
   // Separate what the firmware printed from the emulator's own remarks.
   const unmodelled = new Set<string>();
   let unmodelledCount = 0;
@@ -121,17 +123,17 @@ async function simulateQemu(input: SimRequest): Promise<SimResult> {
 async function simulateRenode(req: SimRequest): Promise<SimResult> {
   // This run reads the console from a file the emulator writes; nothing can be sent that way. Said, not skipped:
   // a run made without the input would look like a firmware that does not answer.
-  if (req.send !== undefined) return { ok: false, report: "This emulator run (Renode) cannot send to the console. Nothing was run." };
-  if (!RENODE_PLATFORM.test(req.machine) || req.machine.includes("..")) return { ok: false, report: `Invalid Renode platform: ${req.machine}. Expected a path like platforms/boards/stm32f4_discovery-kit.repl` };
+  if (req.send !== undefined) return { ok: false, report: "This emulator run (Renode) cannot send to the console. Nothing was run.", notRun: true };
+  if (!RENODE_PLATFORM.test(req.machine) || req.machine.includes("..")) return { ok: false, report: `Invalid Renode platform: ${req.machine}. Expected a path like platforms/boards/stm32f4_discovery-kit.repl`, notRun: true };
   const uart = req.uart ?? "sysbus.usart2";
-  if (!RENODE_UART.test(uart)) return { ok: false, report: `Invalid Renode UART: ${uart}. Expected something like sysbus.usart2` };
+  if (!RENODE_UART.test(uart)) return { ok: false, report: `Invalid Renode UART: ${uart}. Expected something like sysbus.usart2`, notRun: true };
   const dir = await mkdtemp(path.join(os.tmpdir(), "deployable-renode-"));
   const log = path.join(dir, "uart.log");
   const script = path.join(dir, "run.resc");
   // Renode's script cannot name a path with a space in it, quoted or not: the image is copied into this folder first.
   const image = path.join(dir, `firmware${path.extname(req.firmware) || ".elf"}`);
   try {
-    try { await copyFile(req.firmware, image); } catch (err) { return { ok: false, report: `Could not read the firmware file ${path.basename(req.firmware)}: ${(err as Error).message}. Nothing was run.` }; }
+    try { await copyFile(req.firmware, image); } catch (err) { return { ok: false, report: `Could not read the firmware file ${path.basename(req.firmware)}: ${(err as Error).message}. Nothing was run.`, notRun: true }; }
     await writeFile(
       script,
       [
@@ -146,7 +148,7 @@ async function simulateRenode(req: SimRequest): Promise<SimResult> {
     );
     // RunFor counts virtual seconds; allow generous wall-clock time for slow hosts.
     const r = await run("renode", ["--disable-xwt", "--console", "--plain", script], { timeoutMs: req.seconds * 1000 * 6 + 60_000, signal: req.signal });
-    if (r.spawnError) return { ok: false, report: `Could not start renode: ${r.spawnError}\nInstall Renode on the bridge machine to emulate with it.` };
+    if (r.spawnError) return { ok: false, report: `Could not start renode: ${r.spawnError}\nInstall Renode on the bridge machine to emulate with it.`, notRun: true };
     let uartText = "";
     let captured = true;
     try { uartText = (await readFile(log, "utf8")).trim(); } catch { captured = false; }

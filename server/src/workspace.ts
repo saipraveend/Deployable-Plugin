@@ -6,6 +6,8 @@ const MAX_FILES = 2000;
 const MAX_TOTAL_BYTES = 50 * 1024 * 1024;
 const ARTIFACT_EXT = new Set([".elf", ".bin", ".hex", ".uf2", ".axf", ".s19"]);
 const SKIP_DIRS = new Set(["node_modules", ".git", ".deployable", "CMakeFiles", "deps", "incremental", ".fingerprint"]);
+/** Zephyr's intermediate images (zephyr_pre0.elf, zephyr_pre1.elf): steps of the link, never what goes on a board. */
+const INTERMEDIATE = /^zephyr_pre\d+\.elf$/;
 
 export class WorkspaceStore {
   /**
@@ -163,7 +165,7 @@ export async function artifactsIn(dir: string): Promise<{ path: string; bytes: n
       const full = path.join(d, e.name);
       if (e.isDirectory()) {
         if (!SKIP_DIRS.has(e.name)) await walk(full, depth + 1);
-      } else if (ARTIFACT_EXT.has(path.extname(e.name).toLowerCase())) {
+      } else if (ARTIFACT_EXT.has(path.extname(e.name).toLowerCase()) && !INTERMEDIATE.test(e.name)) {
         const s = await stat(full);
         found.push({ path: path.relative(dir, full), bytes: s.size, mtime: s.mtimeMs });
       }

@@ -1,3 +1,4 @@
+import { readdirSync } from "node:fs";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -229,6 +230,13 @@ describe("the recorder", () => {
     expect(run.inputs).toEqual([{ name: "sw0", ms: 0, level: 0 }]);
     expect(run.lines).toEqual([{ ms: 100, text: "on" }]);
   });
+  it("takes a line the program printed as a printed line, even one that reads like the recorder's", () => {
+    // The program wrote "@pin …" with printk (stamped by the recorder) and to stderr (past it): neither is a pin change.
+    const run = parseRun("@pin gpio_emul 0 100000 1\n@t 7000 @pin gpio_emul 0 7000 1\n@t 8000 @full\n", board, 1, "@pin gpio_emul 0 5000 0\n@in gpio_emul 8 6000 0 1\n");
+    expect(run.pins).toEqual([{ name: "led0", ms: 100, level: 1 }]);
+    expect(run.inputs).toEqual([]);
+    expect(run.lines).toEqual([{ ms: 7, text: "@pin gpio_emul 0 7000 1" }, { ms: 8, text: "@full" }, { text: "@pin gpio_emul 0 5000 0" }, { text: "@in gpio_emul 8 6000 0 1" }]);
+  });
   it("is kept where Zephyr's build can read its paths: never in a folder whose path has a space", async () => {
     const base = await mkdtemp(path.join(os.tmpdir(), "probe-"));
     const plain = path.join(base, "fw");
@@ -351,6 +359,48 @@ int main(void)
       expect(r.report).toContain("A run that ended early is not judged.");
       expect(r.report).toContain("Zephyr does not apply boards/native_sim.overlay to the simulated board (native_sim/native/64); it reads boards/native_sim_native_64.overlay.");
       expect(r.report).toContain("INPUT sw0 pressed (active) at 0 ms (the program had not set this pin up as an input yet: it reads this level once it does)");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 600_000);
+
+  it("reads a board overlay or settings file added after the first simulated build, and takes no pin change from what the program prints", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "signals-"));
+    await mkdir(path.join(dir, "src"), { recursive: true });
+    await writeFile(path.join(dir, "CMakeLists.txt"), "cmake_minimum_required(VERSION 3.20.0)\nfind_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})\nproject(t)\ntarget_sources(app PRIVATE src/main.c)\n");
+    await writeFile(path.join(dir, "prj.conf"), "CONFIG_GPIO=y\n");
+    await writeFile(path.join(dir, "src", "main.c"), `#include <zephyr/kernel.h>
+#include <zephyr/drivers/gpio.h>
+#include <stdio.h>
+static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
+int main(void)
+{
+	printk("assert %d user %d\\n", IS_ENABLED(CONFIG_ASSERT), DT_PROP_OR(DT_PATH(zephyr_user), deployable_test, 0));
+	printk("@pin gpio_emul 0 7000 1\\n");
+	fprintf(stderr, "@pin gpio_emul 0 5000 1\\n");
+	gpio_pin_configure_dt(&led, GPIO_OUTPUT_INACTIVE);
+	for (;;) { gpio_pin_toggle_dt(&led); k_msleep(100); }
+	return 0;
+}
+`);
+    try {
+      const before = await runSignals(dir, { seconds: 0.5 });
+      expect(before.ok).toBe(true);
+      expect(before.run!.lines.map((l) => l.text)).toContain("assert 0 user 0");
+      // From the finding: Zephyr keeps the list of these files from the build folder's first set-up, so a later
+      // "-p auto" build never read them, and the run was of the program as it was before.
+      await mkdir(path.join(dir, "boards"));
+      await writeFile(path.join(dir, "boards", "native_sim_native_64.conf"), "CONFIG_ASSERT=y\n");
+      await writeFile(path.join(dir, "boards", "native_sim_native_64.overlay"), "/ { zephyr,user { deployable-test = <42>; }; };\n");
+      const after = await runSignals(dir, { seconds: 0.5 });
+      expect(after.ok).toBe(true);
+      const run = after.run!;
+      expect(run.lines.map((l) => l.text)).toContain("assert 1 user 42");
+      expect(run.lines).toContainEqual({ ms: 0, text: "@pin gpio_emul 0 7000 1" });
+      expect(run.lines).toContainEqual({ text: "@pin gpio_emul 0 5000 1" });
+      expect(run.pins.map((p) => Number(p.ms.toFixed(1)))).toEqual([0, 100.1, 200.2, 300.3, 400.4]);
+      // The recorder's two files are read and gone: a long run's would stay behind after every run.
+      expect(readdirSync(path.join(dir, ".deployable", "sim")).filter((f) => f === "events.txt" || f === "printed.txt")).toEqual([]);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

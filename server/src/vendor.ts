@@ -72,34 +72,108 @@ export function waitsFor(vendor: Pick<VendorMeanings, "delays"> | undefined, ins
   return (vendor?.delays ?? []).filter((d) => kinds.has(d.peripheral));
 }
 
+const IF_LEVELS = [["||"], ["&&"], ["|"], ["^"], ["&"], ["==", "!="], ["<", "<=", ">", ">="], ["<<", ">>"], ["+", "-"], ["*", "/", "%"]];
+
+/**
+ * The value of a #if condition, or undefined where it cannot be worked out: a name whose value is not known, or a
+ * form not read here. Read as C reads it, with what is known deciding what is not: "0 && (X > 1)" is 0, and
+ * "1 || X" is 1, whatever X is. No code is run: the condition is parsed, not evaluated as JavaScript.
+ */
+function ifValue(expr: string, value: (name: string) => number | undefined): number | undefined {
+  const tokens: string[] = [];
+  const lexer = /\s*(?:(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*|([A-Za-z_]\w*|&&|\|\||==|!=|<=|>=|<<|>>|[-+*/%<>&|^!~()]))/y;
+  let at = 0;
+  for (let m: RegExpExecArray | null; (lexer.lastIndex = at, m = lexer.exec(expr)); at = lexer.lastIndex) {
+    tokens.push(m[1] === undefined ? m[2]! : String(/^0[0-7]+$/.test(m[1]) ? parseInt(m[1], 8) : Number(m[1])));
+  }
+  if (expr.slice(at).trim() || !tokens.length) return undefined;
+  let i = 0;
+  const both = (a: number | undefined, b: number | undefined) => a !== undefined && b !== undefined;
+  const unary = (): number | undefined => {
+    const t = tokens[i++];
+    if (t === undefined) throw new Error("ends early");
+    if (t === "(") { const v = binary(0); if (tokens[i++] !== ")") throw new Error("no )"); return v; }
+    if (t === "!" || t === "~" || t === "-" || t === "+") {
+      const v = unary();
+      return v === undefined ? undefined : t === "!" ? Number(!v) : t === "~" ? ~v >>> 0 : t === "-" ? -v : v;
+    }
+    if (/^\d/.test(t)) return Number(t);
+    if (/^[A-Za-z_]/.test(t)) return value(t);
+    throw new Error(`unexpected ${t}`);
+  };
+  const apply = (op: string, a: number | undefined, b: number | undefined): number | undefined => {
+    if (op === "&&") return a === 0 || b === 0 ? 0 : both(a, b) ? 1 : undefined;
+    if (op === "||") return (a !== undefined && a !== 0) || (b !== undefined && b !== 0) ? 1 : both(a, b) ? 0 : undefined;
+    if (a === undefined || b === undefined) return undefined;
+    switch (op) {
+      case "|": return (a | b) >>> 0;
+      case "^": return (a ^ b) >>> 0;
+      case "&": return (a & b) >>> 0;
+      case "==": return Number(a === b);
+      case "!=": return Number(a !== b);
+      case "<": return Number(a < b);
+      case "<=": return Number(a <= b);
+      case ">": return Number(a > b);
+      case ">=": return Number(a >= b);
+      case "<<": return (a << b) >>> 0;
+      case ">>": return a >>> b;
+      case "+": return a + b;
+      case "-": return a - b;
+      case "*": return a * b;
+      case "/": return b ? Math.trunc(a / b) : undefined;
+      default: return b ? a % b : undefined;
+    }
+  };
+  const binary = (level: number): number | undefined => {
+    if (level === IF_LEVELS.length) return unary();
+    let a = binary(level + 1);
+    while (i < tokens.length && IF_LEVELS[level]!.includes(tokens[i]!)) { const op = tokens[i++]!; a = apply(op, a, binary(level + 1)); }
+    return a;
+  };
+  try {
+    const v = binary(0);
+    return i === tokens.length ? v : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The lines of a header that are compiled for this chip: #if, #ifdef, #ifndef, #elif, #else and #endif are followed,
  * with "defined" answered from the names known so far (the chip's own header first, then each #define met on the
- * way). ST's driver headers choose between variants of a peripheral this way (a DAC whose trigger field has three
- * bits or four), so reading every branch would give one chip another chip's values. A condition that cannot be
- * worked out keeps its lines.
+ * way), and other names given the values those #defines give them (RTC_TAMP_NB 3U). ST's driver headers choose
+ * between variants of a peripheral this way (a DAC whose trigger field has three bits or four), so reading every
+ * branch would give one chip another chip's values. A condition that cannot be worked out (a name whose value is not
+ * known here) keeps the lines of every branch it could choose: taking its first branch would drop the right one as
+ * often as not. `values` collects the #defines met (name to expression), and may be shared from header to header.
  */
-export function preprocess(text: string, known: Set<string>): string {
+export function preprocess(text: string, known: Set<string>, values: Map<string, string> = new Map()): string {
   const out: string[] = [];
-  // Per open #if: is this branch live, has any branch of it been live, was the enclosing code live.
+  // Per open #if: is this branch live, is a branch of it certainly the one compiled, was the enclosing code live.
   const stack: { live: boolean; taken: boolean; outer: boolean }[] = [];
   const live = () => stack.every((f) => f.live);
-  const truth = (expr: string): boolean => {
-    const e = expr.replace(/\/\*.*?\*\//g, " ").replace(/\/\/.*$/, "")
-      .replace(/\bdefined\s*\(\s*(\w+)\s*\)|\bdefined\s+(\w+)/g, (_m, a: string, b: string) => (known.has(a ?? b) ? "1" : "0"))
-      .replace(/\b(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*\b/g, "$1");
-    if (/[A-Za-z_]/.test(e.replace(/0[xX][0-9A-Fa-f]+/g, "0")) || !/^[\s0-9xXa-fA-F!&|()<>=+\-*]+$/.test(e)) return true;
-    try { return Boolean(Function(`"use strict"; return (${e});`)()); } catch { return true; }
+  // 1, 0, or undefined where it cannot be worked out.
+  const truth = (expr: string): number | undefined => {
+    const e = expr.replace(/\/\*.*?(?:\*\/|$)/g, " ").replace(/\/\/.*$/, "")
+      .replace(/\bdefined\s*\(\s*(\w+)\s*\)|\bdefined\s+(\w+)/g, (_m, a: string, b: string) => (known.has(a ?? b) ? "1" : "0"));
+    const evaluate = evaluator(values);
+    const v = ifValue(e, (name) => (known.has(name) ? evaluate(name) : undefined));
+    return v === undefined ? undefined : v ? 1 : 0;
   };
   for (const line of text.replace(/\\\r?\n/g, " ").split(/\r?\n/)) {
     const d = /^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)$/.exec(line);
     if (!d) {
       if (live()) {
         out.push(line);
-        const def = /^\s*#\s*define\s+([A-Za-z_]\w*)/.exec(line);
-        if (def) known.add(def[1]!);
+        const def = /^\s*#\s*define\s+([A-Za-z_]\w*)(?![\w(])[ \t]*(.*)$/.exec(line) ?? /^\s*#\s*define\s+([A-Za-z_]\w*)/.exec(line);
+        if (def) {
+          known.add(def[1]!);
+          // Object-like only; a function-like macro has no value of its own.
+          if (def[2] !== undefined) values.set(def[1]!, def[2].replace(/\/\*.*?(?:\*\/|$)/g, " ").replace(/\/\/.*$/, "").trim());
+          else values.delete(def[1]!);
+        }
         const undef = /^\s*#\s*undef\s+([A-Za-z_]\w*)/.exec(line);
-        if (undef) known.delete(undef[1]!);
+        if (undef) { known.delete(undef[1]!); values.delete(undef[1]!); }
       }
       continue;
     }
@@ -107,11 +181,11 @@ export function preprocess(text: string, known: Set<string>): string {
     if (kind === "if" || kind === "ifdef" || kind === "ifndef") {
       const outer = live();
       const name = /^\s*(\w+)/.exec(rest)?.[1] ?? "";
-      const yes = kind === "if" ? truth(rest) : kind === "ifdef" ? known.has(name) : !known.has(name);
-      stack.push({ live: outer && yes, taken: yes, outer });
+      const v = kind === "if" ? truth(rest) : Number(kind === "ifdef" ? known.has(name) : !known.has(name));
+      stack.push({ live: outer && v !== 0, taken: v === 1, outer });
     } else if (kind === "elif") {
       const f = stack[stack.length - 1];
-      if (f) { const yes = !f.taken && truth(rest); f.live = f.outer && yes; f.taken ||= yes; }
+      if (f) { const v = f.taken ? 0 : truth(rest); f.live = f.outer && v !== 0; f.taken ||= v === 1; }
     } else if (kind === "else") {
       const f = stack[stack.length - 1];
       if (f) { f.live = f.outer && !f.taken; f.taken = true; }
@@ -246,10 +320,12 @@ function llFunctions(text: string): LlFunction[] {
 
 /** Meanings from a chip's CMSIS device header and its family's LL headers. */
 export function vendorMeanings(cmsisHeaderText: string, llHeaderTexts: string[], predefined: string[] = []): VendorMeanings {
-  // Only what is compiled for this chip: the device header first, then each driver header with the names known by then.
+  // Only what is compiled for this chip: the device header first, then each driver header with the names, and the
+  // numbers, known by then.
   const known = new Set<string>(predefined);
-  const cmsisHeader = preprocess(cmsisHeaderText, known);
-  const llHeaders = llHeaderTexts.map((h) => preprocess(h, known));
+  const numbers = new Map<string, string>();
+  const cmsisHeader = preprocess(cmsisHeaderText, known, numbers);
+  const llHeaders = llHeaderTexts.map((h) => preprocess(h, known, numbers));
   const defines = parseDefines(cmsisHeader);
   const names = new Set(defines.keys());
   for (const h of llHeaders) for (const [k, v] of parseDefines(h)) if (!defines.has(k)) defines.set(k, v);

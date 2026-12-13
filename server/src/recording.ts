@@ -11,14 +11,15 @@ import type { PinEvent, SignalRun } from "./signals.js";
 const UNIT: Record<string, number> = { s: 1000, ms: 1, us: 1e-3, "µs": 1e-3, ns: 1e-6, ps: 1e-9, fs: 1e-12 };
 
 /**
- * The one-bit signals a VCD file declares: identifier code to name. A name declared in more than one scope (led in
- * top and in top.sub) is two signals, named by their scopes (top.led, top.sub.led).
+ * The one-bit signals a VCD file declares: identifier code to name. A name declared more than once is as many
+ * signals: in two scopes (led in top and in top.sub) named by their scopes (top.led, top.sub.led), and a bus written
+ * one bit at a time by its bits (bus[0], bus[1]).
  */
 function vcdVars(text: string): Map<string, string> {
   const end = text.indexOf("$enddefinitions");
   const words = (end < 0 ? text : text.slice(0, end)).split(/\s+/).filter(Boolean);
   const scope: string[] = [];
-  const vars: { id: string; name: string; path: string }[] = [];
+  const vars: { id: string; name: string; path: string; bit: string }[] = [];
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!;
     const close = words.indexOf("$end", i);
@@ -26,13 +27,20 @@ function vcdVars(text: string): Map<string, string> {
     else if (w === "$upscope") scope.pop();
     else if (w === "$var") {
       // $var wire 1 ! led [0] $end
-      const [, , size, id, name] = words.slice(i, close < 0 ? words.length : close);
-      if (size === "1" && id && name && !vars.some((v) => v.id === id)) vars.push({ id, name, path: [...scope, name].join(".") });
+      const [, , size, id, name, bit] = words.slice(i, close < 0 ? words.length : close);
+      if (size === "1" && id && name && !vars.some((v) => v.id === id)) vars.push({ id, name, path: [...scope, name].join("."), bit: bit?.startsWith("[") ? bit : "" });
       i = close < 0 ? words.length : close;
     } else if (w.startsWith("$") && w !== "$end") i = close < 0 ? words.length : close;
   }
-  const ids = (name: string) => vars.filter((v) => v.name === name).length;
-  return new Map(vars.map((v) => [v.id, ids(v.name) > 1 ? v.path : v.name]));
+  // Signals that share a name are told apart by the least that does it: their bits (a bus written one bit at a
+  // time: bus [0], bus [1]), else their scopes, else both.
+  const distinct = (xs: string[]) => new Set(xs).size === xs.length;
+  return new Map(vars.map((v): [string, string] => {
+    const same = vars.filter((w) => w.name === v.name);
+    if (same.length === 1) return [v.id, v.name];
+    if (distinct(same.map((w) => w.name + w.bit))) return [v.id, v.name + v.bit];
+    return [v.id, distinct(same.map((w) => w.path)) ? v.path : v.path + v.bit];
+  }));
 }
 
 /**
@@ -99,7 +107,10 @@ function csvShape(text: string): CsvShape {
   const h = rows.findIndex((r) => !numeric(r[0] ?? ""));
   const head = h < 0 ? undefined : rows[h]!;
   const data = h < 0 ? rows : rows.slice(h + 1);
-  const timeColumn = (head !== undefined && /time|^t$|^sec/i.test(head[0]!)) || msPerRow === undefined;
+  // A first column of nothing but 0 and 1 is a channel, not a time: with no heading that says time and no sample
+  // rate, such a file gives no times at all, and is not read as if it did.
+  const levelsOnly = data.length > 0 && data.every((r) => r[0] === "0" || r[0] === "1");
+  const timeColumn = (head !== undefined && /time|^t$|^sec/i.test(head[0]!)) || (msPerRow === undefined && !levelsOnly);
   const unit = head && timeColumn ? /\[\s*(s|ms|us|µs|ns|ps)\s*\]|\((s|ms|us|µs|ns|ps)\)/i.exec(head[0]!) : null;
   const msPerUnit = unit ? UNIT[(unit[1] ?? unit[2])!.toLowerCase().replace("µ", "u")] ?? 1000 : 1000;
   const width = Math.max(0, ...(head ? [head.length] : data.slice(0, 1).map((r) => r.length)));
@@ -126,7 +137,7 @@ export function parseCsv(text: string): SignalRun {
     });
   });
   // A recording by sample rate lasts to the end of its last sample.
-  if (!shape.timeColumn && shape.rows.length) end = shape.rows.length * shape.msPerRow!;
+  if (!shape.timeColumn && shape.rows.length && shape.msPerRow !== undefined) end = shape.rows.length * shape.msPerRow;
   return { seconds: end / 1000, pins, inputs: [], lines: [], names: shape.names };
 }
 

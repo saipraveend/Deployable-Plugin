@@ -104,3 +104,95 @@ describe("errata for the designed peripherals", () => {
     expect(peripheralsIn("How do I configure TIM15 and SPI2 and USART3?")).toEqual(["USART", "TIM", "SPI"]);
   });
 });
+
+import { findFetchTool, findTagsTool, fromEnv } from "./knowledge.js";
+
+describe("the tools a look-up calls", () => {
+  const text = (arg: string) => ({ properties: { [arg]: { type: "string" } }, required: [arg] });
+  it("are searches by a word of their name, never a tool that opens a document by its id or one that writes", () => {
+    const tools = findSearchTools([
+      { name: "search_docs", inputSchema: text("query") },
+      { name: "get_document", description: "Get a document found by a search.", inputSchema: text("id") },
+      { name: "create_task", description: "Create a task; ask an engineer.", inputSchema: text("title") },
+      { name: "submit_feedback", description: "Send feedback about a search answer.", inputSchema: text("text") },
+      { name: "find_by_id", inputSchema: text("document_id") },
+      { name: "searchExamples", inputSchema: text("q") },
+      { name: "kb_query", annotations: { readOnlyHint: false }, inputSchema: text("query") },
+      { name: "ask_question", annotations: { readOnlyHint: true }, inputSchema: text("question") },
+      { name: "get-library-docs", inputSchema: text("context7CompatibleLibraryID") },
+    ]);
+    expect(tools.map((t) => t.tool).sort()).toEqual(["ask_question", "searchExamples", "search_docs"]);
+  });
+  it("are never a tool that hands the question to people: an expert, the support team, a forum", () => {
+    const tools = findSearchTools([
+      { name: "ask_expert", description: "Post your question to an expert; an engineer answers by e-mail.", inputSchema: text("question") },
+      { name: "askCommunity", inputSchema: text("question") },
+      { name: "contact_support", inputSchema: text("query") },
+      { name: "escalate_query", inputSchema: text("query") },
+      { name: "search_support_articles", inputSchema: text("query") },
+      { name: "ask_docs", inputSchema: text("question") },
+    ]);
+    expect(tools.map((t) => t.tool).sort()).toEqual(["ask_docs", "search_support_articles"]);
+    // What the server says of a tool still decides: one it calls read-only only reads.
+    expect(findSearchTools([{ name: "ask_expert_system", annotations: { readOnlyHint: true }, inputSchema: text("question") }]).map((t) => t.tool)).toEqual(["ask_expert_system"]);
+  });
+  it("open documents with a tool that reads, not one that deletes or changes them", () => {
+    expect(findFetchTool([{ name: "delete_document", inputSchema: text("id") }, { name: "update_page", inputSchema: text("id") }, { name: "get_post", inputSchema: text("id") }])).toEqual({ tool: "get_post", idArg: "id" });
+    expect(findFetchTool([{ name: "remove_content", inputSchema: text("id") }, { name: "fetch_doc", annotations: { destructiveHint: true }, inputSchema: text("id") }])).toBeNull();
+    expect(findErrataTool([{ name: "submit_errata_report", inputSchema: text("part_number") }])).toBeNull();
+    expect(findTagsTool([{ name: "set_tags" }, { name: "list_tags" }])).toBe("list_tags");
+  });
+});
+
+describe("the peripherals a question is about", () => {
+  const chip = { peripherals: ["USART1", "USART2", "GPIOA", "GPIOB", "CAN1", "COMP1", "FLASH", "TIM2", "RCC"], clockController: "RCC" };
+  it("are not English words that happen to be peripheral names", () => {
+    expect(peripheralsIn("How do I compile a complete UART example?")).toEqual(["USART"]);
+    expect(peripheralsIn("How can I read the temperature sensor?")).toEqual([]);
+    expect(peripheralsIn("How do I flash the board and print over the serial port?")).toEqual(["USART"]);
+    expect(peripheralsIn("Is this state of the art?")).toEqual([]);
+    expect(peripheralsIn("Can you show how to blink an LED?", chip)).toEqual(["GPIO"]);
+    expect(peripheralsIn("Can you give a complete example of UART receive?", chip)).toEqual(["USART"]);
+  });
+  it("are still found where the question names them", () => {
+    expect(peripheralsIn("Configure CAN at 500 kbit/s, COMP2 and the comparator output")).toEqual(["FDCAN", "COMP"]);
+    expect(peripheralsIn("How many flash wait states at 170 MHz?")).toEqual(["FLASH"]);
+    expect(peripheralsIn("Set FLASH latency")).toEqual(["FLASH"]);
+    expect(peripheralsIn("Use can1 and the CAN filter", chip)).toEqual(["CAN"]);
+    expect(peripheralsIn("Erase a flash page", chip)).toEqual(["FLASH"]);
+  });
+  it("include the flash memory and the CAN bus as a question writes them in plain words", () => {
+    // How a question about keeping data in the chip asks it: the flash memory's errata are what it needs.
+    expect(peripheralsIn("How do I write data to flash memory?")).toEqual(["FLASH"]);
+    expect(peripheralsIn("Store the settings in flash")).toEqual(["FLASH"]);
+    expect(peripheralsIn("How do I write a value to the internal flash?", chip)).toEqual(["FLASH"]);
+    expect(peripheralsIn("How do I set up the can bus at 500 kbit/s?")).toEqual(["FDCAN"]);
+    expect(peripheralsIn("can fd bit timing")).toEqual(["FDCAN"]);
+    // Still not flashing a board, nor a bus fault asked about with "can".
+    expect(peripheralsIn("I want to flash the board with west")).toEqual([]);
+    expect(peripheralsIn("How can bus faults be caught?")).toEqual([]);
+  });
+});
+
+describe("a board's tags", () => {
+  it("include a short family tag that carries the maker's prefix, and the chip's own name", () => {
+    expect(tagsFor("nRF52840 nrf52840dk/nrf52840", ["nRF52", "nRF53", "nRF91"])).toEqual(["nRF52"]);
+    expect(tagsFor("LPC55S69 lpcxpresso55s69", ["LPC55", "LPC54"])).toEqual(["LPC55"]);
+    expect(tagsFor("ESP32 esp32_devkitc", ["ESP32", "ESP32-S3"])).toEqual(["ESP32"]);
+  });
+  it("not the maker's prefix alone", () => {
+    expect(tagsFor("ESP32C3 esp32c3_devkitm", ["ESP32", "ESP32-S3"])).toEqual([]);
+    expect(tagsFor("STM32G431RB stm32g4-nucleo-g431rb", ["STM32", "G4"])).toEqual(["G4"]);
+  });
+});
+
+describe("values of the knowledge file", () => {
+  it("take $NAME and ${NAME} from the bench's environment anywhere in them", () => {
+    const env = { A: "a", B: "b", TOKEN: "t" };
+    expect(fromEnv("Bearer $TOKEN", env)).toBe("Bearer t");
+    expect(fromEnv("$A-x ${B}y ${C:-c} $MISSING.", env)).toBe("a-x by c .");
+    expect(fromEnv("$A", env)).toBe("a");
+    expect(fromEnv("no dollars", env)).toBe("no dollars");
+    expect(fromEnv("pa$$word $$A $$$A", env)).toBe("pa$word $A $a");
+  });
+});

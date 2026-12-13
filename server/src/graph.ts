@@ -138,6 +138,15 @@ export function kindsIn(text: string): string[] {
   return [...kinds].sort();
 }
 
+/**
+ * A record's own entry under `key`, made when missing. Names come from callers (a family, a peripheral, a model id): one
+ * such as __proto__ or constructor gets an entry of its own, instead of reaching an object every other object inherits.
+ */
+function entry<T>(rec: Record<string, T>, key: string, make: () => T): T {
+  if (!Object.hasOwn(rec, key)) Object.defineProperty(rec, key, { value: make(), enumerable: true, writable: true, configurable: true });
+  return rec[key]!;
+}
+
 const contexts = (step: string, family: string, kinds: string[]) => [...kinds.map((k) => `${step}|${family}|${k}`), `${step}|${family}|*`, `${step}|*|*`];
 
 /** Adds one run to the graph. Runs are applied one at a time, so concurrent runs cannot lose updates. */
@@ -147,11 +156,14 @@ export function recordInGraph(root: string, r: GraphRecord): Promise<void> {
     const family = r.family ?? "unknown";
     const kinds = r.kinds?.length ? r.kinds : [];
     g.runs++;
-    for (const k of kinds) ((g.uses[family] ??= {})[k] = (g.uses[family]![k] ?? 0) + 1);
+    for (const k of kinds) {
+      const used = entry(g.uses, family, (): Record<string, number> => ({}));
+      used[k] = entry(used, k, () => 0) + 1;
+    }
     for (const o of r.outcomes ?? []) {
       const reward = Math.max(0, Math.min(1, o.reward));
       for (const c of contexts(o.step, family, kinds)) {
-        const arm = ((g.models[c] ??= {})[o.model] ??= { ok: 0, bad: 0, at: now });
+        const arm = entry(entry(g.models, c, (): Record<string, Arm> => ({})), o.model, () => ({ ok: 0, bad: 0, at: now }));
         arm.ok += reward;
         arm.bad += 1 - reward;
         arm.at = now;
@@ -235,7 +247,7 @@ export function rankModels(g: Graph, step: string, family: string, kinds: string
     let ok = 0;
     let bad = 0;
     for (const [c, w] of weights) {
-      const arm = g.models[c]?.[model];
+      const arm = g.models[c] && Object.hasOwn(g.models[c], model) ? g.models[c][model] : undefined;
       if (arm) {
         const f = w * fade(arm.at, now);
         ok += f * arm.ok;

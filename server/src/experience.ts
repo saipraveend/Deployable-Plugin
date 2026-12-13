@@ -108,20 +108,39 @@ async function stale(lock: string, held: string): Promise<boolean> {
   return age > LOCK_STALE_MS;
 }
 
+/** On Windows another program (a virus scanner, a file sync) can hold a file for a moment, so a refused move is tried again. */
+const passing = (err: NodeJS.ErrnoException) => process.platform === "win32" && ["EPERM", "EBUSY", "EACCES"].includes(err.code ?? "");
+
+/** A rename, tried again for about a second while it may be such a moment's hold. */
+async function move(from: string, to: string): Promise<void> {
+  for (let i = 1; ; i++) {
+    try {
+      return await rename(from, to);
+    } catch (err) {
+      if (i > 10 || !passing(err as NodeJS.ErrnoException)) throw err;
+      await new Promise((r) => setTimeout(r, 20 * i));
+    }
+  }
+}
+
 /**
  * Removes the lock if it still holds `held`. It is moved aside first and looked at there, so a lock another process
  * took meanwhile is not deleted: that one is put back (link fails, leaving it be, if a newer one is there already).
+ * Returns why the lock could not be moved, when it could not; undefined when it is gone.
  */
-async function takeIf(lock: string, held: string): Promise<void> {
+async function takeIf(lock: string, held: string): Promise<NodeJS.ErrnoException | undefined> {
   const aside = `${lock}.${process.pid}.${randomBytes(4).toString("hex")}`;
   try {
-    await rename(lock, aside);
-  } catch {
-    return;
+    // A lock this process cannot let go of would hold up every process, itself too, until it is old.
+    await move(lock, aside);
+  } catch (err) {
+    return errno(err) === "ENOENT" ? undefined : (err as NodeJS.ErrnoException);
   }
   const now = await readFile(aside, "utf8").catch(() => held);
   if (now !== held) await link(aside, lock).catch(() => undefined);
-  await rm(aside, { force: true });
+  // The lock is let go of once moved: a copy another program keeps from being deleted is left, not made an error.
+  await rm(aside, { force: true }).catch(() => undefined);
+  return undefined;
 }
 
 /**
@@ -134,25 +153,30 @@ export async function withFileLock<T>(file: string, fn: () => Promise<T>): Promi
   await mkdir(path.dirname(lock), { recursive: true });
   const mine = `${process.pid}\n${hostname()}\n${Date.now()}\n${randomBytes(6).toString("hex")}`;
   const until = Date.now() + LOCK_WAIT_MS;
+  let stuck: NodeJS.ErrnoException | undefined;
   for (;;) {
     const fh = await open(lock, "wx").catch((err: unknown) => {
       if (errno(err) === "EEXIST") return undefined;
       throw err;
     });
     if (fh) {
-      // A lock that could not be written (disk full) is not left behind to make everyone wait.
+      // A lock that could not be written (disk full; over quota, which a network disk reports only at close) is not
+      // left behind to make everyone wait.
       const wrote = await fh.writeFile(mine).then(() => true, (err: unknown) => err);
-      await fh.close();
-      if (wrote === true) break;
+      const closed = await fh.close().then(() => true, (err: unknown) => err);
+      if (wrote === true && closed === true) break;
       await rm(lock, { force: true });
-      throw wrote;
+      throw wrote === true ? closed : wrote;
     }
     const held = await readFile(lock, "utf8").catch(() => undefined);
     if (held !== undefined && (await stale(lock, held))) {
-      await takeIf(lock, held);
-      continue;
+      stuck = await takeIf(lock, held);
+      if (!stuck) continue;
+      // A lock that cannot be moved (a read-only disk, a folder of another user) stays: trying again at once, for
+      // ever, would hang the caller and burn a core. Said now, unless it may be a moment's hold on Windows.
+      if (!passing(stuck)) throw new Error(`${lock} was left by a process that has stopped, and it cannot be removed (${stuck.code ?? stuck.message}). Delete it, or make its folder writable.`);
     }
-    if (Date.now() > until) throw new Error(`${path.basename(file)} has been locked by another process for more than ${LOCK_WAIT_MS / 1000} s. If no other Deployable is running, delete ${lock}.`);
+    if (Date.now() > until) throw new Error(`${path.basename(file)} has been locked by another process for more than ${LOCK_WAIT_MS / 1000} s${stuck ? `, and its lock could not be removed (${stuck.code ?? stuck.message})` : ""}. If no other Deployable is running, delete ${lock}.`);
     await new Promise((r) => setTimeout(r, 10 + Math.random() * 40));
   }
   try {
@@ -174,7 +198,7 @@ export async function writeAtomic(file: string, text: string, mode?: number): Pr
     } finally {
       await fh.close();
     }
-    await rename(tmp, file);
+    await move(tmp, file);
   } catch (err) {
     await rm(tmp, { force: true });
     throw err;

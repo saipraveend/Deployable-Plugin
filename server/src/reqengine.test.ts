@@ -209,3 +209,70 @@ describe("a figure a requirement writes out (REQ-6)", () => {
     expect(kinds({ ...base, requirements: [req("S1", "led0 changes on every BLINK_HALF_MS; led0 is on for the first half of each period")] })).toEqual([]);
   });
 });
+
+describe("the figure rules on plans people and models write", () => {
+  const plan = (request: string, stated: string[], statements: string[], values: { name: string; value: string; unit?: string; from: string }[] = []) => kinds({ request, stated: st(...stated), requirements: statements.map((s, i) => req(`S${i + 1}`, s)), values });
+  it("pass the firmware skill's example", () => {
+    const request = "Zephyr, no board yet. Blink the LED twice a second and print a counter once a second.";
+    const stated = st('S1 | "Zephyr, no board yet." | context', 'S2 | "Blink the LED twice a second" | 2 Hz', 'S3 | "print a counter once a second" | 1 Hz');
+    const requirements = [{ title: "Blink", statement: "led0 completes a full on-off cycle every BLINK_PERIOD_MS.", from: "S2, A1" }, { title: "Counter", statement: "A line with the counter is printed every PRINT_PERIOD_MS.", from: "S3" }];
+    expect(kinds({ request, answers: 1, stated, requirements, values: [{ name: "BLINK_PERIOD_MS", value: "500", unit: "ms", from: "S2" }, { name: "PRINT_PERIOD_MS", value: "1000", unit: "ms", from: "S3" }] })).toEqual([]);
+  });
+  it("pass a debounce, a threshold, a fade and a heartbeat", () => {
+    expect(plan("Toggle the LED on every button press, debounced at 50ms.", ['S1 | "Toggle the LED on every button press, debounced at 50ms" | 50 ms'], ["Each press of sw0 toggles led0 once; bounces within DEBOUNCE_MS (50 ms) of an edge are ignored."], [{ name: "DEBOUNCE_MS", value: "50", unit: "ms", from: "S1" }])).toEqual([]);
+    expect(plan("Turn on the LED when the sensor reads more than 1.5 volts.", ['S1 | "Turn on the LED when the sensor reads more than 1.5 volts" | 1.5 V'], ["led0 is on while ain0 reads more than THRESHOLD_MV (1500 mV)."], [{ name: "THRESHOLD_MV", value: "1500", unit: "mV", from: "S1" }])).toEqual([]);
+    expect(plan("Fade the LED in and out over 2 seconds.", ['S1 | "Fade the LED in and out over 2 seconds" | 2 s'], ["pwm_led0's duty goes from 0 % to 100 % and back over FADE_PERIOD_MS, with a PWM period of PWM_PERIOD_US."], [{ name: "FADE_PERIOD_MS", value: "2000", unit: "ms", from: "S1" }, { name: "PWM_PERIOD_US", value: "1000", unit: "us", from: "own" }])).toEqual([]);
+    expect(plan("Add a heartbeat: a short 100 ms blink every 2 seconds.", ['S1 | "Add a heartbeat: a short 100 ms blink every 2 seconds" | 2 s'], ["led0 is on for HEARTBEAT_ON_MS once every HEARTBEAT_PERIOD_MS."], [{ name: "HEARTBEAT_PERIOD_MS", value: "2000", unit: "ms", from: "S1" }, { name: "HEARTBEAT_ON_MS", value: "100", unit: "ms", from: "S1" }])).toEqual([]);
+  });
+  it("do not take 0 ms, where time starts, for a figure nobody gave", () => {
+    const values = [{ name: "TOGGLE_MS", value: "500", unit: "ms", from: "S1" }];
+    expect(plan("Toggle the LED every 500 ms.", ['S1 | "Toggle the LED every 500 ms" | 500 ms'], ["led0 is off at 0 ms and toggles every TOGGLE_MS."], values)).toEqual([]);
+    expect(plan("Toggle the LED every 500 ms.", ['S1 | "Toggle the LED every 500 ms" | 500 ms'], ["led0 is off at 0 ms and toggles every 300 ms."], values)).toEqual(["figure-literal"]);
+    // A rate of 0 has no period: 1 / 0 is no figure that a value can carry.
+    expect(carries({ value: 5, unit: "ms" }, { value: 0, unit: "Hz" })).toBe(false);
+  });
+  it("do not read a count of parts as a count in a span", () => {
+    expect(plan("Toggle both LEDs once a second.", ['S1 | "Toggle both LEDs once a second" | 1 Hz'], ["Each of the 2 LEDs toggles once a second: led0 and led1 change every TOGGLE_MS."], [{ name: "TOGGLE_MS", value: "1000", unit: "ms", from: "S1" }])).toEqual([]);
+    const lampTest = (figure: string) => plan("At start-up, light the 3 LEDs for a second.", [`S1 | "At start-up, light the 3 LEDs for a second" | ${figure}`], ["led0, led1 and led2 are on for LAMP_TEST_MS after start-up."], [{ name: "LAMP_TEST_MS", value: "1000", unit: "ms", from: "S1" }]);
+    expect(lampTest("1 s")).toEqual([]);
+    expect(lampTest("3 Hz")).toContain("figure-not-quoted");
+  });
+  it("read halves, fractions and a couple of seconds as people write them", () => {
+    const one = (quote: string, figure: string, ms: string) => plan(`${quote}.`, [`S1 | "${quote}" | ${figure}`], ["led0 toggles every TOGGLE_MS."], [{ name: "TOGGLE_MS", value: ms, unit: "ms", from: "S1" }]);
+    expect(one("Toggle the LED every second and a half", "1.5 s", "1500")).toEqual([]);
+    expect(one("Blink every one and a half seconds", "1.5 s", "1500")).toEqual([]);
+    expect(one("Blink every 1/2 second", "500 ms", "500")).toEqual([]);
+    expect(one("Print hello every couple of seconds", "2 s", "2000")).toEqual([]);
+    // Still held to the words: a second and a half is not a second, and a couple of seconds asks for no figure.
+    expect(one("Toggle the LED every second and a half", "1 s", "1000")).toEqual(["figure-not-quoted"]);
+    expect(plan("Print hello every couple of seconds.", ['S1 | "Print hello every couple of seconds" | -'], ["hello is printed now and then."])).toEqual([]);
+  });
+  it("say a board's line marked with a dash may be context", () => {
+    const f = checkRequirements({ request: "My board runs at 170 MHz. Blink the LED.", stated: st('S1 | "My board runs at 170 MHz." | -', 'S2 | "Blink the LED" | -'), requirements: [req("S1, S2", "led0 blinks")] });
+    expect(f.map((x) => x.kind)).toEqual(["figure-unstated"]);
+    expect(f[0]!.fix).toContain("mark the line context");
+  });
+  it("do not read every second press as a period", () => {
+    expect(plan("Toggle the LED on every second press of the button.", ['S1 | "Toggle the LED on every second press of the button" | -'], ["led0 changes state on every second press of sw0."])).toEqual([]);
+    expect(plan("Toggle the LED every second.", ['S1 | "Toggle the LED every second" | -'], ["led0 changes state every TOGGLE_MS."])).toEqual(["figure-unstated"]);
+  });
+  it("read a count in a span written without spaces", () => {
+    const request = "让LED每秒闪烁两次，并且每500毫秒打印一次计数。";
+    const stated = st('S1 | "LED每秒闪烁两次" | 2 Hz', 'S2 | "每500毫秒打印一次计数" | 500 ms');
+    const values = [{ name: "BLINK_PERIOD_MS", value: "500", unit: "ms", from: "S1" }, { name: "PRINT_MS", value: "500", unit: "ms", from: "S2" }];
+    const titled = (title: string) => kinds({ request, stated, requirements: [{ title, statement: "led0 每 BLINK_PERIOD_MS 完成一次亮灭。", from: "S1" }, { title: "打印计数", statement: "每 PRINT_MS 打印一次计数。", from: "S2" }], values });
+    expect(titled("每秒闪烁两次")).toEqual([]);
+    expect(titled("每秒闪烁三次")).toEqual(["figure-literal"]);
+    const japanese = (title: string) => kinds({ request: "LEDを1秒に2回点滅させて", stated: st('S1 | "LEDを1秒に2回点滅させて" | 2 Hz'), requirements: [{ title, statement: "led0 は BLINK_PERIOD_MS ごとに点滅する", from: "S1" }], values: values.slice(0, 1) });
+    expect(japanese("1秒に2回点滅")).toEqual([]);
+    expect(japanese("毎秒2回点滅")).toEqual([]);
+    expect(japanese("毎秒5回点滅")).toEqual(["figure-literal"]);
+  });
+  it("leave a span of the person's own in context, and still catch what the device does again and again", () => {
+    const blink = (first: string) => kinds({ request: `${first} Blink the LED once a second.`, stated: st(`S1 | "${first}" | context`, 'S2 | "Blink the LED once a second" | 1 Hz'), requirements: [req("S2")], values: [{ name: "BLINK_PERIOD_MS", value: "1000", unit: "ms", from: "S2" }] });
+    expect(blink("I've been stuck on this for 2 hours.")).toEqual([]);
+    expect(blink("Need this in 3 days for a demo.")).toEqual([]);
+    expect(blink("Also print the count every 2 seconds.")).toEqual(["context-figure"]);
+    expect(blink("Also beep twice a minute.")).toEqual(["context-figure"]);
+  });
+});

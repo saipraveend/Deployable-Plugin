@@ -189,7 +189,8 @@ function scaleOf(unit: string): { dim: string; k: number } | undefined {
   return unitOf(unit) ?? (plain(unit).trim() === "A" ? { dim: "current", k: 1 } : OTHER.get(norm(unit)));
 }
 
-const near = (a: number, b: number) => Math.abs(a - b) <= 1e-6 * Math.max(Math.abs(a), Math.abs(b), 1e-12);
+// An endless number (the period of 0 Hz) is near nothing but itself.
+const near = (a: number, b: number) => (Number.isFinite(a) && Number.isFinite(b) ? Math.abs(a - b) <= 1e-6 * Math.max(Math.abs(a), Math.abs(b), 1e-12) : a === b);
 /**
  * Whether a written number is a figure. A figure with no end in decimals (a third of a second, in ms) can only be
  * written rounded: then within one unit of the last digit written, and within 1 %.
@@ -247,25 +248,45 @@ const DIGITS = "(?<![\\p{Script=Latin}\\p{Script=Greek}\\p{Script=Cyrillic}\\p{N
 const WORDNUM = `(?<![\\p{L}])(?:${Object.keys(WORD_NUMBERS).join("|")})(?![\\p{L}])`;
 const NUM = `(?:${DIGITS}|${WORDNUM})`;
 const TIMES = `(?<![\\p{L}])(?:once|twice|thrice)(?![\\p{L}])`;
+/** "one and a half", "2 and a half". */
+const HALF_MORE = "(?:\\s+and\\s+a\\s+half)?";
+/** A word that ends a count before its span: "3 LEDs for a second" is no rate, nor is "2 LEDs toggle once a second" two a second. */
+const NOT_BETWEEN = `(?:${TU}|${TIMES}|${WORDNUM}|(?:for|after|before|until|till|than|during|lasting)(?![\\p{L}]))`;
+/** "Every second press" counts presses: it is no period. */
+const ORDINAL = "(?!(?<=(?<![\\p{L}])(?:every|each)\\s+second)\\s+(?:press|click|tap|time|blink|pulse|one|led|button|reading|sample|line|cycle|edge|step|flash|beep|toggle|value|character|byte|item|row|digit|frame|packet|message|event|interrupt|tick|loop|iteration|round|period|count)(?:e?s)?(?![\\p{L}]))";
+/** Numerals of scripts written without spaces: 两 in 每秒闪烁两次. */
+const HAN_NUMERALS: Record<string, number> = { 一: 1, 二: 2, 两: 2, 兩: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+const HAN_NUM = `[${Object.keys(HAN_NUMERALS).join("")}]+`;
 const FIGURE_IN_WORDS = new RegExp([
+  // A count in a span, written without spaces: "每秒闪烁两次", "毎秒2回", "1秒に2回", "초당 2번".
+  `(?:[每毎]\\s*|(?<qn>${NUM}|${HAN_NUM})\\s*|(?<![\\p{L}\\p{N}_]))(?<qu>${TU})\\s*[にでの内에당]?\\s*[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}]{0,4}?\\s*(?<qc>\\d+|${HAN_NUM})\\s*[次回번]`,
   // A count in a span of time: "twice a second", "3 times per second", "two full cycles every 2 s".
-  `(?<c>${TIMES}|${NUM})(?!\\s*(?:-\\s*)?(?:${TU}|${RU}))(?:\\s*[x×](?![\\p{L}]))?(?:\\s+(?!${TU})[\\p{L}][\\p{L}-]*){0,3}?(?<conn>\\s+(?:per|a|an|each|every)\\s+|\\s*/\\s*)(?:(?<cn>${NUM}|other)\\s*(?:-\\s*)?)?(?<cu>${TU})`,
-  // A period: "every 500 ms", "each second", "every half second", "每500毫秒".
-  `(?:(?<![\\p{L}])(?:every|each|alle|jede[nrs]?|toutes les|tous les|chaque|cada|ogni|elke|co)\\s+|[每毎]\\s*)(?:(?<pn>${NUM}|half(?:\\s+an?)?|other)\\s*(?:-\\s*)?)?(?<pu>${TU})`,
+  `(?<c>${TIMES}|${NUM})(?!\\s*(?:-\\s*)?(?:${TU}|${RU}))(?:\\s*[x×](?![\\p{L}]))?(?:\\s+(?!${NOT_BETWEEN})[\\p{L}][\\p{L}-]*){0,3}?(?<conn>\\s+(?:per|a|an|each|every)\\s+|\\s*/\\s*)(?:(?<cn>${NUM}|other)\\s*(?:-\\s*)?)?(?<cu>${TU})`,
+  // A period: "every 500 ms", "each second", "every half second", "every second and a half", "每500毫秒".
+  `(?:(?<![\\p{L}])(?:every|each|alle|jede[nrs]?|toutes les|tous les|chaque|cada|ogni|elke|co)\\s+|[每毎]\\s*)(?:(?<pn>${NUM}${HALF_MORE}|half(?:\\s+an?)?|other)\\s*(?:-\\s*)?)?(?<pu>${TU})(?<ph>\\s+and\\s+a\\s+half(?![\\p{L}]))?${ORDINAL}`,
   // Half a span: "half a second", "half-second".
   `(?<![\\p{L}])half(?:\\s+an?\\s+|\\s*-\\s*|\\s+)(?<hu>${TU})`,
-  // A number and a unit of time or of rate: "500 ms", "2-second", "10 Hz".
-  `(?<tn>${NUM})\\s*(?:-\\s*)?(?<tu>${TU})`,
+  // A number and a unit of time or of rate: "500 ms", "2-second", "10 Hz", "one and a half seconds".
+  `(?<tn>${NUM}${HALF_MORE})\\s*(?:-\\s*)?(?<tu>${TU})`,
   `(?<rn>${NUM})\\s*(?:-\\s*)?(?<ru>${RU})`,
 ].join("|"), "giu");
+/** Words that may be a figure but are not exact ("for a second", "every couple of seconds"): they excuse a stated figure, and ask for none. */
+const LOOSE = new RegExp(`(?<![\\p{L}])(?:(?<one>an?|one)|(?:a\\s+)?couple(?:\\s+of)?)\\s+(?<lu>${TU})`, "giu");
 const ANY_NUMBER = new RegExp(`${DIGITS}|${WORDNUM}|${TIMES}`, "giu");
 /** A number followed by one of these counts things: it is not a figure in a unit of time these tables do not know. */
 const COUNTED = /^\s*(?:times|x|×|blinks?|flash(?:es)?|pulses?|cycles?|press(?:es)?|beeps?|lines?|leds?|buttons?|pins?|toggles?|steps?|levels?|counts?|items?|characters?|chars?|bytes?|bits?|%|percent|v|mv|ma|volts?|degrees?|°|baud|bps)(?![\p{L}])/iu;
 const numberIn = (text: string | undefined): number[] => {
   if (!text) return [];
   const t = text.toLowerCase();
+  const more = /^(.+?)\s+and\s+a\s+half$/.exec(t);
+  if (more) return numberIn(more[1]).map((n) => n + 0.5);
   if (t in WORD_NUMBERS) return [WORD_NUMBERS[t]!];
   if (t in TIMES_WORDS) return [TIMES_WORDS[t]!];
+  if (/^[一二两兩三四五六七八九十]+$/.test(t)) {
+    // 两 is 2, 十二 is 12, 二十 is 20.
+    const [a, b] = t.split("十").map((d) => (d ? HAN_NUMERALS[d] : undefined));
+    return [t.includes("十") ? (a ?? 1) * 10 + (b ?? 0) : HAN_NUMERALS[t] ?? NaN].filter((n) => Number.isFinite(n));
+  }
   if (t.startsWith("half")) return [0.5];
   if (t === "other") return [2];
   return readingsOf(t);
@@ -275,6 +296,10 @@ const timeName = (unit: string) => TIME.get(unit.toLowerCase())!;
 interface WordFigures {
   /** Each figure the words give, with every way it can be read (a count in a span is also read as the span). */
   groups: Figure[][];
+  /** For each group, whether it is something done again and again (a rate, "every 500 ms") rather than one span. */
+  periodic: boolean[];
+  /** Figures the words may give, not exactly ("for a second"): they excuse a stated figure, and ask for none. */
+  loose: Figure[];
   /** Numbers in digits that no known unit follows: a figure, perhaps, in a unit these tables do not know. */
   bare: number[];
   /** Every number the words give, in digits or in words. */
@@ -285,24 +310,33 @@ interface WordFigures {
 function wordFigures(text: string): WordFigures {
   const t = plain(text);
   const groups: Figure[][] = [];
+  const periodic: boolean[] = [];
   const used: [number, number][] = [];
   for (const m of t.matchAll(FIGURE_IN_WORDS)) {
     const g = m.groups!;
     const readings: Figure[] = [];
-    if (g.cu) {
+    if (g.qu) {
+      const unit = timeName(g.qu);
+      const spans = g.qn ? numberIn(g.qn) : [1];
+      for (const c of numberIn(g.qc)) for (const n of spans) readings.push({ value: c / (n * unit.k), unit: "Hz" });
+      for (const n of spans) readings.push({ value: n, unit: unit.name });
+    } else if (g.cu) {
       const unit = timeName(g.cu);
       const spans = g.cn ? numberIn(g.cn) : [1];
       for (const c of numberIn(g.c)) for (const n of spans) readings.push({ value: c / (n * unit.k), unit: "Hz" });
-      // "3 times every 2 s" also names the span itself.
+      // "3 times every 2 s" also names the span itself; "1/2 second" may be half of one.
       if (!/\/|per|\ban?\b/i.test(g.conn!)) for (const n of spans) readings.push({ value: n, unit: unit.name });
-    } else if (g.pu) for (const n of g.pn ? numberIn(g.pn) : [1]) readings.push({ value: n, unit: timeName(g.pu).name });
+      else if (g.conn!.includes("/") && g.cn) for (const c of numberIn(g.c)) for (const n of spans) readings.push({ value: c / n, unit: unit.name });
+    } else if (g.pu) for (const n of g.pn ? numberIn(g.pn) : [1]) readings.push({ value: n + (g.ph ? 0.5 : 0), unit: timeName(g.pu).name });
     else if (g.hu) readings.push({ value: 0.5, unit: timeName(g.hu).name });
     else if (g.tu) for (const n of numberIn(g.tn)) readings.push({ value: n, unit: timeName(g.tu).name });
     else if (g.ru) { const k = g.ru === "mHz" ? 1e-3 : RATE.get(g.ru.toLowerCase())!.k; for (const n of numberIn(g.rn)) readings.push({ value: n * k, unit: "Hz" }); }
     if (!readings.length) continue;
     groups.push(readings);
+    periodic.push(Boolean(g.qu || g.cu || g.pu || g.ru));
     used.push([m.index!, m.index! + m[0].length]);
   }
+  const loose = [...t.matchAll(LOOSE)].map((m) => ({ value: m.groups!.one ? 1 : 2, unit: timeName(m.groups!.lu!).name }));
   const bare: number[] = [];
   const numbers: number[] = [];
   for (const m of t.matchAll(ANY_NUMBER)) {
@@ -311,7 +345,7 @@ function wordFigures(text: string): WordFigures {
     const inside = used.some(([a, b]) => m.index! >= a && m.index! < b);
     if (/^\d/.test(m[0]) && !inside && !COUNTED.test(t.slice(m.index! + m[0].length))) bare.push(...readings);
   }
-  return { groups, bare, numbers };
+  return { groups, periodic, loose, bare, numbers };
 }
 
 /** Words that give a figure on their face: digits, or once, twice, N times, every, per, Hz. */
@@ -321,10 +355,10 @@ const GIVES_FIGURE = new RegExp(`${DIGITS}|(?<![\\p{L}])(?:once|twice|thrice|tim
 function inWords(figure: Figure, words: WordFigures): boolean {
   // A count, or a unit these tables do not know: the number itself.
   if (!unitOf(figure.unit)) return words.numbers.some((n) => near(n, figure.value));
-  return words.groups.some((g) => g.some((r) => carries(figure, r))) || words.bare.some((n) => near(n, figure.value));
+  return [...words.groups.flat(), ...words.loose].some((r) => carries(figure, r)) || words.bare.some((n) => near(n, figure.value));
 }
-/** The times and rates words give, one reading of each. */
-const timedIn = (words: WordFigures) => words.groups.map((g) => g[0]!).filter((r) => unitOf(r.unit));
+/** The times and rates words give, one reading of each; with `periodic`, only those done again and again. */
+const timedIn = (words: WordFigures, periodic = false) => words.groups.flatMap((g, i) => (periodic && !words.periodic[i] ? [] : [g[0]!])).filter((r) => unitOf(r.unit));
 
 // ── The sources a field names ────────────────────────────────────────────────────────────────────────────────────
 
@@ -468,14 +502,15 @@ export function checkRequirements(input: EngineInput): EngineFinding[] {
       const inQuote = wordFigures(s.quote);
       const timed = timedIn(inQuote);
       if (s.context) {
-        // Words that give a time or a rate ask for something to be built; a rate of 1 kHz and more is a board's clock.
-        const asks = timed.filter((r) => unitOf(r.unit)!.dim === "time" || r.value < 1000);
+        // Words that give a rate or a period ("every 500 ms") ask for something to be built; a rate of 1 kHz and more
+        // is a board's clock, and one span of time is as often the person's own ("stuck on this for 2 hours").
+        const asks = timedIn(inQuote, true).filter((r) => unitOf(r.unit)!.dim === "time" || r.value < 1000);
         if (asks.length) findings.push({ refs: [`S${s.n}`], kind: "context-figure", rewrite: true, problem: `S${s.n} is listed as context, and its words “${cut(s.quote)}” give the figure ${said(asks[0]!)}, which is something the device does.`, fix: `List S${s.n} with that figure (S${s.n} | "…" | ${said(asks[0]!)}), and write the requirement that states it.` });
         continue;
       }
       if (s.unread) { findings.push({ refs: [`S${s.n}`], kind: "figure-unread", rewrite: true, problem: `S${s.n} gives its figure as “${cut(s.unread, 60)}”, which is not a number with a unit.`, fix: "Write the figure the words give as a number and its unit (500 ms, 2 Hz), a dash (-) when they give none, or context when they ask for nothing to be built." }); continue; }
       if (!s.figure) {
-        if (timed.length) findings.push({ refs: [`S${s.n}`], kind: "figure-unstated", rewrite: true, problem: `S${s.n} quotes “${cut(s.quote)}”, which gives the figure ${said(timed[0]!)}, and S${s.n} states no figure.`, fix: `Give it as the figure (S${s.n} | "…" | ${said(timed[0]!)}), and declare a named value that carries it, with from: S${s.n}.` });
+        if (timed.length) findings.push({ refs: [`S${s.n}`], kind: "figure-unstated", rewrite: true, problem: `S${s.n} quotes “${cut(s.quote)}”, which gives the figure ${said(timed[0]!)}, and S${s.n} states no figure.`, fix: `Give it as the figure (S${s.n} | "…" | ${said(timed[0]!)}), and declare a named value that carries it, with from: S${s.n}; or mark the line context if its words ask for nothing to be built (the board's clock, the person's own time).` });
         continue;
       }
       const stated = said(s.figure);
@@ -495,7 +530,8 @@ export function checkRequirements(input: EngineInput): EngineFinding[] {
     // request: "led0 toggles every 300 ms" from "twice a second" adds a figure nobody gave.
     const carried = [...values.map(figureOfValue), ...real.map((s) => s.figure)].filter((f): f is Figure => Boolean(f));
     for (const r of reqs) {
-      const loose = wordFigures(`${r.title}. ${r.statement}`).groups.filter((g) => g.some((f) => unitOf(f.unit)) && !g.some((f) => carried.some((c) => carries(c, f))));
+      // A time of 0 ("off at 0 ms") is where time starts, not a figure anybody gives.
+      const loose = wordFigures(`${r.title}. ${r.statement}`).groups.filter((g) => g.some((f) => unitOf(f.unit) && f.value !== 0) && !g.some((f) => carried.some((c) => carries(c, f))));
       if (loose.length) findings.push({ refs: [r.id], kind: "figure-literal", rewrite: true, problem: `${r.id} gives ${loose.map((g) => said(g[0]!)).join(", ")}, which no named value carries, so the request does not hold ${loose.length === 1 ? "it" : "them"}.`, fix: "Use the named value for it, or declare it as a VALUE line with the statement or answer it comes from." });
     }
   }

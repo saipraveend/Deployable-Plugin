@@ -207,3 +207,32 @@ describe("a delay measured from a signal of a recording", () => {
     expect(rises!.text).toBe("FAIL pin led0 delay_ms: measured 204, required <= 5 within 2 %");
   });
 });
+
+describe("a CSV that gives no times", () => {
+  // From review: with no heading that says time and no sample rate, the first channel's 0s and 1s were read as
+  // seconds, and the made-up changes were judged and attached as a result on the real board.
+  it("is not read as if its first channel were a time", () => {
+    const named = parseCsv("D0,D1\n0,1\n1,0\n0,1\n1,0\n");
+    expect(named.pins).toEqual([]);
+    expect(named.seconds).toBe(0);
+    expect(named.names).toEqual(["D0", "D1"]);
+    expect(parseCsv("0,1\n1,0\n1,1\n0,0\n").pins).toEqual([]);
+    // A first column of other figures is still a time, in seconds.
+    expect(parseCsv("0,0\n0.5,1\n1.5,0\n").pins).toEqual([{ name: "channel0", ms: 500, level: 1 }, { name: "channel0", ms: 1500, level: 0 }]);
+  });
+  it("names a channel that never changed as such when a delay is measured from it", () => {
+    const run = readRecording(`$timescale 1 ms $end\n$var wire 1 ! D0 $end\n$var wire 1 " D1 $end\n$enddefinitions $end\n#0 0! 0"\n#100 1"\n#1000\n`, { D0: "sw0", D1: "led0" });
+    const [r] = checkSignals(run, [{ pin: "led0", measure: "delay_ms", after: "sw0", edge: "press", expect: 5, op: "<=" }]);
+    expect(r!.text).toBe("FAIL pin led0 delay_ms: nothing to measure: sw0 never changed in this run, so there was no change of it to measure from.");
+  });
+});
+
+describe("a VCD file with a bus written one bit at a time", () => {
+  // From review: bus [0] and bus [1] were both read as "bus", so the two bits' changes were merged into one signal.
+  const vcd = `$timescale 1 ms $end\n$scope module top $end\n$var wire 1 ! bus [0] $end\n$var wire 1 " bus [1] $end\n$var wire 1 # led [0] $end\n$upscope $end\n$enddefinitions $end\n#0 0! 0" 0#\n#100 1!\n#200 1"\n#300 0!\n#400 1#\n#500\n`;
+  it("names each bit apart, and a lone signal by its name alone", () => {
+    const run = parseVcd(vcd);
+    expect(run.names).toEqual(["bus[0]", "bus[1]", "led"]);
+    expect(run.pins).toEqual([{ name: "bus[0]", ms: 100, level: 1 }, { name: "bus[1]", ms: 200, level: 1 }, { name: "bus[0]", ms: 300, level: 0 }, { name: "led", ms: 400, level: 1 }]);
+  });
+});

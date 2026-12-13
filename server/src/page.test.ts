@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { addRequirement, linkEvidence, recordEvidence, writeRequest } from "./canvas.js";
-import { benchData, writeResultPage, writeSignals } from "./page.js";
+import { benchData, readSignals, slimRun, tidyPaths, writeResultPage, writeSignals } from "./page.js";
 
 describe("the workbench page", () => {
   it("shows the request, each requirement's source in the person's words, its result and what was not shown", async () => {
@@ -92,5 +92,59 @@ describe("the workbench page", () => {
     // A 50 % blink reads as half on in every slice, to the end of the run.
     expect(x.b!.every((v) => v >= 45 && v <= 55)).toBe(true);
     expect(x.c).toBe("#ff453a");
+  });
+
+  it("shows command output without the person's own folder names, which a shared page would give away", () => {
+    const out = "Generating files from /Users/sam/work/blink/build/zephyr/zephyr.elf for board: nucleo_g431rb\n/Users/sam/zephyrproject/zephyr/drivers/gpio.c:12: warning";
+    expect(tidyPaths(out, "/Users/sam/work/blink", "/Users/sam")).toBe("Generating files from ./build/zephyr/zephyr.elf for board: nucleo_g431rb\n~/zephyrproject/zephyr/drivers/gpio.c:12: warning");
+    expect(tidyPaths("no paths here", "/", "/")).toBe("no paths here");
+  });
+  it("keeps a pin with a hundred thousand changes small on disk, drawn and played as before", async () => {
+    // 5 s of a 10 kHz software PWM whose duty climbs from 1 to 99 %, stamped to the microsecond as the recorder
+    // stamps (a million changes), then a steady second pin and a button.
+    const pins: { name: string; ms: number; level: 0 | 1 }[] = [];
+    for (let i = 0; i < 50_000; i++) {
+      const high = 1 + Math.floor((98 * i) / 50_000);
+      pins.push({ name: "led0", ms: (i * 100) / 1000, level: 1 });
+      pins.push({ name: "led0", ms: (i * 100 + high) / 1000, level: 0 });
+    }
+    pins.push({ name: "led1", ms: 0, level: 1 }, { name: "led1", ms: 2500, level: 0 });
+    const run = { seconds: 5, pins, inputs: [{ name: "sw0", ms: 0, level: 0 as const }, { name: "sw0", ms: 1000, level: 1 as const }, { name: "sw0", ms: 1100, level: 0 as const }], lines: [] };
+    const raw = benchData({ evidence: "E1", run, checks: [] }, "");
+    const slim = slimRun(run);
+    expect(slim.pins.length).toBeLessThan(15_000);
+    expect(pins.length).toBeGreaterThan(100_000);
+    expect(slim.pins.filter((p) => p.name === "led1")).toEqual(pins.filter((p) => p.name === "led1"));
+    expect(slim.inputs).toBe(run.inputs);
+    const kept = benchData({ evidence: "E1", run: slim, checks: [] }, "");
+    expect(kept.x.map((x) => x.n)).toEqual(raw.x.map((x) => x.n));
+    const [a, b] = [raw.x[0]!.b!, kept.x[0]!.b!];
+    expect(b).toHaveLength(a.length);
+    a.forEach((v, i) => expect(Math.abs(v - b[i]!), `band ${i}: ${v} vs ${b[i]}`).toBeLessThanOrEqual(1));
+    expect(kept.x[1]).toEqual(raw.x[1]);
+    expect(kept.x[2]).toEqual(raw.x[2]);
+    // A pin configured low and then set high at boot, both at 0 ms, starts high.
+    expect(benchData({ evidence: "E1", run: { seconds: 1, pins: [{ name: "led0", ms: 0, level: 0 }, { name: "led0", ms: 0, level: 1 }, { name: "led0", ms: 500, level: 0 }], inputs: [], lines: [] }, checks: [] }, "").x[0]).toMatchObject({ v0: 1, t: [500] });
+    // A pin that starts low, with a pulse in the very first slice, still starts low.
+    const late = slimRun({ seconds: 1, pins: Array.from({ length: 40_002 }, (_, i) => ({ name: "led0", ms: 0.001 + i * 0.02, level: (i % 2 ? 0 : 1) as 0 | 1 })), inputs: [], lines: [] });
+    expect(benchData({ evidence: "E1", run: late, checks: [] }, "").x[0]!.b![0]).toBeGreaterThan(40);
+    const dir = await mkdtemp(path.join(os.tmpdir(), "page-slim-"));
+    await writeSignals(dir, { evidence: "E1", run, checks: [] });
+    expect((await readFile(path.join(dir, ".deployable", "signals.json"), "utf8")).length).toBeLessThan(0.2 * JSON.stringify(run).length);
+    expect((await readSignals(dir))!.run.pins.length).toBe(slim.pins.length);
+  });
+  it("shows what a register trace found on the chip, never as a run on the board, and quotes as the person wrote them", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "page-chip-"));
+    await writeRequest(dir, { request: 'Print "pressed" each time I press the button.', stated: ['S1 | "Print \\"pressed\\" each time I press the button" | -'] });
+    await writeFile(path.join(dir, "prj.conf"), "CONFIG_GPIO=y\n");
+    await addRequirement(dir, { title: "Press", statement: "Each press of sw0 prints pressed.", method: "simulate", from: "S1" });
+    const account = "ON THE CHIP (register trace: the image built for nucleo_g431rb, run on a bare processor core for 0.2 s; this is not a run on the board):\nThe image wrote registers of: RCC, GPIOA, EXTI.\nInterrupts it enabled: EXTI15_10.";
+    await recordEvidence(dir, { kind: "trace", level: "traced", ok: true, summary: "register trace", command: "trace", actor: "agent", detail: {} }, account);
+    const html = await readFile((await writeResultPage(dir, "chip", true)).path, "utf8");
+    expect(html).toContain("<h2>On the chip</h2>");
+    expect(html).toContain("Register trace: the image built for nucleo_g431rb, run on a bare processor core for 0.2 s; this is not a run on the board (E1).");
+    expect(html).toContain("<li>Interrupts it enabled: EXTI15_10.</li>");
+    expect(html).toContain("your words “Print &quot;pressed&quot; each time I press the button”");
+    expect(html).not.toContain("\\&quot;");
   });
 });

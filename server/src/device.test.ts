@@ -534,3 +534,24 @@ describe("the vendor's clock-limit rules", () => {
     for (const c of ["!(FHzKer/16 < 60000000)", "(FHzKer/8 > 60000000) | (FHzKer/8 <= 140000)", "(FHzKer/2>60000000) & (Mode=Dual)"]) expect(parsePrescalerLimits(modes(c))).toEqual([]);
   });
 });
+
+// ── An SVD's text, with the escapes and markup vendors write in it ─────────────────────────────
+
+describe("an SVD's descriptions", () => {
+  // As ST writes TIM2 CR1.CKD: HTML subscripts, escaped for XML, and a few other escapes besides.
+  const ckd = values([0, "t&lt;sub&gt;DTS&lt;/sub&gt; = t&lt;sub&gt;CK_INT&lt;/sub&gt;"], [1, "t&lt;sub&gt;DTS&lt;/sub&gt; = 2 &#215; t&lt;sub&gt;CK_INT&lt;/sub&gt;"], [2, "sample &amp;amp; hold, &quot;quoted&quot; &apos;x&apos; &#60;4&#x3E;"]);
+  const long = `${"t&lt;sub&gt;DTS&lt;/sub&gt; ".repeat(12)}end`;
+  const map = parseSvd(svd(peripheral("TIM2", 0x40000000, register("CR1", 0, field("CKD", 8, 2, `<description>Clock division: ratio between t&lt;sub&gt;DTS&lt;/sub&gt; and t&lt;sub&gt;CK_INT&lt;/sub&gt;</description>${ckd}`) + field("LONG", 0, 1, `<description>${long}</description>`), "<description>control register 1 &amp; more</description>"))));
+  const fields = map.get("TIM2")!.registers[0]!.fieldInfo!;
+  it("are read as plain words: escapes decoded, subscripts dropped", () => {
+    expect(map.get("TIM2")!.registers[0]!.description).toBe("control register 1 & more");
+    expect(fields[0]!.description).toBe("Clock division: ratio between tDTS and tCK_INT");
+    expect(fields[0]!.values!.map((v) => v.description)).toEqual(["tDTS = tCK_INT", "tDTS = 2 × tCK_INT", "sample & hold, \"quoted\" 'x' <4>"]);
+  });
+  it("are cut after they are decoded, never inside an escape", () => {
+    expect(fields[1]!.description).toBe(`${"tDTS ".repeat(12)}end`.slice(0, 120));
+    const text = registersBlock([{ peripheral: "TIM2", registers: map.get("TIM2")!.registers }], 6000);
+    expect(text).toContain("tDTS = tCK_INT");
+    expect(text).not.toMatch(/&(lt|gt|amp|quot|apos|#\d+);|&l|<sub>/);
+  });
+});

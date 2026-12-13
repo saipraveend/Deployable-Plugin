@@ -142,12 +142,27 @@ async function main() {
     const names = Object.keys(o.mounts);
     if (o.sim) o.instruments.push(...(await startSimulatedBench()).instruments);
     await mkdir(o.workspaceDir, { recursive: true });
-    const server = buildMcp({ ...o, defaultProject: names.length === 1 ? names[0] : undefined, noSync: true, connector: true });
+    // Chip makers' knowledge sources, as for a bench: --knowledge <file>, or knowledge.json beside the projects
+    // folder (~/.deployable/knowledge.json). A file that cannot be read is reported and the server starts without it.
+    const knowledgeFile = o.knowledgeFile ?? (existsSync(path.join(path.dirname(o.workspaceDir), "knowledge.json")) ? path.join(path.dirname(o.workspaceDir), "knowledge.json") : undefined);
+    const knowledge = await Knowledge.load(knowledgeFile, path.join(path.dirname(o.workspaceDir), "knowledge-cache")).catch((e: Error) => {
+      console.error(`Knowledge sources not loaded from ${knowledgeFile}: ${e.message}`);
+      return undefined;
+    });
+    const server = buildMcp({ ...o, defaultProject: names.length === 1 ? names[0] : undefined, noSync: true, connector: true, knowledge });
     await server.connect(new StdioServerTransport());
-    console.error(`deployable-bridge ${BRIDGE_VERSION} on stdio; projects: ${names.map((n) => `${n}=${o.mounts[n]}`).join(", ")}`);
+    console.error(`deployable-bridge ${BRIDGE_VERSION} on stdio; projects: ${names.map((n) => `${n}=${o.mounts[n]}`).join(", ")}${knowledge?.list().length ? `; knowledge: ${knowledge.list().map((k) => k.vendor).join(", ")}` : ""}`);
     // When the session that started this process ends, the builds, simulations and emulators it started end with
-    // it: a background build or a native_sim run left behind would keep a core busy for nothing.
-    const quit = () => { stopAllRuns(); process.exit(0); };
+    // it: a background build or a native_sim run left behind would keep a core busy for nothing. Vendor servers the
+    // knowledge look-ups started are closed too. The wait is a few seconds: the SDK closes a vendor server's input,
+    // waits 2 s, sends SIGTERM, waits 2 s more, then SIGKILL, so a stuck one is ended and cannot hold the exit.
+    let quitting = false;
+    const quit = () => {
+      if (quitting) return;
+      quitting = true;
+      stopAllRuns();
+      void Promise.race([knowledge?.close(), new Promise((r) => setTimeout(r, 5000).unref())]).finally(() => process.exit(0));
+    };
     process.stdin.on("end", quit);
     process.stdin.on("close", quit);
     process.on("SIGINT", quit);

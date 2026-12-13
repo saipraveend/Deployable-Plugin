@@ -276,7 +276,7 @@
          "maxLength": 40
         },
         "edge": {
-         "description": "For delay_ms from a button: time from each press (the default), each release, or any change of it",
+         "description": "For delay_ms: which changes of `after` start a delay. For a button: each press (the default), each release, or any change. For a recording's channel or another pin it must be given: press is each rise to 1, release each fall to 0",
          "type": "string",
          "enum": [
           "press",
@@ -504,7 +504,7 @@
          "maxLength": 40
         },
         "edge": {
-         "description": "For delay_ms from a button: time from each press (the default), each release, or any change of it",
+         "description": "For delay_ms: which changes of `after` start a delay. For a button: each press (the default), each release, or any change. For a recording's channel or another pin it must be given: press is each rise to 1, release each fall to 0",
          "type": "string",
          "enum": [
           "press",
@@ -831,7 +831,7 @@
   },
   {
    "name": "starter",
-   "description": "Starter code Deployable has checked for a board: start-up, clock, console and LED set-up, with a build file. Without `board` it lists the boards there is starter code for and which emulator can run each. With `board` it writes the files into the project and says where the application goes and what the starter code already does. Use it for bare-metal projects (no operating system); the files it writes are fixed and are not to be edited.",
+   "description": "Starter code Deployable has checked for a board, of two kinds: bare-metal starter code (start-up, clock, 1 ms tick, console UART and LED, with a Makefile; no operating system) and Zephyr project files (CMakeLists.txt and prj.conf for one board, plus boards/<board>.conf where QEMU runs the board at another clock). Without `board` it lists both kinds and which emulator can run each. With `board` it writes the files into the project and says where the application goes, what the starter already does, and what this computer lacks to build it. The bare-metal files are fixed and are not to be edited.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -846,6 +846,10 @@
      },
      "overwrite": {
       "description": "Replace files of the same name that hold something else. Only when the person agreed",
+      "type": "boolean"
+     },
+     "full": {
+      "description": "Also give the long brief: every function the starter code offers and how it sets the chip up",
       "type": "boolean"
      }
     },
@@ -892,7 +896,7 @@
       ]
      },
      "board": {
-      "description": "Zephyr board or ESP-IDF target",
+      "description": "Zephyr board or ESP-IDF target; the board the plan named when omitted",
       "type": "string"
      },
      "environment": {

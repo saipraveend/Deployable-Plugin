@@ -1,16 +1,19 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { BOARD_PACKS, leanBrief, type BoardPack } from "./packs.js";
+import { findZephyr, toolchainEnv } from "./build.js";
+import { checkInterrupts, packVectors, startupVectors } from "./packfacts.js";
+import { BOARD_PACKS, leanBrief, otherStarterFiles, starterList, starterReply, type BoardPack } from "./packs.js";
 
 const MAKE_PACKS = BOARD_PACKS.filter((p) => p.buildSystem === "make");
 const ZEPHYR_PACKS = BOARD_PACKS.filter((p) => p.buildSystem === "zephyr");
 const has = (cmd: string) => spawnSync("sh", ["-c", `command -v ${cmd}`]).status === 0;
 // The make the Makefiles are run with: set DEPLOYABLE_TEST_MAKE to an old one (macOS's 3.81) to check them there.
 const MAKE = process.env.DEPLOYABLE_TEST_MAKE ?? "make";
-const HAS_MAKE = has(MAKE), HAS_GCC = has("gcc"), HAS_ARM = has("arm-none-eabi-gcc");
+const HAS_MAKE = has(MAKE), HAS_GCC = has("gcc"), HAS_ARM = has("arm-none-eabi-gcc"), HAS_QEMU = has("qemu-system-arm");
 const hasCmsis = (p: BoardPack) => p.files.Makefile!.includes("-I$(CMSIS)/core");
 
 const dirs: string[] = [];
@@ -174,13 +177,155 @@ describe("vector tables (PK-2)", () => {
   });
 });
 
+/**
+ * Runs firmware on QEMU for `seconds` and returns how fast its printed milliseconds ("t <ms>" lines) run against this
+ * computer's clock, which QEMU's keeps step with: the median over the gaps between lines, so that a pause of a busy
+ * computer in one gap does not count.
+ */
+async function qemuRate(dir: string, machine: string, seconds: number): Promise<number> {
+  const q = spawn("qemu-system-arm", ["-M", machine, "-kernel", path.join(dir, "firmware.elf"), "-nographic", "-monitor", "none", "-serial", "stdio"]);
+  const seen: { ms: number; at: number }[] = [];
+  let partial = "";
+  q.stdout.setEncoding("utf8").on("data", (d: string) => {
+    const lines = (partial + d).split("\n");
+    partial = lines.pop()!;
+    for (const l of lines) { const m = /^t (\d+)\r?$/.exec(l); if (m) seen.push({ ms: Number(m[1]), at: performance.now() }); }
+  });
+  await new Promise((resolve) => { setTimeout(() => q.kill(), seconds * 1000); q.on("exit", resolve); });
+  expect(seen.length).toBeGreaterThan(5);
+  const rates = seen.slice(1).map((s, i) => (s.ms - seen[i]!.ms) / Math.max(s.at - seen[i]!.at, 1)).sort((x, y) => x - y);
+  return rates[Math.floor(rates.length / 2)]!;
+}
+
 describe("LM3S6965 tick on QEMU (PK-4)", () => {
-  it("times the tick from QEMU's 12.5 MHz when RCC holds QEMU's reset value, and from SystemCoreClock otherwise", () => {
-    const c = MAKE_PACKS.find((p) => p.id === "lm3s6965-baremetal")!.files["bsp/board.c"]!;
-    expect(c).toMatch(/#define SYSCTL_RCC\s+REG\(0x400FE060u\)/);
-    expect(c).toMatch(/#define TICK_HZ\s+\(SYSCTL_RCC == 0x078E3AC0u \? 12500000u : SystemCoreClock\)/);
+  const lm = MAKE_PACKS.find((p) => p.id === "lm3s6965-baremetal")!;
+  const ticker = (setup = "") => `#include "board.h"\n#include <stdio.h>\nint main(void)\n{\n    board_init();\n${setup}    for (;;) { printf("t %lu\\n", (unsigned long)millis()); delay_ms(250); }\n}\n`;
+
+  it("tells QEMU from the chip once, in board_init(), by the reset value of RCC: later the same value is the chip on its crystal", () => {
+    const c = lm.files["bsp/board.c"]!;
+    expect(c).toMatch(/void board_init\(void\)\n\{\n    s_qemu = \(SYSCTL_RCC == 0x078E3AC0u && SystemCoreClock == CPU_HZ\) \? 1u : 0u;/);
+    expect(c).toMatch(/#define TICK_HZ\s+\(s_qemu != 0u \? qemu_hz\(\) : SystemCoreClock\)/);
+    expect(c).not.toMatch(/TICK_HZ[^\n]*0x078E3AC0/);
     // The definition comes before the tick code that uses it.
     expect(c.indexOf("#define TICK_HZ")).toBeLessThan(c.indexOf("#ifndef TICK_HZ"));
+  });
+
+  // QEMU's tick follows this computer's clock only while the computer is idle: a 4% error is measured only on request.
+  it.runIf(HAS_MAKE && HAS_ARM && HAS_QEMU && Boolean(process.env.DEPLOYABLE_TEST_TIMING))("keeps time on QEMU's lm3s6965evb from reset (QEMU runs it at 12.5 MHz, not 12)", async () => {
+    const dir = await project(lm, { "src/main.c": ticker() });
+    const r = make(dir, []);
+    expect(r.status, r.out).toBe(0);
+    expect(Math.abs(await qemuRate(dir, "lm3s6965evb", 4) - 1)).toBeLessThan(0.025);
+  });
+
+  // Here the error would be over threefold: a band wide enough for a busy computer still shows it.
+  it.runIf(HAS_MAKE && HAS_ARM && HAS_QEMU)("keeps time on QEMU after the application moves the clock with RCC2", async () => {
+    // USERCC2 with SYSDIV2 = 4: 200 MHz / 5 = 40 MHz, on QEMU as from the chip's PLL.
+    const dir = await project(lm, { "src/main.c": ticker("    *(volatile uint32_t *)0x400FE070u = (1u << 31) | (4u << 23);\n    SystemCoreClock = 40000000u;\n    board_clock_changed();\n") });
+    const r = make(dir, []);
+    expect(r.status, r.out).toBe(0);
+    expect(Math.abs(await qemuRate(dir, "lm3s6965evb", 3) - 1)).toBeLessThan(0.5);
+  });
+});
+
+describe("Netduino 2 pins (PK-8)", () => {
+  // Secret Labs' firmware for the board: the user LED and USART1's pins, each written as port * 16 + pin.
+  const selector = readFileSync(path.resolve("tests/fixtures/packs/netduino2_platform_selector.h"), "utf8");
+  const pin = (n: number) => `P${String.fromCharCode(65 + (n >> 4))}${n & 15}`;
+  const column = (name: string, i: number) => Number(new RegExp(`#define ${name}\\s*\\{([^}]*)\\}`).exec(selector)![1]!.split(",")[i]!.trim());
+  const usart1 = new RegExp("#define STM32_UART\\s*\\{([^}]*)\\}").exec(selector)![1]!.split(",").map((s) => s.trim()).indexOf("USART1");
+  const led = pin(Number(/#define STM32_GPIO_USER_LED\s+(0x[0-9A-Fa-f]+)/.exec(selector)![1]));
+  const tx = pin(column("STM32_UART_TX_PIN", usart1)), rx = pin(column("STM32_UART_RX_PIN", usart1));
+  const f205 = MAKE_PACKS.find((p) => p.id === "stm32f205-baremetal")!;
+
+  it("drives the board's own LED, and puts the console where the board has USART1, off the LED's pin", () => {
+    expect([led, tx, rx]).toEqual(["PA10", "PB6", "PB7"]);
+    expect(f205.reserved![led]).toMatch(/LED/);
+    expect(f205.reserved![tx]).toMatch(/console UART TX \(USART1/);
+    expect(f205.reserved![rx]).toMatch(/console UART RX \(USART1/);
+    expect(Object.keys(f205.reserved!).sort()).toEqual([led, tx, rx].sort());
+    const c = f205.files["bsp/board.c"]!;
+    expect(c).toMatch(/GPIOA_MODER = \(GPIOA_MODER & ~\(3u << 20\)\) \| \(1u << 20\);\s+\/\* PA10: output \*\//);
+    expect(c).toMatch(/GPIOA_BSRR = on \? \(1u << 10\) : \(1u << \(10 \+ 16\)\);/);
+    expect(c).toMatch(/GPIOB_MODER = \(GPIOB_MODER & ~\(0xFu << 12\)\) \| \(0xAu << 12\);\s+\/\* PB6, PB7: alternate function \*\//);
+    expect(c).toMatch(/GPIOB_AFRL  = \(GPIOB_AFRL & ~\(0xFFu << 24\)\) \| \(0x77u << 24\);\s+\/\* AF7 = USART1 \*\//);
+    expect(f205.brief).toContain("user LED on PA10");
+  });
+
+  it("leaves the console's port alone when the console is not built in", () => {
+    for (const p of MAKE_PACKS.filter((x) => /STM32F[24]/.test(x.name))) {
+      const c = p.files["bsp/board.c"]!;
+      const init = /void board_init\(void\)\n\{([\s\S]*?)\n\}/.exec(c)![1]!;
+      const port = /console UART TX \(USART1/.test(p.reserved!.PA9 ?? "") ? "GPIOA" : "GPIOB";
+      expect(init, p.id).not.toContain(`${port} clock`);
+      expect(/static void console_init\(void\)\n\{([\s\S]*?)\n\}/.exec(c)![1], p.id).toContain(`${port} clock`);
+    }
+  });
+});
+
+describe("vector tables against the vendor's start-up files (PK-5)", () => {
+  // The vector tables of the start-up files of the releases the packs name (tests/fixtures/packs/, cut down).
+  const vendor: Record<string, string> = {
+    "stm32g431-nucleo-baremetal": "startup_stm32g431xx.s", "stm32f405-baremetal": "startup_stm32f405xx.s",
+    "stm32f205-baremetal": "startup_stm32f205xx.s", "stm32f100-baremetal": "startup_stm32f100xb.s", "nrf51-microbit-baremetal": "gcc_startup_nrf51.S",
+  };
+  it.each(Object.entries(vendor))("%s: every position names the vendor's handler, and board.c's interrupt numbers are the vendor's", (id, file) => {
+    const p = MAKE_PACKS.find((x) => x.id === id)!;
+    const startup = startupVectors(readFileSync(path.resolve("tests/fixtures/packs", file), "utf8"))!;
+    expect(Object.keys(startup).length).toBeGreaterThan(20);
+    expect(packVectors(p.files["bsp/startup.c"]!)!.handlers).toEqual(startup);
+    const rows = checkInterrupts(p, { startup, sources: {}, missing: {} });
+    expect(rows.filter((r) => r.result !== "match"), JSON.stringify(rows)).toEqual([]);
+    expect(rows.some((r) => /CONSOLE_IRQN/.test(r.item))).toBe(true);
+  });
+
+  it("every bare-metal pack but the LM3S6965 (whose maker's start-up code names no handlers) is held to a vendor file", () => {
+    expect(MAKE_PACKS.map((p) => p.id).filter((id) => !vendor[id])).toEqual(["lm3s6965-baremetal"]);
+  });
+});
+
+/** ST's CMSIS device headers and Arm's core headers, where a Zephyr workspace on this computer has them. */
+const HAL = [process.env.ZEPHYR_BASE ? path.join(process.env.ZEPHYR_BASE, "..", "modules", "hal") : "", path.join(os.homedir(), ".deployable", "zephyr", "ws", "modules", "hal")]
+  .find((d) => d && existsSync(path.join(d, "stm32", "stm32cube")) && existsSync(path.join(d, "cmsis", "CMSIS", "Core", "Include")));
+
+/** The C type and the field name CMSIS gives a register board.c writes as PERIPHERAL_REGISTER. */
+function cmsisRegister(name: string): { base: string; type: string; field: string } | undefined {
+  const m = /^([A-Z]+\d*)_(\w+)$/.exec(name);
+  if (!m) return undefined;
+  const [, periph, reg] = m as unknown as [string, string, string];
+  const field = reg === "AFRL" ? "AFR[0]" : reg === "AFRH" ? "AFR[1]" : reg;
+  if (/^GPIO[A-K]$/.test(periph)) return { base: `${periph}_BASE`, type: "GPIO_TypeDef", field };
+  if (/^(US|LPU|U)ART\d$/.test(periph)) return { base: `${periph}_BASE`, type: "USART_TypeDef", field };
+  if (periph === "RCC" || periph === "FLASH" || periph === "PWR") return { base: `${periph}_BASE`, type: `${periph}_TypeDef`, field };
+  if (periph === "SYST") return { base: "SysTick_BASE", type: "SysTick_Type", field: { CSR: "CTRL", RVR: "LOAD", CVR: "VAL", CALIB: "CALIB" }[reg] ?? reg };
+  if (periph === "SCB") return { base: "SCB_BASE", type: "SCB_Type", field };
+  return undefined;
+}
+
+describe("registers against ST's CMSIS headers", () => {
+  const stm32 = MAKE_PACKS.filter((p) => hasCmsis(p));
+  it.runIf(Boolean(HAL) && HAS_ARM).each(stm32.map((p) => [p.id, p] as const))("%s: every register address and clock-enable bit board.c writes is the header's", async (_, p) => {
+    const family = /-I\$\(CMSIS\)\/device\/(\w+)/.exec(p.files.Makefile!)![1]!;
+    const device = /-D(STM32\w+)/.exec(p.files.Makefile!)![1]!;
+    const c = p.files["bsp/board.c"]!;
+    const asserts: string[] = [];
+    for (const [, name, addr] of c.matchAll(/^#define\s+(\w+)\s+REG\((0x[0-9A-Fa-f]+)u\)/gm)) {
+      const r = cmsisRegister(name!);
+      expect(r, `${name}: no CMSIS name for it here`).toBeDefined();
+      asserts.push(`_Static_assert(${r!.base} + offsetof(${r!.type}, ${r!.field}) == ${addr}u, "${name}");`);
+    }
+    // Clock enables, as board.c writes them: RCC_REG |= (1u << n) | ...;  /* GPIOA, GPIOC clocks */
+    for (const [, reg, expr, note] of c.matchAll(/^\s*RCC_(\w+)\s*\|=\s*([^;]+);\s*\/\*\s*([^*]+?)\s*\*\//gm)) {
+      const bits = [...expr!.matchAll(/\(1u << (\d+)\)/g)].map((b) => b[1]!);
+      const names = note!.match(/\b(GPIO[A-K]|(?:US|LPU|U)ART\d)\b/g) ?? [];
+      expect(names.length, `${reg}: ${note}`).toBe(bits.length);
+      names.forEach((n, i) => asserts.push(`_Static_assert(RCC_${reg}_${family === "f1" ? n.replace(/^GPIO/, "IOP") : n}EN == (1u << ${bits[i]}), "RCC_${reg} ${n}");`));
+    }
+    expect(asserts.length).toBeGreaterThan(10);
+    const dir = await project(p, { "regs.c": `#include <stddef.h>\n#include "stm32${family}xx.h"\n${asserts.join("\n")}\n` });
+    const cpu = /^CFLAGS\s*=\s*(.*?) -mthumb/m.exec(p.files.Makefile!)![1]!.split(" ");
+    const r = spawnSync("arm-none-eabi-gcc", [...cpu, "-mthumb", "-std=c11", "-fsyntax-only", `-D${device}`, "-I", path.join(HAL!, "cmsis", "CMSIS", "Core", "Include"), "-I", path.join(HAL!, "stm32", "stm32cube", `stm32${family}xx`, "soc"), "regs.c"], { cwd: dir, encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(0);
   });
 });
 
@@ -190,9 +335,48 @@ describe("Zephyr brief (PK-6)", () => {
       expect(brief).not.toMatch(/Do not write or change them|Do not use drivers/);
       expect(brief).toContain("CONFIG_GPIO=y");
       expect(brief).toContain("DT_ALIAS(led0)");
-      expect(brief).toContain("keep its console lines");
+      expect(brief).toContain("keep the lines it has");
     }
   });
+});
+
+describe("Zephyr boards that exist only as QEMU machines", () => {
+  // QEMU 8.2 runs lm3s6965evb at 200 MHz / 16 (hw/arm/stellaris.c) and mps2-an521 at 20 MHz (hw/arm/mps2-tz.c);
+  // Zephyr's boards assume 12 and 25 MHz, so its time ran 4% fast and 20% slow there.
+  // verify builds the same project for native_sim, whose cycle counter counts microseconds: QEMU's clock in prj.conf
+  // reached that build too, and there k_cycle_get_32() timed 1 s as 80 ms (50 ms on the AN521). Zephyr reads
+  // boards/<board>.conf (the board's name and qualifiers joined with _) for that board's builds alone.
+  const QEMU_BOARDS = [["zephyr-qemu-cortex-m3", 12_500_000, "boards/qemu_cortex_m3.conf"], ["zephyr-mps2-an521", 20_000_000, "boards/mps2_an521_cpu0.conf"]] as const;
+  it.each(QEMU_BOARDS)("%s: Zephyr gets QEMU's core clock for this board's builds alone", (id, hz, file) => {
+    const p = ZEPHYR_PACKS.find((x) => x.id === id)!;
+    expect(p.files["prj.conf"]).toContain("CONFIG_UART_CONSOLE=y");
+    expect(p.files["prj.conf"]).not.toContain("SYS_CLOCK_HW_CYCLES_PER_SEC");
+    expect(p.files[file]).toMatch(new RegExp(`^CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC=${hz}$`, "m"));
+    for (const brief of [p.brief, leanBrief(p)]) expect(brief).toContain(file);
+  });
+
+  it("leaves the clock alone on boards that are real hardware", () => {
+    for (const p of ZEPHYR_PACKS.filter((x) => !QEMU_BOARDS.some(([id]) => id === x.id))) {
+      expect(p.files["prj.conf"], p.id).not.toContain("SYS_CLOCK_HW_CYCLES_PER_SEC");
+      expect(Object.keys(p.files).filter((f) => f.startsWith("boards/")), p.id).toEqual([]);
+    }
+  });
+
+  // Zephyr's own choice of settings files, for the boards and for the simulated board verify builds.
+  const zephyr = findZephyr();
+  it.runIf(Boolean(zephyr) && has("west") && HAS_ARM)("Zephyr applies the clock to the QEMU boards and not to native_sim", async () => {
+    const files = Object.assign({ "src/main.c": "int main(void) { return 0; }\n" }, ...QEMU_BOARDS.map(([id]) => ZEPHYR_PACKS.find((x) => x.id === id)!.files));
+    const dir = await project(ZEPHYR_PACKS[0]!, files);
+    const configure = (board: string, out: string) => new Promise<string>((resolve) => {
+      const env = { ...process.env, ...(/^native_sim/.test(board) ? { ZEPHYR_TOOLCHAIN_VARIANT: "host" } : toolchainEnv(board)) };
+      const w = spawn("west", ["build", "--cmake-only", "-p", "always", "-b", board, "-d", out, "."], { cwd: dir, env, stdio: "ignore" });
+      const config = path.join(dir, out, "zephyr", ".config");
+      w.on("exit", () => resolve(existsSync(config) ? readFileSync(config, "utf8") : `(${board}: not configured)`));
+    });
+    const hz = (config: string) => /^CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC=(\d+)$/m.exec(config)?.[1];
+    const [sim, m3, an521] = await Promise.all([configure("native_sim/native/64", "b-sim"), configure("qemu_cortex_m3", "b-m3"), configure("mps2/an521/cpu0", "b-an521")]);
+    expect([hz(sim), hz(m3), hz(an521)]).toEqual(["1000000", "12500000", "20000000"]);
+  }, 180_000);
 });
 
 describe("leanBrief", () => {
@@ -215,6 +399,13 @@ describe("leanBrief", () => {
     if (p.hardware) expect(b).toContain(p.hardware.drive);
   });
 
+  it("names make flash as the way onto the board where the board has no USB drive to copy to", () => {
+    const lm = MAKE_PACKS.find((p) => p.id === "lm3s6965-baremetal")!, g4 = MAKE_PACKS.find((p) => p.id === "stm32g431-nucleo-baremetal")!;
+    expect(lm.hardware).toBeUndefined();
+    expect(leanBrief(lm).split("\n").at(-1)).toBe("On the board: make flash (openocd).");
+    expect(leanBrief(g4).split("\n").at(-1)).toMatch(/^On the board: copy firmware\.bin onto the NOD_G431RB drive .* Or make flash \(st-flash or openocd\)\.$/);
+  });
+
   it("the full brief and the Makefile name the cmsis target only where there is one", () => {
     for (const p of MAKE_PACKS) {
       const phony = /^\.PHONY:(.*)$/m.exec(p.files.Makefile!)![1]!;
@@ -222,5 +413,54 @@ describe("leanBrief", () => {
       expect(/targets are [^.]*cmsis/.test(p.brief), p.id).toBe(hasCmsis(p));
       expect(p.brief.includes("vendor headers are fetched"), p.id).toBe(hasCmsis(p));
     }
+  });
+});
+
+describe("the starter tool's words", () => {
+  it("lists bare-metal starters and Zephyr project files apart, each once, with where it runs", () => {
+    const list = starterList();
+    const [bare, zephyr] = list.split("\n\n");
+    for (const p of BOARD_PACKS) {
+      expect(list.split(`- ${p.id}: `).length, p.id).toBe(2);
+      expect(p.buildSystem === "make" ? bare : zephyr, p.id).toContain(`- ${p.id}: `);
+    }
+    expect(bare).toMatch(/^Bare-metal starter code/);
+    expect(zephyr).toMatch(/^Zephyr project files/);
+    expect(list).toContain("stm32g431-nucleo-baremetal: STM32G431 (NUCLEO-G431RB). No emulator: it runs on the board only");
+  });
+
+  it.each(BOARD_PACKS.map((p) => [p.id, p] as const))("%s: the reply is short, names the files and points at the API on disk", (_, p) => {
+    const r = starterReply(p);
+    expect(r.length).toBeLessThanOrEqual(1800);
+    expect(r).toContain(leanBrief(p));
+    for (const f of Object.keys(p.files)) expect(r).toContain(f);
+    expect(r).not.toContain("#ifndef BOARD_H");
+    expect(r).not.toMatch(/Not installed|also holds/);
+    expect(starterReply(p, { full: true })).toContain(p.brief);
+  });
+
+  it("says which tools this computer lacks for a pack, and how to get them, and only those", () => {
+    const nrf = BOARD_PACKS.find((p) => p.id === "nrf51-microbit-baremetal")!, g4 = BOARD_PACKS.find((p) => p.id === "stm32g431-nucleo-baremetal")!;
+    const none = starterReply(nrf, { installed: () => false });
+    expect(none).toContain("Not installed on this computer: arm-none-eabi-gcc (to build), make (to build), gcc (to run the unit tests: build action test), qemu-system-arm (to simulate).");
+    // Debian's compiler package only recommends the C library (nano.specs, libc_nano): an install without
+    // recommended packages could not link anything.
+    expect(none).toContain("sudo apt install gcc-arm-none-eabi libnewlib-arm-none-eabi make gcc qemu-system-arm");
+    expect(none).toContain("brew install --cask gcc-arm-embedded");
+    expect(none).toContain("Ask the person before installing anything.");
+    expect(none).not.toContain("git");
+    // No emulator for the G431, and its vendor headers are fetched with git.
+    const g = starterReply(g4, { installed: (c) => c !== "git" && c !== "qemu-system-arm" });
+    expect(g).toContain("Not installed on this computer: git (to fetch the vendor's headers on the first build).");
+    expect(starterReply(g4, { installed: () => true })).not.toContain("Not installed");
+    expect(starterReply(BOARD_PACKS.find((p) => p.buildSystem === "zephyr")!, { installed: () => false })).not.toContain("Not installed");
+  });
+
+  it("names the other kind of starter's files the folder still holds", () => {
+    const bare = BOARD_PACKS.find((p) => p.buildSystem === "make")!, zephyr = BOARD_PACKS.find((p) => p.buildSystem === "zephyr")!;
+    expect(otherStarterFiles(bare)).toEqual(["CMakeLists.txt", "boards/mps2_an521_cpu0.conf", "boards/qemu_cortex_m3.conf", "prj.conf"]);
+    expect(otherStarterFiles(zephyr)).toEqual(["Makefile", "bsp/board.c", "bsp/board.h", "bsp/link.ld", "bsp/startup.c"]);
+    expect(starterReply(bare, { leftover: ["CMakeLists.txt", "prj.conf"] })).toContain("The folder also holds CMakeLists.txt, prj.conf, from the other kind of starter, which this one does not use: with prj.conf there, a build that does not name system make takes the project for a Zephyr one. Delete them if the person agrees.");
+    expect(starterReply(zephyr, { leftover: ["Makefile"] })).toContain("The folder also holds Makefile, from the other kind of starter, which this one does not use. Delete it if the person agrees.");
   });
 });

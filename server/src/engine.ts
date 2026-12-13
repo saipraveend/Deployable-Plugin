@@ -246,6 +246,9 @@ export class Engine {
     if (!full) return { ok: false, report: "Firmware path escapes the project directory." };
     const seconds = p.seconds ?? 5;
     const r = await simulate({ engine: p.engine, machine: p.machine, firmware: full, seconds, uart: p.uart, ...(p.send !== undefined ? { send: p.send } : {}), ...(p.sendAfterMs !== undefined ? { sendAfterMs: p.sendAfterMs } : {}), signal: ctx.signal, onOutput: ctx.onOutput });
+    // As for a missing analyser: an emulator that is not installed, or a run refused before it started, says nothing
+    // about the code, so it is not recorded (it could otherwise be linked to a requirement as a failed run).
+    if (r.notRun) return { ok: false, report: r.report };
     return this.finish(dir, ctx, "simulate", "simulated", r, r.ok ? `${p.engine} ${p.machine}: ran ${seconds} s` : `${p.engine} ${p.machine}: failed`, `${p.engine} ${p.machine} ${rel}`, { engine: p.engine, machine: p.machine, firmware: rel, seconds });
   }
 

@@ -5,6 +5,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { toolEnv } from "./exec.js";
 
 /**
  * Vendor knowledge: the chip makers' own MCP servers (ST, Nordic, Espressif, …), reached from the
@@ -32,7 +34,9 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
  *
  * `mcpJson` reads the servers an installer wrote for coding agents (ST's `cube agentic-ai setup`
  * writes one). Without `search`, the search tool is found by its name and its text argument.
- * `$NAME` in env and headers is taken from the bench's own environment, so secrets stay out of the file.
+ * `$NAME` and `${NAME}` in env and headers ("Bearer $ACME_TOKEN") are taken from the bench's own environment, so
+ * secrets stay out of the file; `$$` is a `$` of the value's own. A server started as a command gets the bench's environment without its secrets
+ * (tokens, keys, passwords), plus what its entry names in `env`: a vendor's code is given only the secrets it is meant to have.
  */
 
 export interface SourceConfig {
@@ -63,8 +67,13 @@ export interface Snippet {
 
 interface Server {
   name: string;
-  open: () => Promise<Client>;
+  /** Connects the client given to the server, and initializes the session. */
+  open: (c: Client) => Promise<void>;
+  /** The server runs as a process the bench started. */
+  process?: boolean;
   client?: Client;
+  /** The connection being opened, shared by look-ups that ask for it at the same moment, and its client, so close() can end it without waiting. */
+  connecting?: { client: Client; done: Promise<Client> };
   searchTools?: { tool: string; queryArg: string; extra?: Record<string, unknown> }[];
   /** A tool that opens one document by its id, used when a search returns ids rather than text. */
   fetchTool?: { tool: string; idArg: string } | null;
@@ -72,6 +81,8 @@ interface Server {
   errataTool?: ErrataTool | null;
   /** The tags a search can be narrowed by, when the server offers them (null: it does not). */
   tags?: { label: string; id?: string }[] | null;
+  /** The tags being asked for, shared by look-ups that need them at the same moment. */
+  tagsAsked?: Promise<void>;
   tagsTool?: string | null;
   /** The search takes tag ids (ST: UUIDs from kb_get_tags) rather than tag names. */
   tagsById?: boolean;
@@ -111,17 +122,57 @@ export function expandVars(value: string, vars: Record<string, string | undefine
   return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (_, name: string, fallback?: string) => vars[name] ?? fallback ?? "");
 }
 
-/** `$NAME` takes NAME from the bench's environment. */
-const fromEnv = (v: string) => (v.startsWith("$") ? (process.env[v.slice(1)] ?? "") : v);
+/**
+ * `$NAME`, `${NAME}` and `${NAME:-default}` anywhere in a value take NAME from the bench's environment: "Bearer
+ * $ACME_TOKEN". `$$` is a `$` of the value's own ("pa$$word" is pa$word).
+ */
+export const fromEnv = (v: string, env: Record<string, string | undefined> = process.env) =>
+  v.replace(/\$(?:(\$)|\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))/g, (_, dollar?: string, braced?: string, fallback?: string, bare?: string) => (dollar ? "$" : (env[braced ?? bare!] ?? fallback ?? "")));
 const envOf = (e?: Record<string, string>) => Object.fromEntries(Object.entries(e ?? {}).map(([k, v]) => [k, fromEnv(v)]));
 
-/** A tool that searches: named like a search, and taking one text argument for the question. */
-export function findSearchTools(tools: { name: string; description?: string; inputSchema?: { properties?: Record<string, { type?: string }>; required?: string[] } }[]) {
+type ToolInfo = {
+  name: string;
+  description?: string;
+  inputSchema?: { properties?: Record<string, { type?: string }>; required?: string[] };
+  /** What the server says the tool does (MCP tool annotations). */
+  annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
+};
+
+/** The words of a tool's name: "searchDocs", "search-docs" and "search_docs" are "search", "docs". */
+const nameWords = (name: string) => name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+const READ_VERBS = /^(get|fetch|read|retrieve|open|search|query|find|lookup|look|list|ask|show|describe|view)$/;
+const WRITE_VERBS = /^(create|add|update|edit|modify|set|put|patch|delete|remove|drop|clear|submit|send|post|publish|write|save|insert|upload|reply|vote|subscribe|contact|escalate|notify|assign|raise|comment|cancel|order|buy|purchase)$/;
+/** People, or a place people read: a tool that asks them hands the question on to them (ask_expert, ask_community). */
+const PEOPLE = /^(experts?|engineers?|fae|support|community|forums?|humans?|people|staff|team|moderators?)$/;
+
+/**
+ * A tool that changes something on the vendor's side (opens a ticket, posts feedback, deletes a document) or hands
+ * the question to people (ask_expert, contact_support), by what the server says of it or by the first verb of its name
+ * ("create_task", "kb_delete_doc"; not "get_post"). The bench only reads, and a look-up calls tools with the user's
+ * question: such a tool is never called, whatever else its name says.
+ */
+const writes = (t: ToolInfo) => {
+  if (t.annotations?.readOnlyHint === true) return false;
+  if (t.annotations?.readOnlyHint === false || t.annotations?.destructiveHint === true) return true;
+  const words = nameWords(t.name);
+  const at = words.findIndex((w) => READ_VERBS.test(w) || WRITE_VERBS.test(w));
+  const verb = words[at];
+  return verb !== undefined && (WRITE_VERBS.test(verb) || (verb === "ask" && words.slice(at + 1).some((w) => PEOPLE.test(w))));
+};
+
+/**
+ * A tool that searches: a word of its name says so (search, query, lookup, find, ask), and it takes one text argument
+ * for the question. The name alone counts: descriptions mention searches in passing ("a document a search found"), and
+ * "ask" or "doc" inside other words (create_task, get_document) is no search. A tool that opens one document by its id
+ * is not one either: it would be sent the question as the id.
+ */
+export function findSearchTools(tools: ToolInfo[]) {
   const out: { tool: string; queryArg: string; extra?: Record<string, unknown> }[] = [];
   for (const t of tools) {
-    if (!/search|query|lookup|find|docs?|knowledge|ask/i.test(`${t.name} ${t.description ?? ""}`)) continue;
+    if (!nameWords(t.name).some((w) => /^(search(es|ing)?|query|queries|lookup|look|find|ask)$/.test(w)) || writes(t)) continue;
     const props = t.inputSchema?.properties ?? {};
-    const arg = ["query", "q", "question", "text", "search", "prompt", "input"].find((k) => props[k]?.type === "string") ?? Object.keys(props).find((k) => props[k]?.type === "string");
+    const arg = ["query", "q", "question", "text", "search", "prompt", "input"].find((k) => props[k]?.type === "string")
+      ?? Object.keys(props).find((k) => props[k]?.type === "string" && !/(^|_)(id|ids|uuid|uri|url|path|key)$/i.test(k.replace(/([a-z0-9])([A-Z])/g, "$1_$2")));
     // Tools that need more than the question cannot be called blindly.
     const otherRequired = (t.inputSchema?.required ?? []).filter((r) => r !== arg);
     if (!arg || otherRequired.length) continue;
@@ -144,13 +195,11 @@ function textOf(result: unknown): string {
   return content.map((c) => c.text ?? c.resource?.text ?? "").filter(Boolean).join("\n").trim();
 }
 
-type ToolInfo = { name: string; description?: string; inputSchema?: { properties?: Record<string, { type?: string }>; required?: string[] } };
-
 /** A tool that opens one document: named like a fetch, taking one text argument naming the document. */
 export function findFetchTool(tools: ToolInfo[]): { tool: string; idArg: string } | null {
   for (const t of tools) {
     if (!/get|fetch|read|retrieve|open|document|content|chunk|page|detail/i.test(t.name)) continue;
-    if (/search|query|list/i.test(t.name)) continue;
+    if (/search|query|list/i.test(t.name) || writes(t)) continue;
     const props = t.inputSchema?.properties ?? {};
     const arg = ["id", "label", "name", "doc", "document", "document_id", "doc_id", "key", "uri", "url", "path", "reference"].find((k) => props[k]?.type === "string");
     const otherRequired = (t.inputSchema?.required ?? []).filter((r) => r !== arg);
@@ -162,7 +211,7 @@ export function findFetchTool(tools: ToolInfo[]): { tool: string; idArg: string 
 /** A tool that reports errata: named for errata, taking a part number and, optionally, a list of peripherals. */
 export function findErrataTool(tools: ToolInfo[]): ErrataTool | null {
   for (const t of tools) {
-    if (!/errat/i.test(`${t.name} ${t.description ?? ""}`)) continue;
+    if (!/errat/i.test(`${t.name} ${t.description ?? ""}`) || writes(t)) continue;
     const props = t.inputSchema?.properties ?? {};
     const partArg = Object.keys(props).find((k) => props[k]?.type === "string" && /part|series|device|mcu|chip|product/i.test(k));
     if (!partArg) continue;
@@ -175,7 +224,7 @@ export function findErrataTool(tools: ToolInfo[]): ErrataTool | null {
 
 /** A tool that lists the tags a search can be filtered by. */
 export function findTagsTool(tools: ToolInfo[]): string | null {
-  const t = tools.find((x) => /tags?$/i.test(x.name) && /get|list/i.test(x.name) && !(x.inputSchema?.required ?? []).length);
+  const t = tools.find((x) => /tags?$/i.test(x.name) && /get|list/i.test(x.name) && !(x.inputSchema?.required ?? []).length && !writes(x));
   return t?.name ?? null;
 }
 
@@ -183,13 +232,17 @@ export function findTagsTool(tools: ToolInfo[]): string | null {
 export function tagsFor(target: string, tags: string[]): string[] {
   const words = target.toLowerCase().split(/\s+/).filter(Boolean);
   const norm = (t: string) => t.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const maker = /^(stm32|nrf|esp32|lpc|mimxrt|atsam|samd|efr32|cc)/;
   // The part after the maker's prefix: "g431rb" in "stm32g431rb", so a short family tag such as "G4" can match.
-  const rests = words.map((w) => norm(w).replace(/^(stm32|nrf|esp32|lpc|mimxrt|atsam|samd|efr32|cc)/, "")).filter(Boolean);
+  const rests = words.map((w) => norm(w).replace(maker, "")).filter(Boolean);
   const hits = tags.filter((t) => {
     const n = norm(t);
     if (n.length >= 6) return words.some((w) => norm(w).startsWith(n) || (n.length >= 8 && norm(w).includes(n))); // "STM32G4", "NUCLEO-G431RB"
     // "G4" fits "g431rb"; one letter or a bare number is too broad to narrow anything.
-    return n.length >= 2 && /[a-z]/.test(n) && /\d/.test(n) && rests.some((w) => w.startsWith(n));
+    if (n.length < 2 || !/[a-z]/.test(n) || !/\d/.test(n)) return false;
+    // A short family tag with the maker's prefix ("nRF52" for nrf52840, "LPC55" for lpc55s69), or the chip itself
+    // ("ESP32" for an esp32). The maker's prefix alone ("STM32" for stm32g431rb, "ESP32" for esp32c3) says nothing.
+    return rests.some((w) => w.startsWith(n)) || words.some((w) => norm(w) === n || (norm(w).startsWith(n) && n.length > (maker.exec(norm(w))?.[0].length ?? 0)));
   });
   return hits.sort((a, b) => norm(b).length - norm(a).length).slice(0, 2);
 }
@@ -216,6 +269,14 @@ export function kindsOf(peripherals: string[]): string[] {
   return [...new Set(kindMap(peripherals).values())];
 }
 
+/** "flash" said of the chip's flash memory, not of flashing a board: its wait states, erasing, pages, or data kept in it. */
+const FLASH_MEMORY = new RegExp([
+  String.raw`\b(?:wait[- ]?states?|latency|eras(?:e|ed|es|ing)|option[- ]bytes?|ecc|eeprom|read[- ]?out[- ]protection|write[- ]protection|unlock)\b`,
+  String.raw`\bflash[- ](?:memory|pages?|sectors?|banks?|controller|interface|registers?)\b`,
+  String.raw`\b(?:in|into|from)\s+(?:the\s+)?(?:internal\s+|on-chip\s+)?flash\b`,
+  String.raw`\b(?:writ(?:e|es|ing)|stor(?:e|es|ing)|sav(?:e|es|ing))\b[^.?!]{0,40}?\bto\s+(?:the\s+)?(?:internal\s+)?flash\b`,
+].join("|"), "i");
+
 /**
  * The peripheral names a question is about, as the chip's maker names them. With the chip's own peripheral list,
  * the names are the chip's: a peripheral the question names outright (UART0, FTM1, SERCOM2), and for a plain word
@@ -224,13 +285,17 @@ export function kindsOf(peripherals: string[]): string[] {
  */
 export function peripheralsIn(query: string, chip?: ChipNames): string[] {
   // A word of the question; the name used when the chip's own are not known; the abbreviation such kinds carry in their names.
-  const map: [RegExp, string, RegExp | "clock"][] = [
+  const map: [RegExp | ((q: string) => boolean), string, RegExp | "clock"][] = [
     // Instance names count too: "ADC1", "SPI2", "FDCAN1", "USART3", "TIM15".
-    [/\b(u?s?art\d*|serial|printf|lpuart\d*)\b/i, "USART", /UART|USART/], [/\b(gpio\w*|led|button|pin)\b/i, "GPIO", /^GPIO|^PORT/], [/\b(timer|(?:lp)?tim\d*|pwm|systick)\b/i, "TIM", /TIM|PWM/],
+    [/\b((?:lp)?u(?:s)?art\d*|serial|printf)\b/i, "USART", /UART|USART/], [/\b(gpio\w*|led|button|pin)\b/i, "GPIO", /^GPIO|^PORT/], [/\b(timer|(?:lp)?tim\d*|pwm|systick)\b/i, "TIM", /TIM|PWM/],
     [/\badc\d*\b/i, "ADC", /ADC/], [/\bdac\d*\b/i, "DAC", /DAC/], [/\bspi\d*\b/i, "SPI", /SPI/], [/\bi2c\d*\b/i, "I2C", /I2C|^TWI/], [/\bdma\d*\b/i, "DMA", /DMA/], [/\b(rcc|clock|pll)\b/i, "RCC", "clock"],
-    [/\bflash\b/i, "FLASH", /FLASH/], [/\b(fdcan\d*|can\d*)\b/i, "FDCAN", /CAN/], [/\busb\b/i, "USB", /USB/], [/\b(rtc)\b/i, "RTC", /^RTC/], [/\b(iwdg|wwdg|watchdog)\b/i, "IWDG", /WDG|WDT|WDOG/], [/\bcomp\d*|comparator\b/i, "COMP", /^COMP|CMP/],
+    // English words that are also peripheral names count only as names: "flash" the board is no FLASH question unless
+    // the memory is (its wait states, erasing, pages, or data written to it); "Can you" is no CAN, and "compile" no COMP.
+    [(q) => /\bFLASH\b/.test(q) || (/\bflash\b/i.test(q) && FLASH_MEMORY.test(q)), "FLASH", /FLASH/],
+    [(q) => /\b(?:FDCAN\d*|fdcan\d*|CAN\d*|can\d+)\b/.test(q) || /\bcan[- ]?(?:bus(?![- ]?faults?\b)|fd)\b/i.test(q), "FDCAN", /CAN/],
+    [/\busb\b/i, "USB", /USB/], [/\b(rtc)\b/i, "RTC", /^RTC/], [/\b(iwdg|wwdg|watchdog)\b/i, "IWDG", /WDG|WDT|WDOG/], [/\b(?:comp\d*|comparator)\b/i, "COMP", /^COMP|CMP/],
   ];
-  const asked = map.filter(([re]) => re.test(query));
+  const asked = map.filter(([re]) => (typeof re === "function" ? re(query) : re.test(query)));
   if (!chip?.peripherals.length) return [...new Set(asked.map(([, name]) => name))];
   const instances = kindMap(chip.peripherals);
   const kinds = [...new Set(instances.values())];
@@ -240,8 +305,11 @@ export function peripheralsIn(query: string, chip?: ChipNames): string[] {
     if (sort === "clock") out.push(...(chip.clockController ? [chip.clockController.toUpperCase()] : []));
     else out.push(...kinds.filter((k) => sort.test(k)));
   }
-  // Peripherals the question names outright, by instance or by kind, whatever sort they are.
-  for (const w of query.toUpperCase().split(/[^A-Z0-9_]+/)) {
+  // Peripherals the question names outright, by instance or by kind, whatever sort they are: written as a name is, in
+  // capitals or with its number ("CAN", "can1"), not an English word that happens to be one ("Can you", "flash it").
+  for (const word of query.split(/[^A-Za-z0-9_]+/)) {
+    if (word !== word.toUpperCase() && !/\d/.test(word)) continue;
+    const w = word.toUpperCase();
     const kind = kinds.includes(w) ? w : instances.get(w);
     if (kind && w.length >= 2) out.push(kind);
   }
@@ -511,6 +579,10 @@ export function boundErrata(errata: Erratum[], perPeripheral = ERRATA_PER_PERIPH
 
 export class Knowledge {
   private servers = new Map<string, Server[]>();
+  /** Connections being closed after they failed, so close() can wait for their processes to end. */
+  private closing = new Set<Promise<void>>();
+  /** How long a vendor's server is given to answer one request. */
+  callTimeoutMs = CALL_TIMEOUT_MS;
 
   constructor(
     private readonly sources: SourceConfig[],
@@ -538,20 +610,20 @@ export class Knowledge {
     const known = this.servers.get(s.id);
     if (known) return known;
     const servers: Server[] = [];
-    const add = (name: string, cfg: { url?: string; type?: string; headers?: Record<string, string>; command?: string; args?: string[]; env?: Record<string, string>; cwd?: string }) => {
+    // `expanded`: the values were expanded already (an .mcp.json's ${NAME}), and a "$" left in them is the value's own.
+    const add = (name: string, cfg: { url?: string; type?: string; headers?: Record<string, string>; command?: string; args?: string[]; env?: Record<string, string>; cwd?: string }, expanded = false) => {
+      const values = (e?: Record<string, string>) => (expanded ? { ...e } : envOf(e));
       if (cfg.url) {
         const url = new URL(cfg.url);
-        servers.push({ name, open: async () => {
-          const c = new Client({ name: "deployable-bench", version: "1" });
-          const requestInit = { headers: envOf(cfg.headers) };
-          await c.connect(cfg.type === "sse" ? new SSEClientTransport(url, { requestInit }) : new StreamableHTTPClientTransport(url, { requestInit }));
-          return c;
+        servers.push({ name, open: async (c) => {
+          const requestInit = { headers: values(cfg.headers) };
+          await c.connect(cfg.type === "sse" ? new SSEClientTransport(url, { requestInit }) : new StreamableHTTPClientTransport(url, { requestInit }), { timeout: this.callTimeoutMs });
         } });
       } else if (cfg.command) {
-        servers.push({ name, open: async () => {
-          const c = new Client({ name: "deployable-bench", version: "1" });
-          await c.connect(new StdioClientTransport({ command: cfg.command!, args: cfg.args ?? [], env: { ...(process.env as Record<string, string>), ...envOf(cfg.env) }, cwd: cfg.cwd, stderr: "ignore" }));
-          return c;
+        servers.push({ name, process: true, open: async (c) => {
+          // The bench's environment without its secrets, as builds get it; what the entry names is passed as it says.
+          const env = Object.fromEntries(Object.entries(toolEnv()).filter((e): e is [string, string] => e[1] !== undefined));
+          await c.connect(new StdioClientTransport({ command: cfg.command!, args: cfg.args ?? [], env: { ...env, ...values(cfg.env) }, cwd: cfg.cwd, stderr: "ignore" }), { timeout: this.callTimeoutMs });
         } });
       }
     };
@@ -572,17 +644,72 @@ export class Knowledge {
           ...(cfg.env ? { env: Object.fromEntries(Object.entries(cfg.env).map(([k, v]) => [k, x(v)])) } : {}),
           ...(cfg.headers ? { headers: Object.fromEntries(Object.entries(cfg.headers).map(([k, v]) => [k, x(v)])) } : {}),
           cwd: dir,
-        });
+        }, true);
       }
     } else add(s.id, s);
     this.servers.set(s.id, servers);
     return servers;
   }
 
+  /**
+   * The server's connection, opened once: look-ups that ask for it at the same moment share one, so no second process
+   * is started for a server and left running.
+   */
+  private async connect(server: Server): Promise<Client> {
+    if (server.client) return server.client;
+    if (!server.connecting) {
+      const c = new Client({ name: "deployable-bench", version: "1" });
+      // The connection has ended (its process exited: it crashed, or was closed). One that ends by itself is not used
+      // again: the next look-up opens a new one instead of failing on it.
+      const ended = new Promise<void>((done) => {
+        c.onclose = () => {
+          if (server.client === c) { server.client = undefined; server.searchTools = undefined; }
+          done();
+        };
+      });
+      const done = server.open(c).then(
+        () => (server.client = c),
+        (e: unknown) => {
+          // The SDK closes a connection that could not be opened, without waiting for its process to end: it is
+          // waited for here (a stopped process is killed within seconds), so close() can wait for it too.
+          if (server.process) this.track(Promise.race([ended, new Promise<void>((r) => setTimeout(r, 5000).unref())]));
+          throw e;
+        },
+      ).finally(() => { server.connecting = undefined; });
+      server.connecting = { client: c, done };
+    }
+    return server.connecting.done;
+  }
+
+  /** Remembers a connection being closed, so close() can wait for its process to end. */
+  private track(closed: Promise<unknown>) {
+    const p = closed.then(() => {}, () => {});
+    this.closing.add(p);
+    void p.finally(() => this.closing.delete(p));
+  }
+
+  /**
+   * Asks the server over its connection. A request that fails or times out leaves the connection in doubt: it is closed,
+   * which ends a vendor's process, and the next look-up opens a new one. (A tool that answers with an error answered.)
+   */
+  private async ask<T>(server: Server, request: (c: Client) => Promise<T>): Promise<T> {
+    const plainly = (e: unknown) => (e instanceof McpError && e.code === ErrorCode.RequestTimeout ? new Error(`no answer within ${this.callTimeoutMs >= 1000 ? `${Math.round(this.callTimeoutMs / 1000)} s` : `${this.callTimeoutMs} ms`}`) : e);
+    const client = await this.connect(server).catch((e: unknown) => { throw plainly(e); });
+    try {
+      return await request(client);
+    } catch (e) {
+      if (server.client === client) {
+        server.client = undefined;
+        server.searchTools = undefined;
+      }
+      this.track(client.close());
+      throw plainly(e);
+    }
+  }
+
   private async searchTools(server: Server, s: SourceConfig) {
-    server.client ??= await server.open();
     if (!server.searchTools) {
-      const tools = (await server.client.listTools()).tools as ToolInfo[];
+      const tools = (await this.ask(server, (c) => c.listTools(undefined, { timeout: this.callTimeoutMs }))).tools as ToolInfo[];
       server.searchTools = s.search ? [s.search] : findSearchTools(tools as never);
       server.fetchTool = s.fetch ?? findFetchTool(tools);
       server.errataTool = findErrataTool(tools);
@@ -595,36 +722,46 @@ export class Knowledge {
   }
 
   private async call(server: Server, name: string, args: Record<string, unknown>) {
-    const result = await Promise.race([
-      server.client!.callTool({ name, arguments: args }),
-      new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timed out")), CALL_TIMEOUT_MS)),
-    ]);
+    // The SDK's own timeout cancels the request with the server, and leaves no timer behind.
+    const result = await this.ask(server, (c) => c.callTool({ name, arguments: args }, undefined, { timeout: this.callTimeoutMs }));
     return { text: textOf(result), error: Boolean((result as { isError?: boolean }).isError) };
   }
 
-  /** The server's tags, asked once per bench start. */
+  /**
+   * The server's tags, asked once per bench start. A look-up made while they are being asked waits for them: searched
+   * without them, it would find other chips' pages, and that answer would be kept for a week. Where they could not
+   * be had this throws, and they are asked for again by the next look-up.
+   */
   private async tagsOf(server: Server): Promise<{ label: string; id?: string }[]> {
-    if (server.tags !== undefined) return server.tags ?? [];
-    server.tags = null;
-    if (!server.tagsTool) return [];
-    try {
-      const r = await this.call(server, server.tagsTool, {});
-      const out: { label: string; id?: string }[] = [];
-      const walk = (v: unknown) => {
-        if (typeof v === "string") out.push({ label: v });
-        else if (Array.isArray(v)) v.forEach(walk);
-        else if (v && typeof v === "object") {
-          const o = v as Record<string, unknown>;
-          const label = ["label", "name", "tag", "title"].map((k) => o[k]).find((x) => typeof x === "string") as string | undefined;
-          const id = ["id", "uuid", "tag_id"].map((k) => o[k]).find((x) => typeof x === "string") as string | undefined;
-          if (label || id) out.push({ label: label ?? id!, ...(id ? { id } : {}) });
-          else Object.values(o).forEach(walk);
-        }
-      };
-      try { walk(JSON.parse(r.text)); } catch { out.push(...r.text.split(/[\n,]+/).map((t) => ({ label: t.trim() })).filter((t) => t.label)); }
-      server.tags = out.filter((t, i) => t.label.length < 80 && out.findIndex((x) => x.label === t.label) === i);
-    } catch { /* no tags then */ }
+    if (server.tags === undefined) {
+      server.tagsAsked ??= this.askTags(server).finally(() => { server.tagsAsked = undefined; });
+      await server.tagsAsked;
+    }
     return server.tags ?? [];
+  }
+
+  /**
+   * Sets the server's tags once they are known (null where it has none). A failed request, or a tags tool that
+   * answers with an error ("503 Service Unavailable"), leaves them not known: the error's text is no tag.
+   */
+  private async askTags(server: Server): Promise<void> {
+    if (!server.tagsTool) return void (server.tags = null);
+    const r = await this.call(server, server.tagsTool, {});
+    if (r.error) throw new ToolAnswerError(server.name, r.text, "tags tool");
+    const out: { label: string; id?: string }[] = [];
+    const walk = (v: unknown) => {
+      if (typeof v === "string") out.push({ label: v });
+      else if (Array.isArray(v)) v.forEach(walk);
+      else if (v && typeof v === "object") {
+        const o = v as Record<string, unknown>;
+        const label = ["label", "name", "tag", "title"].map((k) => o[k]).find((x) => typeof x === "string") as string | undefined;
+        const id = ["id", "uuid", "tag_id"].map((k) => o[k]).find((x) => typeof x === "string") as string | undefined;
+        if (label || id) out.push({ label: label ?? id!, ...(id ? { id } : {}) });
+        else Object.values(o).forEach(walk);
+      }
+    };
+    try { walk(JSON.parse(r.text)); } catch { out.push(...r.text.split(/[\n,]+/).map((t) => ({ label: t.trim() })).filter((t) => t.label)); }
+    server.tags = out.filter((t, i) => t.label.length < 80 && out.findIndex((x) => x.label === t.label) === i);
   }
 
   /** The tags to narrow a search to the board, as the server wants them: by id or by name. */
@@ -674,7 +811,9 @@ export class Knowledge {
     if (!sources.length) return { snippets: [], errors: [], cached: false };
     // The names asked for are part of what was asked: a search made with the chip's names is cached apart from one made without.
     const names = opts.chip?.peripherals.length ? [peripheralsIn(query, opts.chip)] : [];
-    const key = createHash("sha256").update(JSON.stringify(["v3", target.toLowerCase(), sources.map((s) => s.id), query.trim().toLowerCase(), ...names])).digest("hex").slice(0, 32);
+    // v4: answers kept before then may hold what a tool that opens a document by id, or one that writes, said when it
+    // was called with the question as if it were a search; they are not read.
+    const key = createHash("sha256").update(JSON.stringify(["v4", target.toLowerCase(), sources.map((s) => s.id), query.trim().toLowerCase(), ...names])).digest("hex").slice(0, 32);
     const file = path.join(this.cacheDir, `${key}.json`);
     try {
       const hit = JSON.parse(await readFile(file, "utf8")) as { at: number; snippets: Snippet[] };
@@ -688,7 +827,11 @@ export class Knowledge {
         try {
           const searchTools = await this.searchTools(server, s);
           // Narrow to the board's chip family where the server has tags for it; widen again if that finds nothing.
-          const tags = await this.boardTags(server, target);
+          // Tags that could not be had leave the search wide, and say so: it is then not kept as this source's answer.
+          const tags = await this.boardTags(server, target).catch((e: unknown) => {
+            errors.push(`${e instanceof ToolAnswerError ? e.message : `${server.name}: ${(e as Error).message}`}; the search was not narrowed to the board's chip`);
+            return [] as string[];
+          });
           for (const t of searchTools) {
             const base = { ...(t.extra ?? {}), [t.queryArg]: query };
             let r = await this.call(server, t.tool, tags.length ? { ...base, tags } : base);
@@ -729,12 +872,8 @@ export class Knowledge {
             }
           }
         } catch (e) {
+          // A broken connection was closed by ask() and is reopened next time; a tool that answered with an error is asked again over the same one.
           errors.push(e instanceof ToolAnswerError ? e.message : `${server.name}: ${(e as Error).message}`);
-          // A broken connection is reopened next time. A tool that answered with an error is asked again over the same one.
-          if (!(e instanceof ToolAnswerError)) {
-            server.client = undefined;
-            server.searchTools = undefined;
-          }
         }
       }
     }
@@ -803,13 +942,9 @@ export class Knowledge {
           const about = (x: Erratum) => names.some((n) => x.peripheral === n || (x.peripheral.length >= 2 && (x.peripheral.startsWith(n) || n.startsWith(x.peripheral))));
           errata.push(...(whole ? found.filter(about) : found));
         } catch (e) {
+          // A broken connection was closed by ask() and is reopened next time; a tool that answered with an error is asked again over the same one.
           errors.push(e instanceof ToolAnswerError ? e.message : `${server.name}: ${(e as Error).message}`);
           if (asking) toolFailed = true;
-          // A broken connection is reopened next time. A tool that answered with an error is asked again over the same one.
-          if (!(e instanceof ToolAnswerError)) {
-            server.client = undefined;
-            server.searchTools = undefined;
-          }
         }
       }
     }
@@ -839,8 +974,7 @@ export class Knowledge {
     for (const s of sources) {
       for (const server of await this.serversOf(s)) {
         try {
-          server.client ??= await server.open();
-          const tools = (await server.client.listTools()).tools as ToolInfo[];
+          const tools = (await this.ask(server, (c) => c.listTools(undefined, { timeout: this.callTimeoutMs }))).tools as ToolInfo[];
           lines.push(`${server.name}: connected, ${tools.length} tool(s):`);
           for (const t of tools) {
             const props = Object.entries(t.inputSchema?.properties ?? {}).map(([k, v]) => `${k}${(t.inputSchema?.required ?? []).includes(k) ? "" : "?"}: ${v.type ?? "?"}`);
@@ -851,8 +985,9 @@ export class Knowledge {
           lines.push(`  open documents with: ${server.fetchTool ? `${server.fetchTool.tool}(${server.fetchTool.idArg})` : "none found"}`);
           if (server.errataTool) lines.push(`  errata with: ${server.errataTool.tool}(${server.errataTool.partArg}${server.errataTool.peripheralsArg ? `, ${server.errataTool.peripheralsArg}` : ""})`);
           if (server.tagsTool) {
-            const all = (await this.tagsOf(server)).map((t) => t.label);
-            lines.push(`  tags: ${all.length} (${all.slice(0, 12).join(", ")}${all.length > 12 ? ", …" : ""}); for this board: ${tagsFor(target, all).join(", ") || "none"}${server.tagsById ? " (sent by id)" : ""}`);
+            const all = await this.tagsOf(server).then((t) => t.map((x) => x.label), (e: Error) => e);
+            if (all instanceof Error) lines.push(`  tags: could not be listed: ${all.message}`);
+            else lines.push(`  tags: ${all.length} (${all.slice(0, 12).join(", ")}${all.length > 12 ? ", …" : ""}); for this board: ${tagsFor(target, all).join(", ") || "none"}${server.tagsById ? " (sent by id)" : ""}`);
           }
           // One raw answer, so the shape of what the server returns can be seen.
           if (search[0]) {
@@ -929,8 +1064,7 @@ export class Knowledge {
         L.push("", `=============== ${server.name} (${s.vendor})`);
         let tools: ToolInfo[] = [];
         try {
-          server.client ??= await server.open();
-          tools = (await server.client.listTools()).tools as ToolInfo[];
+          tools = (await this.ask(server, (c) => c.listTools(undefined, { timeout: this.callTimeoutMs }))).tools as ToolInfo[];
         } catch (e) {
           L.push(`FAILED to connect: ${(e as Error).message}`);
           continue;
@@ -942,12 +1076,13 @@ export class Knowledge {
           const r = await timed(server, server.tagsTool, {});
           L.push(`--- ${server.tagsTool}() (${r.ms} ms): ${cut(r.text.replace(/\s+/g, " "), 2500)}`);
           server.tags = undefined;
-          const all = await this.tagsOf(server);
-          L.push(`    parsed ${all.length} tags; chosen for this board: ${JSON.stringify(tagsFor(target, all.map((x) => x.label)))}; sent as ${JSON.stringify(await this.boardTags(server, target))}`);
+          // Tags that could not be had are shown as such, and the probe goes on without them.
+          const all = await this.tagsOf(server).catch((e: Error) => (L.push(`    tags NOT READ: ${e.message}`), undefined));
+          if (all) L.push(`    parsed ${all.length} tags; chosen for this board: ${JSON.stringify(tagsFor(target, all.map((x) => x.label)))}; sent as ${JSON.stringify(await this.boardTags(server, target))}`);
         }
         const t = search[0];
         if (t) {
-          const tags = await this.boardTags(server, target);
+          const tags = await this.boardTags(server, target).catch(() => [] as string[]);
           const base = { ...(t.extra ?? {}), [t.queryArg]: questions[0]! };
           show(`${t.tool} ${JSON.stringify(base)} (no tags)`, await timed(server, t.tool, base));
           if (tags.length) show(`${t.tool} with the board's tags ${JSON.stringify(tags)}`, await timed(server, t.tool, { ...base, tags }));
@@ -978,7 +1113,16 @@ export class Knowledge {
     return L;
   }
 
+  /** Closes every connection, also one still being opened and those closed after a failure, so no vendor process outlives the bench. */
   async close() {
-    for (const list of this.servers.values()) for (const s of list) await s.client?.close().catch(() => {});
+    // All at once: a process that does not end when its input does is stopped only after a few seconds.
+    await Promise.all([...this.servers.values()].flat().map(async (s) => {
+      // One still being opened is closed as it is, not waited for: its server may never answer.
+      const c = s.client ?? s.connecting?.client;
+      s.client = undefined;
+      s.searchTools = undefined;
+      await c?.close().catch(() => {});
+    }));
+    await Promise.all([...this.closing]);
   }
 }

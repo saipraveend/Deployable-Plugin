@@ -4,9 +4,10 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";
-import { canvasState, fingerprint, linkEvidence, readRequirements, recordEvidence, writeRequest } from "./canvas.js";
+import { canvasState, fingerprint, linkEvidence, readEvidence, readRequirements, recordEvidence, writeRequest } from "./canvas.js";
+import { Knowledge } from "./knowledge.js";
 import { buildMcp, clientAddress, narrowFacts, type BridgeOptions } from "./server.js";
-import { WorkspaceStore } from "./workspace.js";
+import { artifactsIn, WorkspaceStore } from "./workspace.js";
 
 /**
  * The tools as an agent run on its own meets them (the plugin: stdio, lean): what it may and may not record, and
@@ -145,6 +146,50 @@ describe("results an agent may record", () => {
   });
 });
 
+describe("the tools lean mode offers", () => {
+  it("offers the chip makers' errata and search only where a knowledge source is configured", async () => {
+    const names = async (extra: Partial<BridgeOptions>) => (await (await bench(extra)).client.listTools()).tools.map((t) => t.name);
+    const without = await names({});
+    expect(without).toContain("device_facts");
+    expect(without).not.toContain("device_errata");
+    expect(without).not.toContain("knowledge_search");
+    const root = await mkdtemp(path.join(os.tmpdir(), "knowledge-"));
+    const file = path.join(root, "knowledge.json");
+    await writeFile(file, JSON.stringify({ sources: [{ id: "st", vendor: "STMicroelectronics", appliesTo: "^stm32", command: "true" }] }));
+    const knowledge = await Knowledge.load(file, path.join(root, "cache"));
+    const withSource = await names({ knowledge });
+    expect(withSource).toEqual(expect.arrayContaining(["device_errata", "knowledge_search"]));
+    // The flow's own tools still come first: a model reads the list in order.
+    expect(withSource.slice(0, 3)).toEqual(["plan", "verify", "result_page"]);
+    expect(withSource).not.toContain("knowledge_sources");
+    await knowledge.close();
+  });
+});
+
+describe("starter code", () => {
+  it("lists both kinds, writes a pack with a short reply, names files of the other kind and refuses to replace the person's files", async () => {
+    const b = await bench();
+    const list = await b.call("starter", {});
+    expect(list.text).toMatch(/Bare-metal starter code/);
+    expect(list.text).toMatch(/Zephyr project files/);
+    expect(list.text).toMatch(/stm32f405-baremetal/);
+    await writeFile(path.join(b.dir, "prj.conf"), "CONFIG_GPIO=y\n");
+    const wrote = await b.call("starter", { board: "stm32f405-baremetal" });
+    expect(wrote.isError, wrote.text).toBe(false);
+    expect(wrote.text).toMatch(/^Wrote .*Makefile/);
+    expect(wrote.text).toMatch(/Write the application in src\/main\.c/);
+    expect(wrote.text).toMatch(/also holds prj\.conf/);
+    expect(wrote.text.length).toBeLessThan(2500);
+    const long = await b.call("starter", { board: "stm32f405-baremetal", full: true });
+    expect(long.text.length).toBeGreaterThan(wrote.text.length);
+    await writeFile(path.join(b.dir, "Makefile"), "all:\n\techo mine\n");
+    const refused = await b.call("starter", { board: "stm32f405-baremetal" });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toMatch(/Makefile with other content\. Nothing was written/);
+    expect(await readFile(path.join(b.dir, "Makefile"), "utf8")).toMatch(/echo mine/);
+  });
+});
+
 describe("plan", () => {
   it("keeps results for a list re-planned on the same request, and drops them when the request changes", async () => {
     const { dir, call } = await planned();
@@ -226,6 +271,16 @@ describe("the canvas", () => {
   });
 });
 
+describe("a build's files", () => {
+  it("lists the images that go on a board, newest first, without Zephyr's intermediate ones", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "artifacts-"));
+    await mkdir(path.join(dir, "build", "zephyr"), { recursive: true });
+    for (const f of ["zephyr_pre0.elf", "zephyr_pre1.elf", "zephyr.elf", "zephyr.hex", "zephyr.bin"]) await writeFile(path.join(dir, "build", "zephyr", f), f);
+    const listed = (await artifactsIn(dir)).map((a) => a.path).sort();
+    expect(listed).toEqual(["build/zephyr/zephyr.bin", "build/zephyr/zephyr.elf", "build/zephyr/zephyr.hex"].map((p) => p.split("/").join(path.sep)));
+  });
+});
+
 describe("a synced workspace", () => {
   it("does not prune the person's files through a folder that became a link leading out", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "prune-"));
@@ -273,5 +328,21 @@ describe("the facts of a chip, cut down to what the code uses", () => {
   it("says which names the chip does not have, and leaves the facts whole when nothing is asked", () => {
     expect(narrowFacts(facts, ["TIM17"]).missing.join(" ")).toMatch(/TIM17: no such peripheral or pin on STM32G431RBTx/);
     expect(narrowFacts(facts, undefined)).toBe(facts);
+  });
+});
+
+describe("an emulator run that never started", () => {
+  it("is not recorded as evidence, so it cannot be linked as a failed run", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "dp-sim-"));
+    await mkdir(path.join(dir, "build"), { recursive: true });
+    await writeFile(path.join(dir, "build", "firmware.elf"), "\x7fELF");
+    const { Engine } = await import("./engine.js");
+    const engine = new Engine({ allowFlash: false } as ConstructorParameters<typeof Engine>[0]);
+    const refused = await engine.simulate(dir, { engine: "qemu", machine: "Not A Machine!" });
+    expect(refused.ok).toBe(false);
+    expect(refused.report).toMatch(/Invalid QEMU machine name/);
+    expect(refused.evidence).toBeUndefined();
+    expect(await readEvidence(dir)).toEqual([]);
+    await rm(dir, { recursive: true, force: true });
   });
 });

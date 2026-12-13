@@ -10,6 +10,7 @@
  * artifact beside the chat in Claude, where an agent publishes it as it is.
  */
 import { readFile, readdir, writeFile, mkdir } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { CANVAS_DIR, STEP_NAME, canvasState, readEvidenceOutput, readRequest, type Evidence, type EvidenceLevel, type Link, type RequestRecord, type RequirementStatus, type RequirementView } from "./canvas.js";
 import { parseStated, refsOf, type Stated } from "./rules.js";
@@ -23,6 +24,17 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
 const WHERE: Record<EvidenceLevel, string> = { host: "on the build computer", simulated: "in a simulated run, not on hardware", traced: "in a traced run of the image, not on hardware", hardware: "on real hardware" };
 const STATUS: Record<RequirementStatus, [string, string]> = { verified: ["Passed", "ok"], failing: ["Failed", "bad"], inconclusive: ["Not decided", "todo"], stale: ["Out of date", "todo"], open: ["Not shown", "idle"] };
 
+/**
+ * Command output as the page shows it: the project's folder written as "." and the home folder as "~". A page is
+ * published and may be shared, and a full path names the person's account (/Users/<name>/…).
+ */
+export function tidyPaths(text: string, dir: string, home = os.homedir()): string {
+  let out = text;
+  for (const d of [...new Set([path.resolve(dir), dir])].filter((d) => d.length > 1)) out = out.split(d).join(".");
+  if (home && home.length > 1) out = out.split(home).join("~");
+  return out;
+}
+
 export interface SavedSignals { evidence: string; run: SignalRun; board?: BoardPins; checks: CheckResult[] }
 
 export async function readSignals(dir: string): Promise<SavedSignals | undefined> {
@@ -30,7 +42,57 @@ export async function readSignals(dir: string): Promise<SavedSignals | undefined
 }
 export async function writeSignals(dir: string, s: SavedSignals): Promise<void> {
   await mkdir(path.join(dir, CANVAS_DIR), { recursive: true });
-  await writeFile(path.join(dir, CANVAS_DIR, "signals.json"), JSON.stringify(s) + "\n");
+  await writeFile(path.join(dir, CANVAS_DIR, "signals.json"), JSON.stringify({ ...s, run: slimRun(s.run) }) + "\n");
+}
+
+/** A pin with more changes than this is kept for the page as its high time in each slice of the run (see slimRun). */
+const KEEP_CHANGES = 20_000;
+/**
+ * A run is read whole, up to about a million pin changes, and its checks are decided from every one of them. The page
+ * draws a pin with more than DENSE changes as BINS bands of the time it spent high, so a pin busier than KEEP_CHANGES
+ * is kept here as that high time in each of BINS × 25 slices: a pulse at the start of each slice, as long as the
+ * pin was high in it. It draws and plays as the raw changes do, and signals.json stays small.
+ */
+export function slimRun(run: SignalRun): SignalRun {
+  const slices = BINS * 25; // at most 12,000 changes kept for a pin, fewer than KEEP_CHANGES
+  const total = Math.max(1, run.seconds * 1000);
+  const w = total / slices;
+  const slim = (events: SignalRun["pins"]): SignalRun["pins"] => {
+    const byName = new Map<string, SignalRun["pins"]>();
+    for (const e of events) {
+      const list = byName.get(e.name);
+      if (list) list.push(e);
+      else byName.set(e.name, [e]);
+    }
+    if (![...byName.values()].some((l) => l.length > KEEP_CHANGES)) return events;
+    const out: SignalRun["pins"] = [];
+    for (const [name, list] of byName) {
+      if (list.length <= KEEP_CHANGES) { out.push(...list); continue; }
+      // The same reading of the changes as binary(): the level before the first, then a flip at each.
+      const ev = list.filter((e, i) => i === 0 || e.level !== list[i - 1]!.level);
+      const atStart = ev.filter((e) => e.ms <= 0).pop();
+      const v0 = atStart ? atStart.level : ((1 - ev[0]!.level) as 0 | 1);
+      const high = new Float64Array(slices);
+      const fill = (a: number, b: number) => {
+        for (let i = Math.floor(a / w); i < slices && i * w < b; i++) high[i]! += Math.max(0, Math.min(b, (i + 1) * w) - Math.max(a, i * w));
+      };
+      let level: number = v0;
+      let from = 0;
+      for (const at of [...ev.filter((e) => e.ms > 0).map((e) => e.ms), total]) { if (level) fill(from, Math.min(at, total)); from = at; level = 1 - level; }
+      // The level at 0 ms is the first slice's: binary() reads the change at 0 ms as the level before the first flip.
+      let now: 0 | 1 = high[0]! / w > 0.0005 ? 1 : 0;
+      out.push({ name, ms: 0, level: now });
+      const set = (ms: number, to: 0 | 1) => { if (now !== to) { out.push({ name, ms: Math.round(ms * 1e4) / 1e4, level: to }); now = to; } };
+      for (let i = 0; i < slices; i++) {
+        const share = high[i]! / w;
+        if (share >= 0.9995) set(i * w, 1);
+        else if (share <= 0.0005) set(i * w, 0);
+        else { set(i * w, 1); set(i * w + high[i]!, 0); }
+      }
+    }
+    return out;
+  };
+  return { ...run, pins: slim(run.pins), inputs: slim(run.inputs) };
 }
 
 // ── The run, as the page plays it ───────────────────────────────────────────────────────────────────────────────
@@ -48,7 +110,10 @@ const COLOURS: Record<string, string> = { red: "#ff453a", green: "#32d74b", yell
 
 function binary(events: { ms: number; level: number }[], seconds: number): Pick<Series, "v0" | "t" | "w" | "b"> {
   const ev = events.filter((e, i) => i === 0 || e.level !== events[i - 1]!.level);
-  const v0 = ev[0] ? (ev[0].ms <= 0 ? ev[0].level : 1 - ev[0].level) : 0;
+  // The level at the start is the last one set at 0 ms (a pin configured low, then set high at boot, both at 0 ms),
+  // or else the one before the first change.
+  const atStart = ev.filter((e) => e.ms <= 0).pop();
+  const v0 = atStart ? atStart.level : ev[0] ? 1 - ev[0].level : 0;
   const t = ev.filter((e) => e.ms > 0).map((e) => Math.round(e.ms * 1000) / 1000);
   if (t.length <= DENSE) return { v0, t };
   const total = Math.max(1, seconds * 1000);
@@ -177,7 +242,8 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   const seen = reqs.filter((r) => r.status === "verified" && lastOf(r)?.by === "user").length;
   const recorded = reqs.filter((r) => r.status === "verified" && r.level === "hardware" && lastOf(r)?.by !== "user").length;
   const onHardware = reqs.filter((r) => r.status === "verified" && r.level === "hardware").length;
-  const stated = request ? parseStated(request.stated.map((x) => (/^STATED\s*:/i.test(x) ? x : `STATED: ${x}`)).join("\n")) : [];
+  // A quote inside the quoted words is often written escaped (\"pressed\"): the person wrote it plain.
+  const stated = (request ? parseStated(request.stated.map((x) => (/^STATED\s*:/i.test(x) ? x : `STATED: ${x}`)).join("\n")) : []).map((x) => ({ ...x, quote: x.quote.replace(/\\(["'])/g, "$1") }));
   const run = saved ? ledger.get(saved.evidence) : undefined;
   const mainFile = files.find((f) => /(^|\/)main\.(c|cpp|cc)$/.test(f.rel));
   const manualOpen = reqs.filter((r) => r.method === "manual" && r.status !== "verified" && r.status !== "failing");
@@ -232,7 +298,14 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   };
   const asked = request ? `<blockquote>${esc(request.request)}</blockquote>${request.answers.length ? `<dl class="answers">${request.answers.map((a, i) => `<div><dt>A${i + 1}. ${esc(a.question)}</dt><dd>${esc(a.answer)}</dd></div>`).join("")}</dl>` : ""}` : `<p class="quiet">No request has been recorded.</p>`;
   const contexts = stated.filter((s) => s.context);
-  const reqView = `<h2>What you asked</h2>${asked}${contexts.length ? `<p class="quiet">Set aside as context, with nothing to build: ${contexts.map((s) => `“${esc(s.quote)}”`).join(", ")}.</p>` : ""}<h2>Requirements</h2>${total && !checked ? `<p class="warn">Not yet checked against your request.</p>` : ""}${total ? `<div class="cards">${reqs.map(card).join("")}</div>` : `<p class="quiet">No requirements yet.</p>`}`;
+  // What the image built for the board really wrote to the chip, from the latest register trace: on the page beside
+  // the requirements, marked when the code has changed since, and never presented as a run on the board.
+  const trace = [...state.evidence].reverse().find((e) => e.kind === "trace" && e.ok);
+  const account = trace ? ((await readEvidenceOutput(dir, trace.id)) ?? "").trim() : "";
+  const chipLines = account.split("\n").map((l) => l.trim()).filter(Boolean);
+  const chipHead = /^ON THE CHIP \((.*)\):?$/.exec(chipLines[0] ?? "");
+  const chipView = trace && chipLines.length ? `<h2>On the chip</h2><div class="onchip${trace.fingerprint !== state.fingerprint ? " old" : ""}"><p class="quiet">${esc(((h) => h.charAt(0).toUpperCase() + h.slice(1))(chipHead ? chipHead[1]! : "a register trace of the image built for the board, on a bare processor core; not a run on the board"))} (${esc(trace.id)}).${trace.fingerprint !== state.fingerprint ? " <em>The code has changed since this trace.</em>" : ""}</p><ul>${chipLines.slice(chipHead ? 1 : 0, 14).map((l) => `<li>${esc(l)}</li>`).join("")}</ul></div>` : "";
+  const reqView = `<h2>What you asked</h2>${asked}${contexts.length ? `<p class="quiet">Set aside as context, with nothing to build: ${contexts.map((s) => `“${esc(s.quote)}”`).join(", ")}${/[.!?]$/.test(contexts[contexts.length - 1]!.quote.trim()) ? "" : "."}</p>` : ""}<h2>Requirements</h2>${total && !checked ? `<p class="warn">Not yet checked against your request.</p>` : ""}${total ? `<div class="cards">${reqs.map(card).join("")}</div>` : `<p class="quiet">No requirements yet.</p>`}${chipView}`;
 
   // ── The bench ──
   const words = `${request?.request ?? ""} ${reqs.map((r) => `${r.title} ${r.statement}`).join(" ")}`.toLowerCase();
@@ -258,7 +331,7 @@ ${data ? `<div class="scope"><div class="controls"><button type="button" id="pla
   // ── The code and the log ──
   const codeView = files.length ? `<div class="files" role="tablist">${files.map((f, i) => `<button type="button" class="file" data-f="${i}" aria-pressed="${i === 0}">${esc(f.rel)}</button>`).join("")}</div>${files.map((f, i) => `<pre class="code" data-f="${i}" data-ext="${esc(path.extname(f.rel).toLowerCase() || path.basename(f.rel))}"${i ? " hidden" : ""}>${esc(f.text)}</pre>`).join("")}` : `<p class="quiet">The firmware's files appear here once they are written.</p>`;
   const lastBuild = state.evidence.findLast((e) => e.kind === "build");
-  const tail = lastBuild ? ((await readEvidenceOutput(dir, lastBuild.id)) ?? "").trim().split("\n").filter((l) => l.length < 300).slice(-14).join("\n") : "";
+  const tail = lastBuild ? tidyPaths(((await readEvidenceOutput(dir, lastBuild.id)) ?? "").trim().split("\n").filter((l) => l.length < 300).slice(-14).join("\n"), dir) : "";
   const logView = state.evidence.length ? `<ol class="log">${state.evidence.slice(-30).reverse().map((e) => `<li class="${e.ok ? "ok" : "bad"}"><span class="id">${esc(e.id)}</span><b>${esc(STEP_NAME[e.kind])}</b><span>${esc(e.summary)}${e.fingerprint !== state.fingerprint ? ` <em>older code</em>` : ""}</span><time datetime="${esc(e.at)}">${esc(e.at.slice(11, 16))}</time></li>`).join("")}</ol>${tail ? `<h2>Last build${lastBuild?.ok ? "" : " (failed)"}, final lines</h2><pre class="out">${esc(tail)}</pre>` : ""}` : `<p class="quiet">Every build and run is listed here with its time and result.</p>`;
 
   const tally = total && ran ? [[passed, "ok", "passed"], [failed, "bad", "failing"], [stale, "todo", "out of date"], [open + inconclusive, "idle", "not shown"]].filter(([n]) => n) as [number, string, string][] : [];
@@ -355,6 +428,7 @@ p{margin:0}
 blockquote{margin:0;padding:4px 0 4px 16px;border-left:4px solid var(--acc);font-size:19px;line-height:1.45;max-width:70ch}
 .answers{margin:12px 0 0;display:grid;gap:8px;font-size:15px}.answers dt{color:var(--mute)}.answers dd{margin:0;font-weight:600}
 .quiet{color:var(--mute);font-size:15px}.warn{color:var(--bad);font-weight:600;margin-bottom:8px}
+.onchip{border:1px solid var(--line);border-radius:12px;padding:14px 18px;max-width:880px}.onchip p{margin:0}.onchip ul{margin:8px 0 0;padding-left:18px}.onchip li{margin:4px 0}.onchip.old{opacity:.7}
 .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:12px}
 .req{border:1px solid var(--line);border-radius:12px;padding:14px 16px;display:grid;gap:8px;align-content:start;background:var(--bg)}
 .req.ok{border-left:4px solid var(--ok)}.req.bad{border-left:4px solid var(--bad)}.req.todo{border-left:4px solid var(--todo)}

@@ -1,5 +1,5 @@
 /**
- * Board packs: a verified starting point for a chip. The parts that are the same for every
+ * Board packs: a checked starting point for a chip. The parts that are the same for every
  * project on that chip, and that are easiest to get wrong (start-up code, the memory layout,
  * clock, tick and UART bring-up), are supplied here, so only the application has to be
  * written. Bare-metal packs all expose the same small API (bsp/board.h), so an application
@@ -7,7 +7,10 @@
  * rest to the RTOS.
  *
  * This file is plain data with no imports: the browser studio and the bench both use it.
- * Each pack is built and run on its emulator by the test suite and by `--self-test`.
+ * What is checked, and where: packs.test.ts builds every bare-metal pack where arm-none-eabi-gcc is installed, and
+ * holds its vector table to the vendor's start-up file (tests/fixtures/packs/) and its register addresses to ST's
+ * CMSIS headers where a Zephyr workspace has them. `--self-test` builds every pack and runs it on each emulator it
+ * is mapped to, timing its tick against the emulator's clock. Nothing here has been run on the boards themselves.
  */
 
 export type PackFiles = Record<string, string>;
@@ -516,9 +519,9 @@ SECTIONS
  * cmsis-device-f4 v2.6.9, cmsis-device-f2 v2.2.6, cmsis-device-f1 v4.3.5; Apache-2.0). Each becomes a weak
  * handler in the pack's start-up code, so an application only has to define, say, TIM2_IRQHandler.
  *
- * The tables are typed in, and checked: tests/packfacts.test.ts holds each to the vendor's start-up file position
- * by position, and scripts/check-packs.ts fetches those files again and compares (with the chip's SVD beside
- * them). They are not made from the SVD: it names some interrupts otherwise (DMA1_CH1 for DMA1_Channel1), and an
+ * The tables are typed in, and checked: packs.test.ts holds each to the vendor's start-up file of that release,
+ * position by position, with packfacts.ts (tests/fixtures/packs/ keeps those files' vector tables). They are not
+ * made from the SVD: it names some interrupts otherwise (DMA1_CH1 for DMA1_Channel1), and an
  * application's handler under the vendor's name would then never be called.
  */
 
@@ -872,17 +875,33 @@ Here is bsp/board.h:
 ${boardH}`;
 
 /* ───────────────────────────── STM32F2 / STM32F4 ───────────────────────────── */
-/* Register addresses and bit positions are checked against ST's CMSIS device headers by the test suite. */
+/* Register addresses and clock-enable bits are checked against ST's CMSIS device headers by packs.test.ts, where a
+ * Zephyr workspace on the computer has them; the other bit positions are written from the reference manual. */
 
-const STM32F4_BOARD_C = (emuHz?: number) => `
+/** A pin by port letter and number: ["C", 12] is PC12. */
+type Pin = [port: string, pin: number];
+const pinName = ([port, n]: Pin) => `P${port}${n}`;
+const hex = (n: number) => `0x${n.toString(16).toUpperCase().padStart(8, "0")}u`;
+
+/**
+ * Board code for the STM32F2 and STM32F4, whose GPIO and USART1 are laid out alike. `led` is the user LED (lit when
+ * high); USART1 is the console, on `tx` and the pin after it (AF7), the port QEMU's machines print from.
+ */
+const STM32F4_BOARD_C = (emuHz: number | undefined, led: Pin, tx: Pin) => {
+  const gpio = (port: string, offset: number) => hex(0x40020000 + 0x400 * (port.charCodeAt(0) - 65) + offset);
+  const [lp, ln] = led, [up, un] = tx, rx: Pin = [up, un + 1];
+  const afr = un < 8 ? "AFRL" : "AFRH";
+  if ((un + 1 < 8 ? "AFRL" : "AFRH") !== afr) throw new Error(`console pins ${pinName(tx)} and ${pinName(rx)} must share an alternate-function register`);
+  const enable = (port: string) => `(1u << ${port.charCodeAt(0) - 65})`;
+  return `
 #define RCC_CFGR     REG(0x40023808u)
 #define RCC_AHB1ENR  REG(0x40023830u)
 #define RCC_APB2ENR  REG(0x40023844u)
-#define GPIOA_MODER  REG(0x40020000u)
-#define GPIOA_AFRH   REG(0x40020024u)
-#define GPIOC_MODER  REG(0x40020800u)
-#define GPIOC_ODR    REG(0x40020814u)
-#define GPIOC_BSRR   REG(0x40020818u)
+#define GPIO${up}_MODER  REG(${gpio(up, 0x00)})
+#define GPIO${up}_${afr}   REG(${gpio(up, un < 8 ? 0x20 : 0x24)})
+#define GPIO${lp}_MODER  REG(${gpio(lp, 0x00)})
+#define GPIO${lp}_ODR    REG(${gpio(lp, 0x14)})
+#define GPIO${lp}_BSRR   REG(${gpio(lp, 0x18)})
 #define USART1_SR    REG(0x40011000u)
 #define USART1_DR    REG(0x40011004u)
 #define USART1_BRR   REG(0x40011008u)
@@ -890,9 +909,13 @@ const STM32F4_BOARD_C = (emuHz?: number) => `
 
 #define CPU_HZ 16000000u                         /* HSI, the clock after reset */${emuHz ? `
 /* QEMU does not model this chip's clock controller (its registers read as zero) and runs the core
- * at ${emuHz / 1e6} MHz, so the tick is timed from that there. On the chip, RCC_CR is never zero. */
+ * at ${emuHz / 1e6} MHz, so the tick is timed from that there. On the chip, RCC_CR is never zero.
+ * Renode's platform runs SysTick from a clock of its own whatever RCC says, and gives it in SYST_CALIB's TENMS as
+ * counts per 10 ms. That is more than the chip's own TENMS can be (its reference, HCLK/8 at the chip's top clock of
+ * ${emuHz / 1e6} MHz, counts ${emuHz / 800} in 10 ms), so a larger one is Renode's, and the tick is timed from it there. */
 #define RCC_CR       REG(0x40023800u)
-#define TICK_HZ      (RCC_CR == 0u ? ${emuHz}u : SystemCoreClock)` : ""}
+#define SYST_TENMS   (REG(0xE000E01Cu) & 0x00FFFFFFu)
+#define TICK_HZ      (RCC_CR == 0u ? ${emuHz}u : SYST_TENMS > ${emuHz / 800}u ? SYST_TENMS * 100u : SystemCoreClock)` : ""}
 ${SYSTICK_C}
 #ifndef BOARD_NO_CONSOLE${STM32_APB_C}
 static void uart_putc(char c)
@@ -937,11 +960,12 @@ void USART1_IRQHandler(void)
 
 static void console_init(void)
 {
+    RCC_AHB1ENR |= ${enable(up)};                    /* GPIO${up} clock */
     RCC_APB2ENR |= (1u << 4);                    /* USART1 clock */
-    (void)RCC_APB2ENR;                           /* let the clock start before touching the peripheral */
+    (void)RCC_APB2ENR;                           /* let the clocks start before touching the peripherals */
 
-    GPIOA_MODER = (GPIOA_MODER & ~(0xFu << 18)) | (0xAu << 18);        /* PA9, PA10: alternate function */
-    GPIOA_AFRH  = (GPIOA_AFRH & ~(0xFFu << 4)) | (0x77u << 4);         /* AF7 = USART1 */
+    ${`GPIO${up}_MODER = (GPIO${up}_MODER & ~(0xFu << ${2 * un})) | (0xAu << ${2 * un});`.padEnd(66)} /* ${pinName(tx)}, ${pinName(rx)}: alternate function */
+    ${`GPIO${up}_${afr}  = (GPIO${up}_${afr} & ~(0xFFu << ${4 * (un % 8)})) | (0x77u << ${4 * (un % 8)});`.padEnd(66)} /* AF7 = USART1 */
 
     console_baud();
     USART1_CR1 = (1u << 13) | (1u << 5) | (1u << 3) | (1u << 2);       /* enable, RXNE interrupt, TX, RX */
@@ -953,10 +977,10 @@ static void console_init(void)
 
 void board_init(void)
 {
-    RCC_AHB1ENR |= (1u << 0) | (1u << 2);        /* GPIOA, GPIOC clocks */
-    (void)RCC_AHB1ENR;                           /* let the clocks start before touching the ports */
+    RCC_AHB1ENR |= ${enable(lp)};                    /* GPIO${lp} clock */
+    (void)RCC_AHB1ENR;                           /* let the clock start before touching the port */
 
-    GPIOC_MODER = (GPIOC_MODER & ~(3u << 24)) | (1u << 24);            /* PC12: output */
+    ${`GPIO${lp}_MODER = (GPIO${lp}_MODER & ~(3u << ${2 * ln})) | (1u << ${2 * ln});`.padEnd(66)} /* ${pinName(led)}: output */
 
 #ifndef BOARD_NO_CONSOLE
     console_init();
@@ -968,14 +992,15 @@ void board_init(void)
  * cannot disturb a pin of the same port that an interrupt handler changes at the same moment. */
 void led_set(int on)
 {
-    GPIOC_BSRR = on ? (1u << 12) : (1u << (12 + 16));
+    GPIO${lp}_BSRR = on ? (1u << ${ln}) : (1u << (${ln} + 16));
 }
 
 void led_toggle(void)
 {
-    GPIOC_BSRR = (GPIOC_ODR & (1u << 12)) != 0u ? (1u << (12 + 16)) : (1u << 12);
+    GPIO${lp}_BSRR = (GPIO${lp}_ODR & (1u << ${ln})) != 0u ? (1u << (${ln} + 16)) : (1u << ${ln});
 }
 `;
+};
 
 /* ───────────────────────────── STM32G4 (NUCLEO-G431RB) ───────────────────────────── */
 
@@ -1097,9 +1122,13 @@ const STM32F1_BOARD_C = (emuHz?: number) => `
 
 #define CPU_HZ 8000000u                          /* HSI, the clock after reset */${emuHz ? `
 /* QEMU does not model this chip's clock controller (its registers read as zero) and runs the core
- * at ${emuHz / 1e6} MHz, so the tick is timed from that there. On the chip, RCC_CR is never zero. */
+ * at ${emuHz / 1e6} MHz, so the tick is timed from that there. On the chip, RCC_CR is never zero.
+ * Renode's platform runs SysTick from a clock of its own whatever RCC says, and gives it in SYST_CALIB's TENMS as
+ * counts per 10 ms. That is more than the chip's own TENMS can be (its reference, HCLK/8 at the chip's top clock of
+ * ${emuHz / 1e6} MHz, counts ${emuHz / 800} in 10 ms), so a larger one is Renode's, and the tick is timed from it there. */
 #define RCC_CR       REG(0x40021000u)
-#define TICK_HZ      (RCC_CR == 0u ? ${emuHz}u : SystemCoreClock)` : ""}
+#define SYST_TENMS   (REG(0xE000E01Cu) & 0x00FFFFFFu)
+#define TICK_HZ      (RCC_CR == 0u ? ${emuHz}u : SYST_TENMS > ${emuHz / 800}u ? SYST_TENMS * 100u : SystemCoreClock)` : ""}
 ${SYSTICK_C}
 #ifndef BOARD_NO_CONSOLE${STM32_APB_C}
 static void uart_putc(char c)
@@ -1331,10 +1360,20 @@ const LM3S_BOARD_C = `
 #define UART0_ICR    REG(0x4000C044u)
 
 #define CPU_HZ 12000000u                         /* the internal oscillator, the clock after reset */
-/* QEMU's model always runs the core at 200 MHz / (SYSDIV + 1), whatever RCC selects: 12.5 MHz with its reset value,
- * 0x078E3AC0, so the tick is timed from that there. The chip resets to 0x078E3AD1 (internal oscillator, no divider). */
+/* QEMU's model runs the core at 200 MHz / (SYSDIV + 1), whatever oscillator RCC selects: 12.5 MHz from reset. It also
+ * resets RCC to 0x078E3AC0, where the chip resets to 0x078E3AD1 (internal oscillator). board_init() tells the two
+ * apart by that before anything changes RCC (later, 0x078E3AC0 is also the chip on its 8 MHz crystal), and on QEMU
+ * the tick is timed from QEMU's clock: RCC2's divider where USERCC2 selects it, else RCC's. */
 #define SYSCTL_RCC   REG(0x400FE060u)
-#define TICK_HZ      (SYSCTL_RCC == 0x078E3AC0u ? 12500000u : SystemCoreClock)
+#define SYSCTL_RCC2  REG(0x400FE070u)
+static uint32_t s_qemu;                          /* 1 on QEMU's model of the chip */
+static uint32_t qemu_hz(void)
+{
+    const uint32_t rcc2 = SYSCTL_RCC2;
+    const uint32_t div = (rcc2 & (1u << 31)) != 0u ? (rcc2 >> 23) & 0x3Fu : (SYSCTL_RCC >> 23) & 0xFu;
+    return 200000000u / (div + 1u);
+}
+#define TICK_HZ      (s_qemu != 0u ? qemu_hz() : SystemCoreClock)
 ${SYSTICK_C}
 #ifndef BOARD_NO_CONSOLE
 static void uart_putc(char c)
@@ -1398,6 +1437,7 @@ static void console_init(void)
 
 void board_init(void)
 {
+    s_qemu = (SYSCTL_RCC == 0x078E3AC0u && SystemCoreClock == CPU_HZ) ? 1u : 0u;
     SYSCTL_RCGC2 |= (1u << 0) | (1u << 5);       /* GPIOA, GPIOF clocks */
     (void)SYSCTL_RCGC2;                          /* let the clocks start */
 
@@ -1512,16 +1552,31 @@ CONFIG_UART_CONSOLE=y
 CONFIG_BOOT_BANNER=n
 `;
 
+/**
+ * For a board that exists only as a QEMU machine: the core clock QEMU really gives it, where Zephyr's board assumes
+ * another. Zephyr times everything from that figure, so without the line every time runs off by their ratio there.
+ * It goes in the board's own settings file, not prj.conf: verify builds the same project for native_sim, whose cycle
+ * counter counts microseconds, and there this figure would make k_cycle_get_32() time 1 s as 80 ms.
+ */
+const QEMU_CLOCK = (machine: string, qemuHz: number, zephyrHz: number) => `# QEMU's ${machine} runs the core at ${qemuHz / 1e6} MHz, not the ${zephyrHz / 1e6} MHz Zephyr's board assumes:
+# Zephyr's time is counted from this (QEMU 8.2, hw/arm). Zephyr reads this file, as well as prj.conf, only when it
+# builds for this board. Keep it.
+CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC=${qemuHz}
+`;
+
 /** Pins on a Zephyr board, by the board's own devicetree names: the same names plan gives and verify drives. */
 const ZEPHYR_PINS = "LEDs and buttons with GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios) (led0 to led3, sw0, sw1) and gpio_pin_configure_dt, gpio_pin_set_dt, gpio_pin_get_dt; analogue inputs with ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0) and 1; PWM outputs with PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0)) to pwm_led3";
 
-const ZEPHYR_BRIEF = (board: string, chip: string) => `This is a Zephyr RTOS application for the Zephyr board "${board}" (${chip}). The project already contains CMakeLists.txt, which compiles every src/*.c (do not change it), and prj.conf, which sets up the console.
+/** What a pack's boards/<board>.conf is for, in the briefs. */
+const BOARD_CONF_NOTE = (file: string) => `${file} gives Zephyr the core clock QEMU runs this board at, for this board's builds only: leave it as it is.`;
+
+const ZEPHYR_BRIEF = (board: string, chip: string, boardConf?: string) => `This is a Zephyr RTOS application for the Zephyr board "${board}" (${chip}). The project already contains CMakeLists.txt, which compiles every src/*.c (do not change it), and prj.conf, which sets up the console.${boardConf ? ` ${BOARD_CONF_NOTE(boardConf)}` : ""}
 Write the application in src/main.c (add more .c and .h files under src/ if useful). Every src/*.c is compiled.
 
 - Include <zephyr/kernel.h>. main() is "int main(void)" and may return.
 - printk() from <zephyr/sys/printk.h> prints on the console UART that is captured as the device's output. End lines with \\n. printk does not print floating point: print integers.
 - k_msleep(ms) sleeps; k_uptime_get_32() returns milliseconds since start. Threads (K_THREAD_DEFINE), timers, semaphores, mutexes, message queues and work queues from the Zephyr kernel are available.
-- prj.conf: keep its console lines, and add the options the code needs, one per line (CONFIG_GPIO=y for pins, CONFIG_ADC=y, CONFIG_PWM=y and so on). Enable nothing the code does not use.
+- prj.conf: keep the lines it has (the console), and add the options the code needs, one per line (CONFIG_GPIO=y for pins, CONFIG_ADC=y, CONFIG_PWM=y and so on). Enable nothing the code does not use.
 - Reach pins only through the board's devicetree names, never by port and number: ${ZEPHYR_PINS}.
 - Use only APIs that exist in Zephyr 4.1.`;
 
@@ -1533,9 +1588,16 @@ interface ZephyrSpec {
   targets: string[];
   emulators: BoardPack["emulators"];
   hardware?: BoardPack["hardware"];
+  /**
+   * Settings for this board's builds alone, each with a comment that says why. They go in boards/<board>.conf (the
+   * board's name and qualifiers joined with _, as Zephyr 4.1 looks for it), which Zephyr adds to prj.conf when it
+   * builds for this board and for no other: not for the native_sim board verify also builds the project for.
+   */
+  conf?: string;
 }
 
 function zephyrPack(s: ZephyrSpec): BoardPack {
+  const boardConf = s.conf ? `boards/${s.board.replace(/\//g, "_")}.conf` : undefined;
   return {
     id: s.id,
     name: s.name,
@@ -1545,8 +1607,8 @@ function zephyrPack(s: ZephyrSpec): BoardPack {
     entry: "src/main.c",
     emulators: s.emulators,
     ...(s.hardware ? { hardware: s.hardware } : {}),
-    brief: ZEPHYR_BRIEF(s.board, s.chip),
-    files: { "CMakeLists.txt": ZEPHYR_CMAKE, "prj.conf": ZEPHYR_CONF },
+    brief: ZEPHYR_BRIEF(s.board, s.chip, boardConf),
+    files: { "CMakeLists.txt": ZEPHYR_CMAKE, "prj.conf": ZEPHYR_CONF, ...(boardConf ? { [boardConf]: s.conf! } : {}) },
   };
 }
 
@@ -1561,7 +1623,7 @@ export const BOARD_PACKS: BoardPack[] = [
     irqs: STM32G431_IRQS, cmsis: { family: "g4", device: "STM32G431xx", header: "stm32g4xx.h", version: "v1.2.6", commit: "25664ddc3a7624ae9627ae8c4c672073dc5b2539" },
     reserved: { PA2: "console UART TX (USART2, ST-LINK virtual COM port)", PA3: "console UART RX (USART2)", PA5: "user LED LD2" },
     clocks: ["GPIOA", "USART2"],
-    // No emulator models the STM32G4. It is checked on the board itself.
+    // No emulator models the STM32G4: it runs on the board only.
     emulators: {},
     hardware: { drive: "NOD_G431RB", firmware: "firmware.bin", console: "STMicroelectronics STLink Virtual COM Port" },
     flash: ["st-flash --reset write firmware.bin 0x08000000", "openocd -f interface/stlink.cfg -f target/stm32g4x.cfg -c \"program firmware.elf verify reset exit\""],
@@ -1572,7 +1634,7 @@ export const BOARD_PACKS: BoardPack[] = [
     // 128 KB of RAM in one piece from 0x20000000 (SRAM1 and the SRAM2 that follows it), by the vendor's pack
     // description (SRAM1, 0x20000). The chip's other 64 KB (CCM, at 0x10000000) is a separate region and is not
     // claimed: the linker script has one RAM region.
-    flashOrigin: "0x08000000", flashK: 1024, ramK: 128, boardC: STM32F4_BOARD_C(168_000_000),
+    flashOrigin: "0x08000000", flashK: 1024, ramK: 128, boardC: STM32F4_BOARD_C(168_000_000, ["C", 12], ["A", 9]),
     irqs: STM32F405_IRQS, cmsis: { family: "f4", device: "STM32F405xx", header: "stm32f4xx.h", version: "v2.6.9", commit: "3b64b7b0b546cefe84f13c65508126eea58b97d8" },
     reserved: { PA9: "console UART TX (USART1)", PA10: "console UART RX (USART1)", PC12: "user LED" },
     clocks: ["GPIOA", "GPIOC", "USART1"],
@@ -1581,12 +1643,15 @@ export const BOARD_PACKS: BoardPack[] = [
   }),
   pack({
     id: "stm32f205-baremetal", name: "STM32F205 (Netduino 2)", chip: "STM32F205", targets: ["stm32f2-netduino2"],
-    cpuFlags: "-mcpu=cortex-m3", clock: "16 MHz internal HSI clock", led: "LED on PC12 (check your board's LED pin)", consoleIrq: "USART1_IRQHandler",
+    cpuFlags: "-mcpu=cortex-m3", clock: "16 MHz internal HSI clock", led: "user LED on PA10", consoleIrq: "USART1_IRQHandler",
     // The Netduino 2's part is the STM32F205RF: 768 KB of flash and 128 KB of RAM, by ST's pack description and pin data.
-    flashOrigin: "0x08000000", flashK: 768, ramK: 128, boardC: STM32F4_BOARD_C(120_000_000),
+    // Its user LED is PA10, and its USART1 is on PB6/PB7 (COM4), by Secret Labs' own firmware for the board
+    // (Netduino_SDK, Solutions/Netduino2/platform_selector.h: STM32_GPIO_USER_LED 0x0A, USART1 TX 0x16, RX 0x17).
+    // USART1 is also the port QEMU's netduino2 prints from.
+    flashOrigin: "0x08000000", flashK: 768, ramK: 128, boardC: STM32F4_BOARD_C(120_000_000, ["A", 10], ["B", 6]),
     irqs: STM32F205_IRQS, cmsis: { family: "f2", device: "STM32F205xx", header: "stm32f2xx.h", version: "v2.2.6", commit: "30e6e50fb0bfc4456a468d74fc87b36465abaa5b" },
-    reserved: { PA9: "console UART TX (USART1)", PA10: "console UART RX (USART1)", PC12: "user LED" },
-    clocks: ["GPIOA", "GPIOC", "USART1"],
+    reserved: { PB6: "console UART TX (USART1, COM4 on the board)", PB7: "console UART RX (USART1, COM4 on the board)", PA10: "user LED" },
+    clocks: ["GPIOA", "GPIOB", "USART1"],
     emulators: { qemu: { machine: "netduino2" } },
     flash: ["st-flash --reset write firmware.bin 0x08000000", "openocd -f interface/stlink.cfg -f target/stm32f2x.cfg -c \"program firmware.elf verify reset exit\""],
   }),
@@ -1597,7 +1662,8 @@ export const BOARD_PACKS: BoardPack[] = [
     irqs: STM32F100XB_IRQS, cmsis: { family: "f1", device: "STM32F100xB", header: "stm32f1xx.h", version: "v4.3.5", commit: "8a76309ed1250d817e9c888c4417171d2ba3ba63" },
     reserved: { PA9: "console UART TX (USART1)", PA10: "console UART RX (USART1)", PC8: "user LED LD4" },
     clocks: ["GPIOA", "GPIOC", "USART1"],
-    emulators: { qemu: { machine: "stm32vldiscovery" }, renode: { platform: "platforms/cpus/stm32f103.repl", uart: "sysbus.usart1", tested: false } },
+    // The Renode mapping was confirmed by --self-test with Renode 1.15.3, tick timing included.
+    emulators: { qemu: { machine: "stm32vldiscovery" }, renode: { platform: "platforms/cpus/stm32f103.repl", uart: "sysbus.usart1", tested: true } },
     flash: ["st-flash --reset write firmware.bin 0x08000000", "openocd -f interface/stlink.cfg -f target/stm32f1x.cfg -c \"program firmware.elf verify reset exit\""],
   }),
   pack({
@@ -1620,6 +1686,7 @@ export const BOARD_PACKS: BoardPack[] = [
   zephyrPack({
     id: "zephyr-qemu-cortex-m3", name: "Zephyr on TI LM3S6965 (Cortex-M3)", chip: "TI LM3S6965, Arm Cortex-M3", board: "qemu_cortex_m3", targets: ["zephyr-lm3s6965"],
     emulators: { qemu: { machine: "lm3s6965evb" } },
+    conf: QEMU_CLOCK("lm3s6965evb", 12_500_000, 12_000_000),
   }),
   zephyrPack({
     id: "zephyr-qemu-cortex-m0", name: "Zephyr on nRF51822 (Cortex-M0)", chip: "Nordic nRF51822, Arm Cortex-M0", board: "qemu_cortex_m0", targets: ["zephyr-nrf51"],
@@ -1632,6 +1699,7 @@ export const BOARD_PACKS: BoardPack[] = [
   zephyrPack({
     id: "zephyr-mps2-an521", name: "Zephyr on Arm MPS2+ AN521 (Cortex-M33)", chip: "Arm MPS2+ AN521, Cortex-M33", board: "mps2/an521/cpu0", targets: ["zephyr-mps2-an521"],
     emulators: { qemu: { machine: "mps2-an521" } },
+    conf: QEMU_CLOCK("mps2-an521", 20_000_000, 25_000_000),
   }),
   zephyrPack({
     id: "zephyr-nucleo-g431rb", name: "Zephyr on NUCLEO-G431RB", chip: "STM32G431RB, Arm Cortex-M4F", board: "nucleo_g431rb", targets: ["zephyr-nucleo-g431rb"],
@@ -1664,12 +1732,13 @@ export function leanBrief(p: BoardPack): string {
   const board = p.hardware ? `On the board: copy ${p.hardware.firmware} onto the ${p.hardware.drive} drive it shows over USB; its console is the ${p.hardware.console} (serial_capture).` : "";
   const pins = p.reserved ? `Pins in use (give them no other job): ${Object.entries(p.reserved).map(([k, v]) => `${k} ${v}`).join("; ")}.` : "";
   if (p.buildSystem === "zephyr") {
+    const boardConf = Object.keys(p.files).find((f) => f.startsWith("boards/"));
     return [
-      `Zephyr project files for the board ${p.board} (${p.name}) are in place: CMakeLists.txt, which compiles every src/*.c (leave it as it is), and prj.conf, which sets up the console for printk.`,
+      `Zephyr project files for the board ${p.board} (${p.name}) are in place: CMakeLists.txt, which compiles every src/*.c (leave it as it is), and prj.conf, which sets up the console for printk.${boardConf ? ` ${BOARD_CONF_NOTE(boardConf)}` : ""}`,
       `Write the application in ${p.entry}: int main(void), #include <zephyr/kernel.h>, print with printk (integers only: it has no floating point).`,
-      `prj.conf: keep its console lines; add what the code uses (CONFIG_GPIO=y, CONFIG_ADC=y, CONFIG_PWM=y).`,
+      `prj.conf: keep the lines it has; add what the code uses (CONFIG_GPIO=y, CONFIG_ADC=y, CONFIG_PWM=y).`,
       `Pins by the board's devicetree names only: ${ZEPHYR_PINS}.`,
-      `Build and check: verify, with checks for the requirements. It runs the code on Zephyr's native_sim board with pretend pins, decides each check, and builds it for ${p.board} too (build with system zephyr, board ${p.board}, builds it alone).`,
+      `Build and check: verify, with checks for the requirements. It runs the code on Zephyr's native_sim board with pretend pins, decides each check, and builds it for ${p.board} too. To build for the board alone: build with system zephyr, board ${p.board}.`,
       board,
     ].filter(Boolean).join("\n");
   }
@@ -1678,17 +1747,70 @@ export function leanBrief(p: BoardPack): string {
   return [
     `Starter code for the ${p.name} is in place: bsp/ (start-up, vector table, linker script, 1 ms tick, console UART 115200 8N1 with buffered input, LED) and a Makefile. Do not edit them; bsp/board.h is the API.`,
     `Write the application in ${p.entry} (more .c/.h directly under src/). Start main() with board_init(); then printf()/uart_write() print on the console, uart_getc() reads it, millis()/delay_ms() keep time${api ? `, led_set()/led_toggle() drive the ${api.led}` : ""}, board_idle() waits for an interrupt.`,
-    api ? `Interrupts: define a handler by its name in bsp/startup.c (e.g. ${api.example}), enable it with ${irq.enable}; mask with ${irq.save} The starter owns ${api.owned.join(" and ")}.` : "",
+    api ? `Interrupts: define a handler by its name in bsp/startup.c (e.g. ${api.example}) and enable it with ${irq.enable}. Around data shared with a handler: ${irq.save} The starter owns ${api.owned.join(" and ")}: do not define them.` : "",
     api?.cmsisHeader ? `Peripherals: #include "${api.cmsisHeader}" (the vendor's CMSIS header, fetched on the first build that needs it; git required) and use its register names, never typed addresses.` : "Peripherals: there is no vendor header here; write register-level code from the reference manual.",
     pins,
     `Build: build with system make (action test runs tests/test_NAME.c on this computer).`,
     runsOn(p) ? `Run: simulate with ${runsOn(p)}. That is an emulated chip, not the board.` : "Run: no emulator models this chip; it runs on the board only.",
     "Each build, test and simulate run is kept as evidence (E1, E2...) for requirement_link.",
-    [board, api?.flashTools ? `Or make flash (${api.flashTools.join(" or ")}).` : ""].filter(Boolean).join(" "),
+    [board, api?.flashTools ? `${board ? "Or" : "On the board:"} make flash (${api.flashTools.join(" or ")}).` : ""].filter(Boolean).join(" "),
   ].filter(Boolean).join("\n");
 }
 
-/** A small application that exercises a pack: start-up, printf, the tick, a delay and the LED. Used to verify packs. */
+/** The starter list, bare-metal packs and Zephyr packs apart: each id, what it is, and where it runs without the board. */
+export function starterList(): string {
+  const line = (p: BoardPack) => `- ${p.id}: ${p.name}${p.board ? `, Zephyr board ${p.board}` : ""}. ${runsOn(p) ? `Simulate with ${runsOn(p)}` : "No emulator: it runs on the board only"}${p.hardware ? "; flashes by copying a file to the board's USB drive" : ""}.`;
+  const group = (kind: BoardPack["buildSystem"]) => BOARD_PACKS.filter((p) => p.buildSystem === kind).map(line).join("\n");
+  return [
+    "Bare-metal starter code (no operating system): start-up, clock, 1 ms tick, console UART and LED, with a Makefile. Built with build (system make), run with simulate.",
+    group("make"),
+    "",
+    "Zephyr project files (the Zephyr RTOS): CMakeLists.txt and prj.conf for one board. Built and checked with verify.",
+    group("zephyr"),
+  ].join("\n");
+}
+
+/** Files that only the other kind of starter writes. Left in a folder, they make it look like the other kind of project (prj.conf makes it a Zephyr one). */
+export function otherStarterFiles(p: BoardPack): string[] {
+  const mine = new Set(Object.keys(p.files));
+  return [...new Set(BOARD_PACKS.filter((o) => o.buildSystem !== p.buildSystem).flatMap((o) => Object.keys(o.files)))].filter((f) => !mine.has(f)).sort();
+}
+
+/** The tools a bare-metal pack needs on this computer, what for, and how to get each on macOS and on Debian or Ubuntu. */
+function neededTools(p: BoardPack): { command: string; why: string; mac: string; apt: string }[] {
+  if (p.buildSystem !== "make") return [];
+  return [
+    // Debian's compiler package only recommends its C library (nano.specs, libc_nano), which every build links.
+    { command: "arm-none-eabi-gcc", why: "to build", mac: "brew install --cask gcc-arm-embedded", apt: "gcc-arm-none-eabi libnewlib-arm-none-eabi" },
+    { command: "make", why: "to build", mac: "xcode-select --install", apt: "make" },
+    { command: "gcc", why: "to run the unit tests: build action test", mac: "xcode-select --install", apt: "gcc" },
+    ...(p.api?.cmsisHeader ? [{ command: "git", why: "to fetch the vendor's headers on the first build", mac: "xcode-select --install", apt: "git" }] : []),
+    ...(p.emulators.qemu ? [{ command: "qemu-system-arm", why: "to simulate", mac: "brew install qemu", apt: "qemu-system-arm" }] : []),
+  ];
+}
+
+/**
+ * What the starter tool answers once it has written a pack's files: what it wrote, the short brief, what this computer
+ * lacks to build and run them (where `installed` says whether a command is on this computer), and `leftover`, files
+ * of the other kind of starter that the folder still holds (see otherStarterFiles). `full` adds the long brief.
+ */
+export function starterReply(p: BoardPack, opts: { installed?: (command: string) => boolean; leftover?: string[]; full?: boolean } = {}): string {
+  const missing = opts.installed ? neededTools(p).filter((t) => !opts.installed!(t.command)) : [];
+  const uniq = (xs: string[]) => [...new Set(xs)];
+  return [
+    `Wrote ${Object.keys(p.files).join(", ")}.`,
+    leanBrief(p),
+    missing.length ? `Not installed on this computer: ${missing.map((t) => `${t.command} (${t.why})`).join(", ")}. On macOS: ${uniq(missing.map((t) => t.mac)).join("; ")}. On Debian or Ubuntu: sudo apt install ${uniq(missing.map((t) => t.apt)).join(" ")}. Ask the person before installing anything.` : "",
+    opts.leftover?.length ? `The folder also holds ${opts.leftover.join(", ")}, from the other kind of starter, which this one does not use${opts.leftover.includes("prj.conf") ? ": with prj.conf there, a build that does not name system make takes the project for a Zephyr one" : ""}. Delete ${opts.leftover.length === 1 ? "it" : "them"} if the person agrees.` : "",
+    opts.full ? `\n${p.brief}` : "",
+  ].filter(Boolean).join("\n");
+}
+
+/**
+ * A small application that exercises a pack: start-up, printf, the tick, a delay and the LED. Used to check packs.
+ * The ticks go on after "done": the self-test times them against the emulator's clock, since the application's own
+ * count cannot show a tick that runs fast or slow (millis() and delay_ms() both count it).
+ */
 export const PACK_CHECK_MAIN = `#include "board.h"
 #include <stdio.h>
 #include <string.h>
@@ -1700,13 +1822,12 @@ int main(void)
 {
     board_init();
     printf("boot ok data=%d bss=%d len=%d\\n", s_initialised, s_zeroed, (int)strlen("deployable"));
-    for (int n = 1; n <= 3; n++) {
+    for (int n = 1; ; n++) {
         delay_ms(200);
         led_toggle();
         printf("tick %d at %lu ms\\n", n, (unsigned long)millis());
+        if (n == 3) printf("done\\n");
     }
-    printf("done\\n");
-    for (;;) { }
 }
 `;
 
@@ -1721,12 +1842,11 @@ static int s_zeroed;             /* in .bss */
 int main(void)
 {
     printk("boot ok data=%d bss=%d len=%d\\n", s_initialised, s_zeroed, (int)strlen("deployable"));
-    for (int n = 1; n <= 3; n++) {
+    for (int n = 1; ; n++) {
         k_msleep(200);
         printk("tick %d at %u ms\\n", n, (unsigned)k_uptime_get_32());
+        if (n == 3) printk("done\\n");
     }
-    printk("done\\n");
-    return 0;
 }
 `;
 

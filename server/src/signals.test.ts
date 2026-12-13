@@ -38,21 +38,22 @@ const DTS = `
 	};
 };`;
 
-// The recorder's output of a real run: a blink every 250 ms, a counter each second, a button pressed at 1.5 s.
+// The recorder's output of a real run: a blink every 250 ms, a counter each second, a button pressed at 1.5 s. Pin
+// changes come from its events file as they are; printed lines carry the time it stamped them with ("@t").
 const OUTPUT = `*** Booting Zephyr OS build v4.1.0 ***
-@t 0 @pin gpio_emul 0 0 1
-@t 0 @in gpio_emul 8 0 1
+@pin gpio_emul 0 0 1
+@in gpio_emul 8 0 1
 @t 0 count=0 btn=0
-@t 250000 @pin gpio_emul 0 250000 0
-@t 500000 @pin gpio_emul 0 500000 1
-@t 750000 @pin gpio_emul 0 750000 0
-@t 1000000 @pin gpio_emul 0 1000000 1
+@pin gpio_emul 0 250000 0
+@pin gpio_emul 0 500000 1
+@pin gpio_emul 0 750000 0
+@pin gpio_emul 0 1000000 1
 @t 1000000 count=1 btn=0
-@t 1250000 @pin gpio_emul 0 1250000 0
-@t 1500000 @in gpio_emul 8 1500000 0
-@t 1500000 @pin gpio_emul 0 1500000 1
-@t 1750000 @pin gpio_emul 0 1750000 0
-@t 2000000 @pin gpio_emul 0 2000000 1
+@pin gpio_emul 0 1250000 0
+@in gpio_emul 8 1500000 0
+@pin gpio_emul 0 1500000 1
+@pin gpio_emul 0 1750000 0
+@pin gpio_emul 0 2000000 1
 @t 2000000 count=2 btn=1
 plain line with no time
 
@@ -192,13 +193,13 @@ describe("a sequence of different durations", () => {
 
 describe("analogue inputs and PWM outputs", () => {
   // The recorder's lines from a real run: a voltage stepped up every 500 ms and a PWM duty that follows it.
-  const out = `@t 0 @ain adc 0 0 0
-@t 0 @pwm deployable_pwm 0 0 20000 0
-@t 100000 @pwm deployable_pwm 0 100000 20000 0
-@t 501000 @ain adc 0 501000 1100
-@t 600000 @pwm deployable_pwm 0 600000 20000 6660
-@t 1002000 @ain adc 0 1002000 2200
-@t 1100000 @pwm deployable_pwm 0 1100000 20000 13327
+  const out = `@ain adc 0 0 0
+@pwm deployable_pwm 0 0 20000 0
+@pwm deployable_pwm 0 100000 20000 0
+@ain adc 0 501000 1100
+@pwm deployable_pwm 0 600000 20000 6660
+@ain adc 0 1002000 2200
+@pwm deployable_pwm 0 1100000 20000 13327
 @t 1100000 mv=2199
 `;
   const run = parseRun(out, pinsOfDts(DTS), 2);

@@ -16,7 +16,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { mkdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { ensureZephyr } from "./build.js";
+import { boardFilesChanged, ensureZephyr } from "./build.js";
 import { run, tail, toolEnv } from "./exec.js";
 
 export const SIM_BOARD = "native_sim/native/64";
@@ -418,14 +418,22 @@ const LOG_TIME = /^(\d+):(\d{2}):(\d{2})\.(\d{3}),(\d{3})$/;
 /** A printed line as a person reads it: with its log level and module, when it has them. */
 export const lineText = (l: LineEvent) => (l.source ? `${l.source}: ${l.text}` : l.text);
 
-/** Reads the recorder's output. Pins are named as the application names them. */
-export function parseRun(output: string, board: BoardPins, seconds: number): SignalRun {
+/**
+ * Reads the recorder's output. Pins are named as the application names them. A line the program printed (one the
+ * recorder stamped with its time, "@t …", or one in `untimed`, what it wrote past the recorder, such as to stderr)
+ * is only ever a printed line: a program that prints "@pin …" does not make a pin change.
+ */
+export function parseRun(output: string, board: BoardPins, seconds: number, untimed = ""): SignalRun {
   const nameOf = (device: string, pin: number) => board.pins.find((p) => p.device === device && p.pin === pin)?.name ?? `${device}.${pin}`;
   const r: SignalRun = { seconds, pins: [], inputs: [], lines: [] };
-  for (const raw of output.split("\n")) {
+  const raws = output.split("\n");
+  const printedFrom = raws.length;
+  if (untimed) raws.push(...untimed.split("\n"));
+  for (const [k, raw] of raws.entries()) {
     const stamp = /^@t (\d+) (.*)$/.exec(raw);
     const body = (stamp ? stamp[2]! : raw).replace(ANSI, "").replace(/\s+$/, "");
-    const other = /^@(pwm|ain) (\S+) (\d+) (\d+) (-?\d+)(?: (\d+))?$/.exec(body.trim());
+    const recorder = !stamp && k < printedFrom;
+    const other = recorder ? /^@(pwm|ain) (\S+) (\d+) (\d+) (-?\d+)(?: (\d+))?$/.exec(body.trim()) : null;
     if (other) {
       const ms = Number(other[4]) / 1000;
       if (ms >= seconds * 1000) continue;
@@ -433,7 +441,7 @@ export function parseRun(output: string, board: BoardPins, seconds: number): Sig
       else (r.analog ??= []).push({ name: `ain${other[3]}`, ms: ms < 1 ? 0 : ms, mv: Number(other[5]) });
       continue;
     }
-    const ev = /^@(pin|in) (\S+) (\d+) (\d+) ([01])(?: ([01]))?$/.exec(body.trim());
+    const ev = recorder ? /^@(pin|in) (\S+) (\d+) (\d+) ([01])(?: ([01]))?$/.exec(body.trim()) : null;
     if (ev) {
       // What happens at the instant the run is stopped is not part of it: a count over 5 s covers 0 up to, not including, 5 s.
       const ms = Number(ev[4]) / 1000;
@@ -449,7 +457,7 @@ export function parseRun(output: string, board: BoardPins, seconds: number): Sig
       }
       continue;
     }
-    if (!body.trim() || body === "@full" || /^Stopped at /.test(body) || /^\*\*\* Booting Zephyr/.test(body)) continue;
+    if (!body.trim() || (recorder && body === "@full") || /^Stopped at /.test(body) || /^\*\*\* Booting Zephyr/.test(body)) continue;
     const log = LOG_LINE.exec(body);
     const minimal = log ? undefined : LOG_MINIMAL.exec(body);
     const t = log?.[1] ? LOG_TIME.exec(log[1].trim()) : null;
@@ -703,6 +711,8 @@ function delay(run: SignalRun, c: SignalCheck, ev: PinEvent[], judge: (m: { mean
   const analog = (run.analog ?? []).filter((a) => a.name === c.after);
   const signal = button.length || analog.length ? [] : run.pins.filter((p) => p.name === c.after);
   if (!button.length && !analog.length && !signal.length) {
+    // A channel or pin the run has that never changed is there: it gave no change to measure from.
+    if (runPinNames(run).includes(c.after)) return unmeasured(`${c.after} never changed in this run, so there was no change of it to measure from`);
     const inputs = [...new Set([...run.inputs.map((p) => p.name), ...(run.analog ?? []).map((a) => a.name)])];
     return unmeasured(`no input called ${c.after} in this run (inputs: ${inputs.length ? inputs.join(", ") : "none"})`);
   }
@@ -797,7 +807,7 @@ export function timelineText(run: SignalRun, maxColumns = 56): string {
     rows.push(`${"printed".padEnd(width)} ${cells.join("")}`);
   }
   if (!rows.length) return "";
-  // A slice under a second is labelled in ms: in seconds its labels would all read "0 s".
+  // A span under a second is labelled in ms: in seconds its labels would all read "0 s".
   const label = (ms: number) => (span < 1000 ? `${fmt(ms)} ms` : `${fmt(ms / 1000)} s`);
   const end = label(span);
   const mid = label(span / 2);
@@ -963,7 +973,10 @@ export async function runSignals(dir: string, p: { seconds: number; inputs?: Sti
   // Deployable's extra pins are added unless the project describes them, or its devicetree does not build with
   // them; that is decided afresh each run, so a failure for any other reason never leaves them out for good.
   let withPins = !describesIt;
-  const configure = (pins: boolean) => run("west", ["build", "-p", "auto", "-b", SIM_BOARD, "-d", path.join(src, SIM_BUILD), src, "--", `-DZEPHYR_EXTRA_MODULES=${probeDir}`, `-DEXTRA_CONF_FILE=${path.join(probeDir, "sim.conf")}`, `-DEXTRA_DTC_OVERLAY_FILE=${pins ? path.join(probeDir, "sim.overlay") : ""}`], { cwd: src, timeoutMs: 10 * 60_000, signal: p.signal, env, onOutput: p.onOutput });
+  // Zephyr looks for the project's overlay and settings files for the board once, when it sets up the build folder,
+  // and keeps that list: a boards/native_sim_native_64.overlay or .conf added (or removed) since is read only by a
+  // fresh build; otherwise the run would be of the program as built before that file.
+  const configure = (pins: boolean) => run("west", ["build", "-p", boardFilesChanged(src, SIM_BOARD, path.join(src, SIM_BUILD)) ? "always" : "auto", "-b", SIM_BOARD, "-d", path.join(src, SIM_BUILD), src, "--", `-DZEPHYR_EXTRA_MODULES=${probeDir}`, `-DEXTRA_CONF_FILE=${path.join(probeDir, "sim.conf")}`, `-DEXTRA_DTC_OVERLAY_FILE=${pins ? path.join(probeDir, "sim.overlay") : ""}`], { cwd: src, timeoutMs: 10 * 60_000, signal: p.signal, env, onOutput: p.onOutput });
   const build = async () => {
     const b = await configure(withPins);
     if (b.exitCode === 0 || !withPins || !DTS_FAILED.test(b.output)) return b;
@@ -1021,12 +1034,15 @@ export async function runSignals(dir: string, p: { seconds: number; inputs?: Sti
   if (r.spawnError || r.timedOut) return { ok: false, command, board, report: r.spawnError ? `The simulated program could not be started: ${r.spawnError}` : `The simulated program did not get through its ${p.seconds} s within a minute of real time (a program that waits by busy-looping simulates slowly), so the run was not judged. Run for fewer seconds.` };
   if (p.signal?.aborted) return { ok: false, command, board, report: "The simulated run was stopped before its end, so it was not judged." };
   const [events, printed] = await Promise.all([readFile(eventsFile, "utf8").catch(() => undefined), readFile(printedFile, "utf8").catch(() => undefined)]);
+  // Once read they are not needed: up to RECORD_LIMIT_BYTES each, they would stay behind in the project (or, for a
+  // path with a space, under ~/.deployable/probe) after every run.
+  await Promise.all([rm(eventsFile, { force: true }), rm(printedFile, { force: true })]);
   if (events === undefined || printed === undefined) return { ok: false, command, board, report: `The simulated program ended without starting its recorder (exit code ${r.exitCode}), so there is nothing to judge.\n\n${tail(r.output, 4000)}` };
   if (/^@full$/m.test(events) || /^@full$/m.test(printed) || restChars > REST_LIMIT_CHARS) {
     const mb = Math.round(RECORD_LIMIT_BYTES / (1024 * 1024));
     return { ok: false, command, board, report: `In ${p.seconds} s the program changed its pins or printed more than the recorder keeps (${mb} MB of pin changes, ${mb} MB of printed lines, ${Math.round(REST_LIMIT_CHARS / (1024 * 1024))} MB of other output), so the run was not judged: a part of a run judged as the whole could pass what fails. Run for fewer seconds, or print less often.` };
   }
-  const sim: SignalRun = { ...parseRun(`${events}\n${printed}\n${rest}`, board, p.seconds), names: board.pins.map((x) => x.name) };
+  const sim: SignalRun = { ...parseRun(`${events}\n${printed}`, board, p.seconds, rest), names: board.pins.map((x) => x.name) };
   const words = `${notes.length ? `${notes.join("\n")}\n\n` : ""}${runText(sim)}`;
   // The simulator says "Stopped at" when the run reaches its end. A program that crashed, hit a fatal error or
   // exited ended early: what it did up to then is shown, but not judged, as checks on a program that died part way
