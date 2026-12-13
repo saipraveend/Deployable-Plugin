@@ -206,6 +206,14 @@ describe("why a build failed", () => {
   it("is the program", () => {
     expect(buildFailureKind(`${head}FAILED: CMakeFiles/app.dir/src/main.c.obj\n/p/src/main.c:12:3: error: expected ';' before 'return'`)).toBe("code");
   });
+  it("is this machine, when Zephyr or the board's module could not be set up: no build was made", () => {
+    const fetch = "The Zephyr modules this board needs (hal_rpi_pico) could not be fetched. They come from github.com, so this machine must be able to reach it; the next build for the board tries again.\nFetching Zephyr modules: hal_rpi_pico\nfatal: unable to access 'https://github.com/zephyrproject-rtos/hal_rpi_pico/': Could not resolve host: github.com\nERROR: update failed for project hal_rpi_pico";
+    expect(buildFailureKind(fetch)).toBe("toolchain");
+    expect(buildFailureKind("Zephyr could not be installed.\nerror: could not write to disk")).toBe("toolchain");
+    expect(buildFailureKind("The Zephyr modules rpi_pico needs (hal_rpi_pico) is still being installed (started 40 s ago). It carries on by itself: call this again in a minute, and it continues where it is.")).toBe("toolchain");
+    // Only as what the report begins with: a build's own output that happens to say so is the build's.
+    expect(buildFailureKind(`${head}FAILED: CMakeFiles/app.dir/src/main.c.obj\n/p/src/main.c:3:1: error: The Zephyr modules this board needs (x) could not be fetched.`)).toBe("code");
+  });
   it("is something else, such as a module that is missing", () => {
     expect(buildFailureKind(`${head}/z/zephyr/soc/st/stm32/common/soc.h:9:10: fatal error: stm32g4xx.h: No such file or directory`)).toBe("other");
   });
@@ -358,6 +366,28 @@ describe.skipIf(!hasBash)("the installers", () => {
     expect(install(["--sdk", "z80"], { DEPLOYABLE_ZEPHYR_DIR: root }).status).toBe(2);
     expect(install(["--sdk", "x_zephyr-elf;rm"], { DEPLOYABLE_ZEPHYR_DIR: root }).status).toBe(2);
     expect(install(["hal_stm32;rm"], { DEPLOYABLE_ZEPHYR_DIR: root }).status).toBe(2);
+  });
+  it.skipIf(!hasTools)("Zephyr: two runs at once take turns (each Claude window runs its own Deployable), and a lock left by a stopped run is taken over", () => {
+    const root = tmp("zephyr");
+    zephyrFakes(root);
+    mkdirSync(path.join(root, "ws", ".west"), { recursive: true });
+    writeFileSync(path.join(root, "ws", ".west", "config"), "");
+    const order = path.join(root, "order.log");
+    script(path.join(root, "venv", "bin", "west"), `echo "start $2" >> "${order}"; sleep 1; echo "end $2" >> "${order}"`);
+    const both = spawnSync("bash", ["-c", `bash "$1" hal_a & bash "$1" hal_b & wait`, "-", path.join(PLUGIN, "install-zephyr.sh")], { env: { ...process.env, DEPLOYABLE_ZEPHYR_DIR: root }, encoding: "utf8" });
+    expect(both.status, both.stdout + both.stderr).toBe(0);
+    const lines = readFileSync(order, "utf8").trim().split("\n");
+    expect(lines).toHaveLength(4);
+    // Never two at once: each run ends before the next starts.
+    expect([lines[0]!.split(" ")[0], lines[1]!.split(" ")[0], lines[2]!.split(" ")[0], lines[3]!.split(" ")[0]]).toEqual(["start", "end", "start", "end"]);
+    expect(both.stdout).toMatch(/Another install is running in .*; waiting for it to finish/);
+    expect(existsSync(path.join(root, ".install.lock"))).toBe(false);
+    // A run killed when its caller gave up leaves its lock behind: the next run takes it over at once.
+    mkdirSync(path.join(root, ".install.lock"));
+    writeFileSync(path.join(root, ".install.lock", "owner"), `999999999 ${os.hostname()}\n`);
+    const after = spawnSync("bash", [path.join(PLUGIN, "install-zephyr.sh"), "hal_c"], { env: { ...process.env, DEPLOYABLE_ZEPHYR_DIR: root }, encoding: "utf8", timeout: 10_000 });
+    expect(after.status, after.stdout + after.stderr).toBe(0);
+    expect(readFileSync(order, "utf8")).toMatch(/start hal_c\nend hal_c\n$/);
   });
   it("Zephyr: a failed step leaves no mark of a complete install", () => {
     const root = tmp("zephyr");

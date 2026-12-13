@@ -10,11 +10,11 @@ import { BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensure
 import { Devices, type DeviceFacts } from "./device.js";
 import { findExamples, recordExamples, scoreExamples } from "./examples.js";
 import { STEP_NAME, addRequirement, canvasState, fingerprint, linkEvidence, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeRequirement, replaceRequirements, sameRequest, writeReport, writeRequest, type Link } from "./canvas.js";
-import { asked, carries, checkRequirements, figureOfValue, parseStated, readSource, sourceRefs, withQuotes } from "./rules.js";
+import { asked, carries, checkRequirements, figureNotes, FIGURE_LANGUAGES, figureOfValue, parseStated, readSource, sourceRefs, withQuotes } from "./rules.js";
 import { checkSignals, lineText, missingSignals, pinsOfDts, pinsText, runPinNames, runSignals, signalLines, timelineText, type CheckResult, type SignalCheck } from "./signals.js";
 import { writeResultPage, writeSignals } from "./page.js";
 import { readRecording, recordingSignals } from "./recording.js";
-import { personsWords, unaskedKinds } from "./parts.js";
+import { declines, partsReadable, personsWords, unaskedKinds } from "./parts.js";
 import { boardAbout, buildSignature, firmwareFor, lessonOfBuild, noteBuildFailure, overlayFile, readTarget, traceText, writeTarget } from "./target.js";
 import { Engine, safeArg, type ActionResult } from "./engine.js";
 import { BOARD_PACKS, otherStarterFiles, starterList, starterReply } from "./packs.js";
@@ -24,7 +24,7 @@ import { listSerialPorts } from "./serial.js";
 import { experienceStats, lessonScope, lessonsFor, noteLessonsShown, readLessons, recordRun, scoreShownLessons } from "./experience.js";
 import { advise, recordInGraph, tagLessons } from "./graph.js";
 import { QUERY_CHARS, shortQuery, type Knowledge } from "./knowledge.js";
-import { boundedTrace, canonicalField, leanStimulated } from "./trace.js";
+import { boundedTrace, canonicalField, leanStimulated, warmEmulator } from "./trace.js";
 import { paidModels, relayChat, stepModels } from "./llm.js";
 import { SESSION_PREFIX, sessionOk, sessionExpired } from "./session.js";
 import { createShare, readShare } from "./share.js";
@@ -315,7 +315,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const reqs = await readRequirements(dir);
         if (!reqs.length) return { ok: false, message: "There are no requirements yet. Give each with its source (from)." };
         const stated = parseStated(record.stated.map((s) => (/^STATED\s*:/i.test(s) ? s : `STATED: ${s}`)).join("\n"));
-        const contextAnswers = record.answers.flatMap((a, i) => (a.context ? [i + 1] : []));
+        // An answer that turns the offer down asks for nothing to be built, whether or not the agent said so.
+        const contextAnswers = record.answers.flatMap((a, i) => (a.context || declines(a.answer, a.declined) ? [i + 1] : []));
         const findings = checkRequirements({ request: record.request, answers: record.answers.length, contextAnswers, stated, requirements: reqs.map((r) => ({ title: r.title, statement: r.statement, from: r.from })), values });
         // The engine numbers the cards R1… in order; the canvas ids can have gaps after a removal.
         const idOf = (ref: string) => (/^R\d+$/.test(ref) ? reqs[Number(ref.slice(1)) - 1]?.id ?? ref : ref);
@@ -329,18 +330,24 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         for (const r of contextOnly) lines.push(`- ${r.id} (${r.title}) comes only from words listed as context, which ask for nothing to be built. If those words do ask for something, list them with what they ask and not as context; otherwise remove the requirement.`);
         const notAsked = reqs.filter((r) => !r.from?.trim() || !asked(readSource(withQuotes(r.from, stated, record.request), record.request, record.answers.length)));
         for (const r of notAsked) lines.push(`- ${r.id} (${r.title}) names no words of the request and no answer as its source, so it was not asked for. Remove it, or give the words of the request it comes from.`);
-        // A requirement that speaks of a kind of part the person never mentioned has added it.
-        const said = personsWords(record);
-        for (const r of reqs) {
-          const added = unaskedKinds(`${r.title} ${r.statement}`, said);
-          if (added.length) lines.push(`- ${r.id} (${r.title}) speaks of ${added.join(" and ")}, which neither the request nor an answer asks for. If the person turned it down, remove it; otherwise ask them whether they want it, and pass their answer.`);
-        }
+        // A requirement that speaks of a kind of part the person never mentioned has added it. That is read from the
+        // person's words only where they are in a language Deployable has the words for; otherwise it is said, and left
+        // to the agent, rather than every part being taken for one nobody asked for.
+        const notes = figureNotes({ request: record.request, stated, requirements: [] });
+        if (partsReadable([record.request, ...record.answers.map((a) => a.answer)].join("\n"))) {
+          const said = personsWords(record);
+          for (const r of reqs) {
+            const added = unaskedKinds(`${r.title} ${r.statement}`, said);
+            if (added.length) lines.push(`- ${r.id} (${r.title}) speaks of ${added.join(" and ")}, which neither the request nor an answer asks for. If the person turned it down, remove it; otherwise ask them whether they want it, and pass their answer.`);
+          }
+        } else notes.push(`Deployable reads the names of parts (an LED, a button, a buzzer) in ${FIGURE_LANGUAGES}. This request is in another language, so it did not check that each requirement names only parts the person asked for. Check that yourself: remove any part they did not ask for, or ask them about it.`);
+        const noted = notes.length ? `\n\nNOT CHECKED BY DEPLOYABLE (check these yourself; they are not findings):\n${notes.map((n) => `- ${n}`).join("\n")}` : "";
         if (!lines.length) {
           await writeFile(checkedFile(dir), JSON.stringify({ key: await checkKey(dir), at: new Date().toISOString() }) + "\n");
-          return { ok: true, message: `All ${reqs.length} requirements come from the request, and the request is covered. No findings. Show the list to the person for approval before writing code.` };
+          return { ok: true, message: `All ${reqs.length} requirements come from the request, and the request is covered. No findings. Show the list to the person for approval before writing code.${noted}` };
         }
         await rm(checkedFile(dir), { force: true });
-        return { ok: false, message: `${lines.length} finding${lines.length === 1 ? "" : "s"}:\n${lines.join("\n")}${opts.lean ? "\nCall plan again with the corrected list; each call replaces the list." : ""}` };
+        return { ok: false, message: `${lines.length} finding${lines.length === 1 ? "" : "s"}:\n${lines.join("\n")}${opts.lean ? "\nCall plan again with the corrected list; each call replaces the list." : ""}${noted}` };
   };
 
   /** Makes a folder under the starting directory the project the other tools work on, and remembers it. */
@@ -539,13 +546,14 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         firmware: z.string().optional().describe("Path of the ELF inside the project. Defaults to the newest .elf artifact"),
         seconds: z.number().min(1).max(60).optional().describe("How long to run, default 5"),
         uart: z.string().optional().describe("Renode only: UART to capture, default sysbus.usart2"),
+        systickHz: z.number().int().min(1000).max(2_000_000_000).optional().describe("Renode only: the SysTick clock in Hz the firmware counts time by, where the platform's own differs. The starter list gives it (168000000 for Zephyr on stm32f4_disco)"),
         send: z.string().min(1).max(400).optional().describe("QEMU only: text sent to the firmware's console after it has started, as typed (printable characters, tabs and line ends). The report says it was sent; an emulator that cannot send refuses the run"),
         sendAfterMs: z.number().min(0).max(30000).optional().describe("How long after the start the text is sent, default 1000"),
       },
       annotations: FETCHES,
     },
-    ({ project, engine: sim, machine, firmware, seconds, uart, send, sendAfterMs }, extra) =>
-      guard(() => store.exclusive(resolve(project), async () => fromAction(await engine.simulate(await dirOf(project), { engine: sim, machine, firmware, seconds, uart, ...(send !== undefined ? { send } : {}), ...(sendAfterMs !== undefined ? { sendAfterMs } : {}) }, { signal: extra.signal, onOutput: progressOf(extra as Extra) })))),
+    ({ project, engine: sim, machine, firmware, seconds, uart, systickHz, send, sendAfterMs }, extra) =>
+      guard(() => store.exclusive(resolve(project), async () => fromAction(await engine.simulate(await dirOf(project), { engine: sim, machine, firmware, seconds, uart, ...(systickHz !== undefined ? { systickHz } : {}), ...(send !== undefined ? { send } : {}), ...(sendAfterMs !== undefined ? { sendAfterMs } : {}) }, { signal: extra.signal, onOutput: progressOf(extra as Extra) })))),
   );
 
   if (opts.trace) server.registerTool(
@@ -996,7 +1004,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       inputSchema: {
         project,
         request: z.string().describe("The person's request, copied exactly as they wrote it"),
-        answers: z.array(z.object({ question: z.string(), answer: z.string(), context: z.boolean().optional().describe("true when the answer asks for nothing to be built (a plain no, no preference, which board): it then needs no requirement") })).optional().describe("Questions you asked the person and what they answered, in order (A1, A2, …)"),
+        answers: z.array(z.object({ question: z.string(), answer: z.string(), context: z.boolean().optional().describe("true when the answer asks for nothing to be built (a plain no, no preference, which board): it then needs no requirement"), declined: z.boolean().optional().describe("true when the person turned down what the question offered. A refusal in English, Spanish, French, German, Italian, Portuguese, Dutch, Russian, Hindi, Chinese, Japanese or Korean is read without it; mark it for another language, or for words that can mean yes or no (괜찮아요, 大丈夫です). It only ever leaves out the parts the question offered") })).optional().describe("Questions you asked the person and what they answered, in order (A1, A2, …)"),
         stated: z.array(z.string()).optional().describe('One line per statement of the request: S1 | "exact words of the request" | a figure with its unit (500 ms); a dash (-) for words that ask for something and give no figure; the word context only for words that ask for nothing to be built'),
       },
       annotations: ACT,
@@ -1182,15 +1190,21 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       }),
   );
 
+  /** How long result_page waits for a register trace still running (see traceAccount). */
+  const TRACE_WAIT_MS = 40_000;
   /** Which built image a trace is of: an image built again is another image, whose trace is another job. */
   const imageOf = async (file: string): Promise<string> => { const st = await stat(file); return `${st.size}:${Math.floor(st.mtimeMs)}`; };
-  /** The account of the trace of the current board image, waited for up to 55 s; empty where there is none. */
+  /**
+   * The account of the trace of the current board image, waited for up to TRACE_WAIT_MS; empty where there is none.
+   * A trace of an image's start-up takes about ten seconds (more where the firmware waits on hardware at several
+   * places, each met by a run more); the wait leaves room, in a caller's minute for a tool call, to write the page after.
+   */
   const traceAccount = async (dir: string): Promise<string> => {
     const entry = tracing.get(dir);
     if (!entry) return "";
     const elf = await insideProject(dir, "build/zephyr/zephyr.elf");
     if (!elf || (await imageOf(elf).catch(() => "")) !== entry.image) return "";
-    const done = await Promise.race([entry.job, new Promise<undefined>((r) => setTimeout(() => r(undefined), 55_000).unref())]);
+    const done = await Promise.race([entry.job, new Promise<undefined>((r) => setTimeout(() => r(undefined), TRACE_WAIT_MS).unref())]);
     if (done === undefined) return "\n\nThe register trace is still running. Call result_page again for its account.";
     return `\n\n${done}`;
   };
@@ -1256,7 +1270,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       inputSchema: {
         folder: z.string().min(1).max(200).optional().describe("Project folder inside the starting directory, e.g. firmware/blinky. Created if needed. Omit to stay in the open project"),
         request: z.string().describe("The person's request, copied exactly"),
-        answers: z.array(z.object({ question: z.string(), answer: z.string(), context: z.boolean().optional().describe("true when the answer asks for nothing to be built (a plain no, no preference, which board): it then needs no requirement") })).optional().describe("Questions you asked and what the person answered, in order (A1, A2, …)"),
+        answers: z.array(z.object({ question: z.string(), answer: z.string(), context: z.boolean().optional().describe("true when the answer asks for nothing to be built (a plain no, no preference, which board): it then needs no requirement"), declined: z.boolean().optional().describe("true when the person turned down what the question offered. A refusal in English, Spanish, French, German, Italian, Portuguese, Dutch, Russian, Hindi, Chinese, Japanese or Korean is read without it; mark it for another language, or for words that can mean yes or no (괜찮아요, 大丈夫です). It only ever leaves out the parts the question offered") })).optional().describe("Questions you asked and what the person answered, in order (A1, A2, …)"),
         stated: z.array(z.string()).describe('One line per statement of the request: S1 | "exact words of the request" | a figure with its unit (500 ms); a dash (-) for words that ask for something and give no figure; the word context only for words that ask for nothing to be built. Together they must cover the request'),
         requirements: z.array(z.object({
           title: z.string(),
@@ -1344,6 +1358,9 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // and the next verify takes its result (or waits for it, within the same budget) before building again.
         const started = Date.now();
         const inBudget = <T,>(job: Promise<T>) => Promise.race([job, new Promise<"late">((r) => setTimeout(() => r("late"), Math.max(1000, 45_000 - (Date.now() - started))).unref())]);
+        // An image built for the plan's board, with its chip named, is traced once every check passes (below). The
+        // emulator the trace runs in takes seconds to start: it is started now, beside the build, where it is installed.
+        if (board && board === target.board && target.part && renodeOnPath()) warmEmulator();
         const boardPart = async (): Promise<{ built?: ActionResult; late?: string }> => {
           if (!board) return {};
           let entry = building.get(dir);
@@ -1406,7 +1423,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           }
         }
         // Once every check passes and the board's image exists, the image is traced on a bare core: what it really
-        // writes to the chip's registers. Only for the board whose chip the plan named. A trace takes about a minute
+        // writes to the chip's registers. Only for the board whose chip the plan named. A trace takes ten seconds or more
         // and a caller may give a tool less than that, so it runs on after this reply; result_page waits for it.
         let traced = "";
         if (board && board === target.board && built?.ok && target.part && allPass) {
@@ -1430,7 +1447,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
                 return account;
               })();
               tracing.set(dir, { job, image });
-              traced = `\n\nA register trace of the image built for ${board} has started: what the image really writes to the chip's registers, on a bare processor core. It takes about a minute. Call result_page once now: it waits for the trace, gives its account and writes the page with it. Show the page after that.`;
+              traced = `\n\nA register trace of the image built for ${board} has started: what the image really writes to the chip's registers, on a bare processor core. It takes about ten seconds. Call result_page once now: it waits for the trace, gives its account and writes the page with it. Show the page after that.`;
             }
           }
         }

@@ -64,4 +64,19 @@ describe("selfTest (PK-5)", () => {
     await selfTest((l) => log.push(l), { packs: [{ ...f405, emulators: { renode: f405.emulators.renode! } }] });
     expect(log.find((l) => l.includes(`${f405.name}: Renode`))).toMatch(/PASS .*the count reached \d+ ms in a 3000 ms run \((0\.9\d|1\.0\d)x the emulator's clock\)/);
   }, 180_000);
+
+  // Zephyr counts time by a 168 MHz SysTick on this board: without telling Renode so, its tick runs at 0.40x.
+  it("tells Renode the STM32F4 Discovery's 168 MHz SysTick", () => {
+    const disco = BOARD_PACKS.find((p) => p.id === "zephyr-stm32f4-disco")!;
+    expect(disco.emulators.renode).toMatchObject({ platform: "platforms/boards/stm32f4_discovery-kit.repl", systickHz: 168_000_000 });
+  });
+
+  it.runIf(ready && (has("renode") || has(`${process.env.HOME}/.deployable/renode/renode`)))("the Zephyr STM32F4 Discovery pack keeps time on Renode", async () => {
+    const disco = BOARD_PACKS.find((p) => p.id === "zephyr-stm32f4-disco")!;
+    const log: string[] = [];
+    await selfTest((l) => log.push(l), { packs: [{ ...disco, emulators: { renode: disco.emulators.renode! } }] });
+    // Without Zephyr on this computer the build is skipped and there is no Renode line to check.
+    const line = log.find((l) => l.includes(`${disco.name}: Renode`));
+    if (line) expect(line).toMatch(/PASS .*the count reached \d+ ms in a 3000 ms run \((0\.9\d|1\.0\d)x the emulator's clock\)/);
+  }, 900_000);
 });

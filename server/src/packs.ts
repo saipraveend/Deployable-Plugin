@@ -38,7 +38,7 @@ export interface BoardPack {
   /** Peripherals whose clock the board package enables (its console UART, its LED's port). */
   clocks?: string[];
   /** Emulators that can run this pack, and how. `tested` is false where the mapping has not been confirmed by a run. */
-  emulators: { qemu?: { machine: string }; renode?: { platform: string; uart: string; tested: boolean } };
+  emulators: { qemu?: { machine: string }; renode?: { platform: string; uart: string; tested: boolean; /** The SysTick clock the firmware counts time by, where the platform's own differs. */ systickHz?: number } };
   /** Bare-metal packs: what the application calls on, for the short brief (leanBrief). */
   api?: {
     /** The user LED, as board.h describes it. */
@@ -1708,7 +1708,11 @@ export const BOARD_PACKS: BoardPack[] = [
   }),
   zephyrPack({
     id: "zephyr-stm32f4-disco", name: "Zephyr on STM32F4 Discovery", chip: "STM32F407VG, Arm Cortex-M4F", board: "stm32f4_disco", targets: ["zephyr-stm32f4-disco"],
-    emulators: { renode: { platform: "platforms/boards/stm32f4_discovery-kit.repl", uart: "sysbus.usart2", tested: false } },
+    // Renode's STM32F4 platform runs SysTick at 72 MHz whatever RCC says (platforms/cpus/stm32f4.repl, nvic
+    // systickFrequency), and Zephyr's stm32f4_disco counts time at its core clock, 168 MHz
+    // (CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC): without the setting every time runs 168/72 times slow there (a 3 s run
+    // reached 1200 ms; with it, 2801 ms). LED0 (PD12) and SW0 (PA0) are the platform's UserLED and UserButton.
+    emulators: { renode: { platform: "platforms/boards/stm32f4_discovery-kit.repl", uart: "sysbus.usart2", systickHz: 168_000_000, tested: true } },
   }),
 ];
 
@@ -1719,7 +1723,7 @@ export function findPack(targetId: string | undefined): BoardPack | undefined {
 /** Where a pack runs without the board: the simulate arguments, or that it runs on the board only. */
 function runsOn(p: BoardPack): string {
   const { qemu, renode } = p.emulators;
-  const runs = [qemu ? `engine qemu, machine ${qemu.machine}` : "", renode ? `engine renode, machine ${renode.platform}, uart ${renode.uart}${renode.tested ? "" : " (not yet confirmed by a run)"}` : ""].filter(Boolean);
+  const runs = [qemu ? `engine qemu, machine ${qemu.machine}` : "", renode ? `engine renode, machine ${renode.platform}, uart ${renode.uart}${renode.systickHz ? `, systickHz ${renode.systickHz}` : ""}${renode.tested ? "" : " (not yet confirmed by a run)"}` : ""].filter(Boolean);
   return runs.length ? runs.join("; or ") : "";
 }
 

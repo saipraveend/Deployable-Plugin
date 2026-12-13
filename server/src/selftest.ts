@@ -89,7 +89,10 @@ export async function selfTest(log: (line: string) => void = console.log, opts: 
           await mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
           await writeFile(path.join(dir, rel), content);
         }
-        const built = await engine.build(dir, { system: pack.buildSystem, ...(pack.board ? { board: pack.board } : {}) });
+        // A board's first Zephyr build fetches its chip's module (hal_nordic is about 270 MB): said as it starts, so a
+        // long quiet wait is not taken for a hang.
+        const setup = (chunk: string) => { for (const l of chunk.split("\n")) if (/^(?:Installing Zephyr|Fetching Zephyr modules|Installing the compiler|Another install is running)/.test(l)) log(`  …     ${pack.name}: ${l.trim()}`); };
+        const built = await engine.build(dir, { system: pack.buildSystem, ...(pack.board ? { board: pack.board } : {}) }, { onOutput: setup });
         if (!built.ok) {
           checks.push({ name: `${pack.name}: build`, result: "fail", detail: lastLines(built.report) });
           continue;
@@ -120,7 +123,7 @@ export async function selfTest(log: (line: string) => void = console.log, opts: 
           if (!has("renode")) checks.push({ name: `${pack.name}: Renode`, result: "skip", detail: "renode is not installed" });
           else {
             const seconds = 3;
-            const r = await engine.simulate(dir, { engine: "renode", machine: renode.platform, uart: renode.uart, seconds });
+            const r = await engine.simulate(dir, { engine: "renode", machine: renode.platform, uart: renode.uart, seconds, ...(renode.systickHz ? { systickHz: renode.systickHz } : {}) });
             const ran = r.ok && EXPECT.test(r.report);
             // Renode runs for `seconds` of its own time, however long that takes here.
             const timing = ran ? tickTiming(ticksOf(r.report), seconds * 1000) : undefined;

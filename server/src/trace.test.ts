@@ -183,6 +183,97 @@ describe("the runs of one trace", () => {
   });
 });
 
+/**
+ * The tools of a trace that makes all its runs in one emulator, driven through its monitor: each run's script is
+ * answered by `emulate`, as in `tools`, and the emulator says when it has done a script, after echoing the command.
+ * `paused` puts the line the emulator logs each time a run made in stretches pauses into every log, every so many lines.
+ */
+function monitorTools(emulate: (run: number, hooks: number) => Ran, paused = 0, keep = false): TraceTools & { starts: number; quits: number; scripts: string[] } {
+  const done = (over: Partial<RunResult> = {}): RunResult => ({ command: "", exitCode: 0, output: "", durationMs: 0, timedOut: false, ...over });
+  const t = {
+    starts: 0, quits: 0, scripts: [] as string[], oneEmulator: true, keepEmulator: keep,
+    run: async (command: string, args: string[], opts?: Parameters<TraceTools["run"]>[2]): Promise<RunResult> => {
+      if (command.endsWith("readelf")) return done({ output: "  LOAD           0x010000 0x08000000 0x08000000 0x00400 0x00400 R E 0x10000\n  LOAD           0x020000 0x20000000 0x08000400 0x00010 0x00100 RW  0x10000\n" });
+      if (command.endsWith("objcopy")) { const image = Buffer.alloc(64); image.writeUInt32LE(0x20002000, 0); await writeFile(args[args.length - 1]!, image); return done(); }
+      if (command !== "renode" || !opts?.stdin) return done({ exitCode: 1 });
+      t.starts++;
+      let runs = 0;
+      return new Promise<RunResult>((resolve) => {
+        const end = (exitCode: number | null) => resolve(done({ exitCode }));
+        opts.signal?.addEventListener("abort", () => end(null), { once: true });
+        let queue = Promise.resolve();
+        opts.stdin!((text) => {
+          for (const line of text.split("\n").filter(Boolean)) queue = queue.then(async () => {
+            const include = /^include @(\S+\.resc)$/.exec(line);
+            if (include) {
+              const script = await readFile(include[1]!, "utf8");
+              t.scripts.push(script);
+              let log = emulate(++runs, script.split("AddWatchpointHook").length - 1).log;
+              if (paused) log = log.split("\n").map((l, i) => (i && i % paused === 0 ? `${stamp} machine-0: Machine paused.\n${stamp} machine-0: Machine resumed.\n${l}` : l)).join("\n");
+              await writeFile(/^logFile @(\S+)/m.exec(script)![1]!, log);
+              return;
+            }
+            const said = /^deployable_end (\d+)$/.exec(line);
+            if (said) opts.onOutput?.(`(machine-0) ${line}\nDEPLOYABLE-RUN-END ${said[1]}\n(machine-0) `);
+            if (line === "quit") { t.quits++; end(0); }
+          });
+        });
+      });
+    },
+  };
+  return t;
+}
+
+describe("the runs of one trace in one emulator", () => {
+  const first = [...startUp, ...reads(4200, 2, 0x10, 0, 0x8000200)];
+  const second = [...startUp, ...reads(3, 2, 0x10, 0, 0x8000200), mark(PORTC_IN), write(2, 0x10, 0x2000, 0x8000200), read(2, 0x10, 0x2000, 0x8000200), write(1, 0x14, 3, 0x8000300), ...reads(4200, 2, 0x20, 0, 0x8000400)];
+  const third = [...second.slice(0, -4200), ...reads(3, 2, 0x20, 0, 0x8000400), mark(PORTC_STATE), write(2, 0x20, 1, 0x8000400), read(2, 0x20, 1, 0x8000400), write(1, 0x14, 7, 0x8000500)];
+  const image = (_run: number, hooks: number) => ({ log: text([first, second, third][Math.min(hooks, 2)]!) });
+  const request = { firmware: "firmware.elf", peripherals: CHIP, core: "CM4" };
+
+  it("give the report that runs each in an emulator of their own give, with the emulator started once and let go after", async () => {
+    const own = await traceFirmware(request, tools(image));
+    const t = monitorTools(image);
+    const one = await traceFirmware(request, t);
+    expect(one).toEqual(own);
+    expect(one.runs).toBe(3);
+    expect(t.starts).toBe(1);
+    expect(t.quits).toBe(1);
+    // Each run starts from an empty emulation, has a log of its own, and is told when to stop, not quit.
+    for (const script of t.scripts) {
+      expect(script.split("\n")[0]).toBe("Clear");
+      expect(script).toMatch(/^deployable_run \d+ \d+ "\S+"$/m);
+      expect(script).not.toMatch(/^quit$/m);
+      expect(script).not.toMatch(/^emulation RunFor/m);
+    }
+    expect(new Set(t.scripts.map((s) => /^logFile @(\S+)/m.exec(s)![1])).size).toBe(3);
+  });
+
+  it("is not changed by the lines the emulator logs each time it pauses between stretches of a run, also in the middle of a wait", async () => {
+    const own = await traceFirmware(request, tools(image));
+    const one = await traceFirmware(request, monitorTools(image, 700));
+    expect(one).toEqual(own);
+    expect(one.assumedWaits?.map((w) => w.name)).toEqual(["PORTC.IN", "PORTC.STATE"]);
+    const wait = text(reads(4000, 2, 0x10, 0, 0x8000200));
+    const interrupted = wait.replace(/\n/g, (_m, at: number) => (at % 50_000 < 100 ? `\n${stamp} machine-0: Machine paused.\n${stamp} machine-0: Machine resumed.\n` : "\n"));
+    expect(interrupted.length).toBeGreaterThan(wait.length);
+    expect(trace.waitCut(interrupted).waited).toBe(false);
+    expect(trace.waitCut(trace.withoutPauses(interrupted)).waited).toBe(true);
+  });
+
+  it("can be kept for the next trace, which then starts no emulator of its own", async () => {
+    const t = monitorTools(image, 0, true);
+    const a = await traceFirmware(request, t);
+    const b = await traceFirmware(request, t);
+    expect(b).toEqual(a);
+    expect(t.starts).toBe(1);
+    expect(t.quits).toBe(0);
+    trace.releaseEmulator();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(t.quits).toBe(1);
+  });
+});
+
 describe("a field named in the vendor's other spelling", () => {
   it("is found when exactly one field of the register fits, and not when two do", async () => {
     const { fieldOf } = await import("./tracefields.js");

@@ -32,9 +32,40 @@ case "$sdk" in
   *) [[ "$sdk" =~ ^[a-z0-9_]+(-[a-z0-9_]+)*[-_]zephyr-(eabi|elf)$ ]] || { echo "Unknown processor kind for --sdk: $sdk (arm, arm64, riscv, x86, arc, or a toolchain name)"; exit 2; } ;;
 esac
 for tool in python3 git cmake ninja; do command -v "$tool" >/dev/null || { echo "Missing: $tool. Install it and run this again."; exit 1; }; done
+# One run at a time in this folder, whichever Deployable started it (each Claude window runs its own): two at once
+# remove or half-clone each other's files ("cannot mkdir …: File exists"). A second run waits for the first, then finds
+# its work done. A lock whose holder has stopped (a run killed when its caller gave up, a computer restarted) is taken
+# over; so is one older than any install takes, which covers a holder on another computer sharing this folder.
+mkdir -p "$ROOT"
+LOCK="$ROOT/.install.lock"
+me="$$ $(uname -n)"
+alive() { kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1; }
+waiting=""
+until mkdir "$LOCK" 2>/dev/null; do
+  holder="$(cat "$LOCK/owner" 2>/dev/null || true)"
+  stale=""
+  if [ -z "$holder" ]; then
+    [ -z "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ] || stale=1
+  elif [ "${holder#* }" = "${me#* }" ] && ! alive "${holder%% *}"; then
+    stale=1
+  fi
+  [ -z "$(find "$LOCK" -maxdepth 0 -mmin +180 2>/dev/null)" ] || stale=1
+  if [ -n "$stale" ]; then
+    # Moved aside, and removed only if it is still the lock found stale: two runs that both found it stale do not
+    # remove the lock the first of them takes next.
+    if mv "$LOCK" "$LOCK.stale.$$" 2>/dev/null; then
+      if [ "$(cat "$LOCK.stale.$$/owner" 2>/dev/null || true)" = "$holder" ]; then rm -rf "$LOCK.stale.$$"
+      elif [ ! -e "$LOCK" ]; then mv "$LOCK.stale.$$" "$LOCK" 2>/dev/null || true; fi
+    fi
+    continue
+  fi
+  [ -n "$waiting" ] || { echo "Another install is running in $ROOT (process ${holder%% *}); waiting for it to finish…"; waiting=1; }
+  sleep 2
+done
+echo "$me" > "$LOCK/owner"
+trap '[ "$(cat "$LOCK/owner" 2>/dev/null || true)" != "$me" ] || rm -rf "$LOCK"' EXIT
 if [ ! -f "$DONE" ]; then
   echo "Installing Zephyr $VERSION (first time only)…"
-  mkdir -p "$ROOT"
   # Each step is skipped when it is already done, so an install that was cut short goes on from where it stopped.
   [ -x "$ROOT/venv/bin/pip" ] || { rm -rf "$ROOT/venv"; python3 -m venv "$ROOT/venv"; }
   "$ROOT/venv/bin/pip" install --quiet west

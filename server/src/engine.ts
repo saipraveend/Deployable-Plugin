@@ -88,6 +88,8 @@ export interface SimulateParams {
   firmware?: string;
   seconds?: number;
   uart?: string;
+  /** Renode only: the SysTick clock the firmware counts time by (see SimRequest.systickHz). */
+  systickHz?: number;
   /** Text sent to the firmware's console after it has started (see SimRequest.send). */
   send?: string;
   sendAfterMs?: number;
@@ -245,7 +247,7 @@ export class Engine {
     const full = await insideProject(dir, rel);
     if (!full) return { ok: false, report: "Firmware path escapes the project directory." };
     const seconds = p.seconds ?? 5;
-    const r = await simulate({ engine: p.engine, machine: p.machine, firmware: full, seconds, uart: p.uart, ...(p.send !== undefined ? { send: p.send } : {}), ...(p.sendAfterMs !== undefined ? { sendAfterMs: p.sendAfterMs } : {}), signal: ctx.signal, onOutput: ctx.onOutput });
+    const r = await simulate({ engine: p.engine, machine: p.machine, firmware: full, seconds, uart: p.uart, ...(p.systickHz !== undefined ? { systickHz: p.systickHz } : {}), ...(p.send !== undefined ? { send: p.send } : {}), ...(p.sendAfterMs !== undefined ? { sendAfterMs: p.sendAfterMs } : {}), signal: ctx.signal, onOutput: ctx.onOutput });
     // As for a missing analyser: an emulator that is not installed, or a run refused before it started, says nothing
     // about the code, so it is not recorded (it could otherwise be linked to a requirement as a failed run).
     if (r.notRun) return { ok: false, report: r.report };

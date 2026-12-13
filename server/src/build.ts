@@ -530,7 +530,9 @@ export async function ensureZephyr(board?: string, onOutput?: (chunk: string) =>
   if (!missing.length) return undefined;
   const r = await installOnce(script, missing, 30 * 60_000, onOutput, signal, waitMs);
   if ("waiting" in r) return stillInstalling(`The Zephyr modules ${board} needs (${missing.join(", ")})`, r.waiting);
-  return r.exitCode === 0 && missing.every((m) => moduleFetched(base!, m, paths)) ? undefined : `The Zephyr modules this board needs (${missing.join(", ")}) could not be fetched.\n${tail(r.output, 2000)}`;
+  // Most often the network: the modules come from github.com. The next build tries again (west carries on from what
+  // a failed fetch left).
+  return r.exitCode === 0 && missing.every((m) => moduleFetched(base!, m, paths)) ? undefined : `The Zephyr modules this board needs (${missing.join(", ")}) could not be fetched. They come from github.com, so this machine must be able to reach it; the next build for the board tries again.\n${tail(r.output, 2000)}`;
 }
 
 /**
@@ -728,10 +730,14 @@ const PROBES: { name: string; cmd: string; args: string[] }[] = [
 export type BuildFailureKind = "toolchain" | "devicetree" | "kconfig" | "code" | "other";
 
 /**
- * What a failed build failed on: no compiler (toolchain); a name the board's devicetree does not declare
- * (devicetree); a setting in prj.conf (kconfig); the program itself (code); or anything else, such as a missing module.
+ * What a failed build failed on: no compiler, or Zephyr or the board's module not set up on this machine (toolchain); a
+ * name the board's devicetree does not declare (devicetree); a setting in prj.conf (kconfig); the program itself (code);
+ * or anything else, such as a module header missing from a tree the person set up.
  */
 export function buildFailureKind(report: string): BuildFailureKind {
+  // Zephyr, or a module the board needs, could not be set up on this machine (no network, a full disk): the build never
+  // started, and nothing in the code or its settings changes that.
+  if (/^(?:Zephyr could not be installed\.|The Zephyr modules this board needs \([^)\n]*\) could not be fetched\.|[^\n]* is still being installed \(started \d+ s ago\))/.test(report.trimStart())) return "toolchain";
   // Only what the build said went wrong: every Zephyr build prints the names of its Kconfig and devicetree files.
   const lines = report.split("\n");
   const said = lines.filter((l, i) => /\berror\b|undefined reference|multiple definition|not found|could not|FAILED|No compiler for/i.test(l) || /CMake Error/.test(`${lines[i - 1] ?? ""}${lines[i - 2] ?? ""}`)).join("\n");

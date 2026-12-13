@@ -1,0 +1,34 @@
+// Writes plugin/THIRD_PARTY_NOTICES.md: the licence of every package esbuild put into plugin/deployable-connector.cjs.
+// The bundle is minified without legal comments, so the notices travel beside it instead.
+// Usage: node scripts/notices.mjs <esbuild metafile>
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
+const meta = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const root = process.cwd();
+const packages = new Map();
+for (const input of Object.keys(meta.inputs)) {
+  const at = input.lastIndexOf("node_modules/");
+  if (at < 0) continue;
+  const parts = input.slice(at + "node_modules/".length).split("/");
+  const name = parts[0].startsWith("@") ? `${parts[0]}/${parts[1]}` : parts[0];
+  packages.set(name, path.join(input.slice(0, at), "node_modules", name));
+}
+
+const out = [
+  "# Third-party notices",
+  "",
+  "`deployable-connector.cjs` is built with esbuild and includes the packages below, each under its own licence.",
+  "This file is written by `npm run bundle`; do not edit it by hand.",
+  "",
+];
+for (const name of [...packages.keys()].sort()) {
+  const dir = path.resolve(root, packages.get(name));
+  const pkg = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"));
+  const file = readdirSync(dir).find((f) => /^(licen[cs]e|copying)(\.(md|txt))?$/i.test(f));
+  if (!file) throw new Error(`${name} has no licence file: add its notice by hand before shipping`);
+  const text = readFileSync(path.join(dir, file), "utf8").trim();
+  out.push(`## ${name} ${pkg.version} (${pkg.license})`, "", "```", text, "```", "");
+}
+writeFileSync(path.join(root, "plugin", "THIRD_PARTY_NOTICES.md"), out.join("\n"));
+console.log(`plugin/THIRD_PARTY_NOTICES.md: ${packages.size} packages`);

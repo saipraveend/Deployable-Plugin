@@ -74,7 +74,7 @@ export interface Requirement {
 export interface RequestRecord {
   request: string;
   /** context: the answer asks for nothing to be built (a plain no, no preference, which board), so it needs no requirement. */
-  answers: { question: string; answer: string; context?: boolean }[];
+  answers: { question: string; answer: string; context?: boolean; declined?: boolean }[];
   /** STATED lines: `S1 | "exact words" | figure-or-context`. */
   stated: string[];
   /** Named values the requirements use (PERIOD_MS = 500 ms), each with its source, as the plan gave them. */
@@ -269,7 +269,7 @@ type Values = { name: string; value: string; unit?: string; from?: string }[];
 /** The longest each part of a request may be. A part over its limit is refused, never cut: a statement cut short drops its figure. */
 const LIMITS = { request: 20_000, answer: 2000, stated: 2000, valueName: 80, value: 80, unit: 20, from: 400 } as const;
 
-export async function writeRequest(dir: string, input: { request: string; answers?: { question: string; answer: string; context?: boolean }[]; stated?: string[]; values?: Values }): Promise<RequestRecord> {
+export async function writeRequest(dir: string, input: { request: string; answers?: { question: string; answer: string; context?: boolean; declined?: boolean }[]; stated?: string[]; values?: Values }): Promise<RequestRecord> {
   const request = input.request.trim();
   if (!request) throw new Error("The request is empty. Pass the person's own words.");
   // Answers are numbered A1, A2… in order, and requirements name them by number: dropping an empty one would
@@ -290,7 +290,7 @@ export async function writeRequest(dir: string, input: { request: string; answer
   })).filter((v) => v.name);
   const record: RequestRecord = {
     request,
-    answers: (input.answers ?? []).map((a) => ({ question: a.question.trim(), answer: a.answer.trim(), ...(a.context ? { context: true } : {}) })),
+    answers: (input.answers ?? []).map((a) => ({ question: a.question.trim(), answer: a.answer.trim(), ...(a.context ? { context: true } : {}), ...(a.declined ? { declined: true } : {}) })),
     stated,
     ...(values.length ? { values } : {}),
     at: new Date().toISOString(),

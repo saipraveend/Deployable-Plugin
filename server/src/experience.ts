@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
-import { appendFile, link, mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
+import { constants, existsSync, readFileSync, readlinkSync } from "node:fs";
+import { appendFile, copyFile, link, lstat, mkdir, open, readFile, rename, rm, stat, utimes } from "node:fs/promises";
 import { hostname } from "node:os";
 import path from "node:path";
 
@@ -78,10 +78,14 @@ const score = (l: Lesson) => l.wins - 2 * l.misses;
 
 /* ───── files shared by several processes ───── */
 
-/** A lock this old belongs to a process that hung, or died on another computer: what is done under one takes milliseconds. */
+/** A lock unchanged this long belongs to a process that hung, or died on another computer: what is done under one takes milliseconds, and a holder refreshes its lock while it works. */
 const LOCK_STALE_MS = 20_000;
+/** A lock with nothing in it yet: its maker writes its name the moment it creates it, so one empty this long was left by a crash. */
+const EMPTY_STALE_MS = 3_000;
 /** How long to wait for a lock before giving up: longer than the stale age, so a dead holder's lock is taken over first. */
 const LOCK_WAIT_MS = 30_000;
+/** How often a holder refreshes its lock while its work runs, so no one takes a slow holder for a dead one. */
+const LOCK_REFRESH_MS = 5_000;
 
 const errno = (err: unknown) => (err as NodeJS.ErrnoException).code;
 
@@ -96,16 +100,74 @@ function alive(pid: number): boolean {
 }
 
 /**
- * Whether a lock holding `held` belongs to nobody: its process on this computer has gone, or it is too old to be live.
- * A gone process's lock must still be a second old: a container sharing this folder and this computer's name has
- * process numbers of its own, and what it does under a lock is over well within that.
+ * What tells this process's process numbers apart from another's with the same computer name: on Linux, the kernel's
+ * boot and the process-number namespace (a container has its own); elsewhere nothing, and the computer name alone.
  */
-async function stale(lock: string, held: string): Promise<boolean> {
-  const age = await stat(lock).then((s) => Date.now() - s.mtimeMs, () => undefined);
-  if (age === undefined) return false;
-  const [pid, host] = held.split(/\s+/);
-  if (age > 1000 && host === hostname() && Number(pid) > 0 && !alive(Number(pid))) return true;
-  return age > LOCK_STALE_MS;
+const IDENTITY: { boot: string; ns: string } | undefined = (() => {
+  if (process.platform !== "linux") return undefined;
+  try {
+    return { boot: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(), ns: readlinkSync("/proc/self/ns/pid").replace(/\s+/g, "") };
+  } catch {
+    return undefined;
+  }
+})();
+
+/** A lock's holder, from what it wrote: `pid host time random [boot pidns]`. Locks written before the identity was added have none. */
+function holderOf(held: string): { pid: number; host: string; boot?: string; ns?: string } {
+  const [pid, host, , , boot, ns] = held.split(/\s+/);
+  return { pid: Number(pid) || 0, host: host ?? "", ...(boot ? { boot } : {}), ...(ns ? { ns } : {}) };
+}
+
+/**
+ * How far the clock of the disk the lock is on is from this computer's: a file made now is stamped with the disk's
+ * time (a network disk's server sets it). Measured once a minute per folder; 0 where no file can be made there.
+ */
+const skews = new Map<string, { at: number; skew: number }>();
+async function diskSkew(dir: string): Promise<number> {
+  const known = skews.get(dir);
+  if (known && Date.now() - known.at < 60_000) return known.skew;
+  const probe = path.join(dir, `.clock.${process.pid}.${randomBytes(4).toString("hex")}`);
+  let skew = 0;
+  try {
+    const before = Date.now();
+    await (await open(probe, "wx")).close();
+    const st = await stat(probe);
+    skew = st.mtimeMs - (before + Date.now()) / 2;
+  } catch { /* a folder this process cannot write: no correction */ }
+  await rm(probe, { force: true }).catch(() => undefined);
+  skews.set(dir, { at: Date.now(), skew });
+  return skew;
+}
+
+/** What this process has seen of a lock it waits for: since when (by its own clock) the lock has been just as it is. */
+interface Watch { key?: string; since: number }
+
+/**
+ * Whether a lock holding `held` belongs to nobody. Where its holder can be asked (this computer, this boot, the same
+ * process numbers), whether its process runs; a lock from an earlier boot of this computer, at once. Otherwise, when
+ * the lock is older than any change takes by the disk's own clock (so a computer whose clock is off cannot make a
+ * live lock look old), or when it has not changed for that long while this process watched it (so a lock stamped in
+ * the future is not waited on for ever). A holder refreshes its lock while it works, so a slow change is not taken
+ * for a dead one.
+ */
+async function stale(lock: string, held: string, watch: Watch): Promise<boolean> {
+  const st = await stat(lock).catch(() => undefined);
+  if (!st) return false;
+  const h = holderOf(held);
+  const age = Date.now() + (await diskSkew(path.dirname(lock))) - st.mtimeMs;
+  if (h.host === hostname() && IDENTITY && h.boot) {
+    if (h.boot !== IDENTITY.boot) return true;
+    if (h.ns === IDENTITY.ns && h.pid > 0) return !alive(h.pid);
+  } else if (h.host === hostname() && !h.boot && h.pid > 0 && age > 1000 && !alive(h.pid)) {
+    // A lock with no boot or namespace (macOS and Windows, or written by an older Deployable): as before, a gone
+    // process's lock a second old, since a container with this computer's name finishes its change within that.
+    return true;
+  }
+  const limit = held.trim() ? LOCK_STALE_MS : EMPTY_STALE_MS;
+  if (age > limit) return true;
+  const key = `${held}\0${st.mtimeMs}\0${st.ino}\0${st.size}`;
+  if (watch.key !== key) { watch.key = key; watch.since = performance.now(); }
+  return performance.now() - watch.since > limit;
 }
 
 /** On Windows another program (a virus scanner, a file sync) can hold a file for a moment, so a refused move is tried again. */
@@ -125,7 +187,8 @@ async function move(from: string, to: string): Promise<void> {
 
 /**
  * Removes the lock if it still holds `held`. It is moved aside first and looked at there, so a lock another process
- * took meanwhile is not deleted: that one is put back (link fails, leaving it be, if a newer one is there already).
+ * took meanwhile is not deleted: that one is put back, only where no newer one is there already (a disk without hard
+ * links, FAT or some network shares, gets a copy made only if absent instead).
  * Returns why the lock could not be moved, when it could not; undefined when it is gone.
  */
 async function takeIf(lock: string, held: string): Promise<NodeJS.ErrnoException | undefined> {
@@ -137,23 +200,34 @@ async function takeIf(lock: string, held: string): Promise<NodeJS.ErrnoException
     return errno(err) === "ENOENT" ? undefined : (err as NodeJS.ErrnoException);
   }
   const now = await readFile(aside, "utf8").catch(() => held);
-  if (now !== held) await link(aside, lock).catch(() => undefined);
+  if (now !== held) await link(aside, lock).catch((err: unknown) => (errno(err) === "EEXIST" ? undefined : copyFile(aside, lock, constants.COPYFILE_EXCL).catch(() => undefined)));
   // The lock is let go of once moved: a copy another program keeps from being deleted is left, not made an error.
   await rm(aside, { force: true }).catch(() => undefined);
   return undefined;
 }
 
+/** Who holds a lock, for a person: its process and computer. */
+const holderText = (held: string | undefined) => {
+  if (!held?.trim()) return "";
+  const h = holderOf(held);
+  return ` process ${h.pid || "?"} on ${h.host === hostname() ? "this computer" : h.host || "an unknown computer"}`;
+};
+
 /**
  * Runs `fn` holding `<file>.lock`, which every process that changes the file takes first: the lock file is created
- * only if absent (O_EXCL), and names its process and computer. A lock whose process has gone, or that is older than
- * any change takes, is taken over; otherwise this waits for it.
+ * only if absent (O_EXCL), and names its process, computer, boot and process namespace. A lock whose holder has gone,
+ * or that has not changed for longer than any change takes, is taken over; otherwise this waits for it. A lock that
+ * is not a file this could have made (a folder), or cannot be read (another user's), is said at once: waiting would
+ * not change it.
  */
 export async function withFileLock<T>(file: string, fn: () => Promise<T>): Promise<T> {
   const lock = `${file}.lock`;
   await mkdir(path.dirname(lock), { recursive: true });
-  const mine = `${process.pid}\n${hostname()}\n${Date.now()}\n${randomBytes(6).toString("hex")}`;
+  const mine = `${process.pid}\n${hostname()}\n${Date.now()}\n${randomBytes(6).toString("hex")}${IDENTITY ? `\n${IDENTITY.boot}\n${IDENTITY.ns}` : ""}`;
   const until = Date.now() + LOCK_WAIT_MS;
+  const watch: Watch = { since: performance.now() };
   let stuck: NodeJS.ErrnoException | undefined;
+  let held: string | undefined;
   for (;;) {
     const fh = await open(lock, "wx").catch((err: unknown) => {
       if (errno(err) === "EEXIST") return undefined;
@@ -168,20 +242,32 @@ export async function withFileLock<T>(file: string, fn: () => Promise<T>): Promi
       await rm(lock, { force: true });
       throw wrote === true ? closed : wrote;
     }
-    const held = await readFile(lock, "utf8").catch(() => undefined);
-    if (held !== undefined && (await stale(lock, held))) {
+    const kind = await lstat(lock).catch(() => undefined);
+    if (kind && !kind.isFile()) throw new Error(`${lock} is ${kind.isDirectory() ? "a folder" : kind.isSymbolicLink() ? "a link" : "not a plain file"}, not a lock Deployable made, so ${path.basename(file)} cannot be changed. If no other program uses it, delete it.`);
+    held = await readFile(lock, "utf8").catch((err: unknown) => {
+      const code = errno(err);
+      if (code === "ENOENT") return undefined;
+      if ((code === "EACCES" || code === "EPERM") && !passing(err as NodeJS.ErrnoException)) throw new Error(`${lock} cannot be read (${code}): it belongs to another user, perhaps left by a run with sudo. Delete it, or give it back to this user.`);
+      return undefined;
+    });
+    if (!kind) continue;
+    if (held !== undefined && (await stale(lock, held, watch))) {
       stuck = await takeIf(lock, held);
       if (!stuck) continue;
       // A lock that cannot be moved (a read-only disk, a folder of another user) stays: trying again at once, for
       // ever, would hang the caller and burn a core. Said now, unless it may be a moment's hold on Windows.
-      if (!passing(stuck)) throw new Error(`${lock} was left by a process that has stopped, and it cannot be removed (${stuck.code ?? stuck.message}). Delete it, or make its folder writable.`);
+      if (!passing(stuck)) throw new Error(`${lock} was left by a process that has stopped, and it cannot be removed (${stuck.code ?? stuck.message}). Its holder was${holderText(held) || " unknown"}. Delete it, or make its folder writable.`);
     }
-    if (Date.now() > until) throw new Error(`${path.basename(file)} has been locked by another process for more than ${LOCK_WAIT_MS / 1000} s${stuck ? `, and its lock could not be removed (${stuck.code ?? stuck.message})` : ""}. If no other Deployable is running, delete ${lock}.`);
+    if (Date.now() > until) throw new Error(`${path.basename(file)} has been locked by another process${held?.trim() ? ` (${holderText(held).trim()})` : ""} for more than ${LOCK_WAIT_MS / 1000} s${stuck ? `, and its lock could not be removed (${stuck.code ?? stuck.message})` : ""}. If no other Deployable is running, delete ${lock}.`);
     await new Promise((r) => setTimeout(r, 10 + Math.random() * 40));
   }
+  // Refreshed while the work runs, so a slow change (a large file on a network disk) is not taken for a dead holder.
+  const refresh = setInterval(() => { const t = new Date(); void utimes(lock, t, t).catch(() => undefined); }, LOCK_REFRESH_MS);
+  refresh.unref();
   try {
     return await fn();
   } finally {
+    clearInterval(refresh);
     await takeIf(lock, mine);
   }
 }

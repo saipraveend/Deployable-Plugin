@@ -28,6 +28,11 @@ export interface RunOptions {
   onOutput?: (chunk: string) => void;
   /** Text written to the program's standard input once it has run for `afterMs`. Without it the program has no input. */
   input?: { text: string; afterMs: number };
+  /**
+   * For a program driven while it runs (an emulator's monitor): called once it has started, with a function that
+   * writes to its standard input at any time. The stream stays open until the program ends.
+   */
+  stdin?: (write: (text: string) => void) => void;
   /** How much of the end of the output to keep; default 256 KB. A reader that needs a whole long run asks for more. */
   keepBytes?: number;
 }
@@ -112,13 +117,18 @@ export function run(cmd: string, args: string[], opts: RunOptions = {}): Promise
         ? spawn(`"${target.file}"`, argv, { cwd: opts.cwd, env, stdio: ["ignore", "pipe", "pipe"], shell: true, windowsHide: true })
         // Its own process group (not on Windows), so stopping it stops everything it started: make's compilers,
         // a generator script, a test program that never returns.
-        : spawn(target.file, argv, { cwd: opts.cwd, env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"] as ["pipe", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" });
+        : spawn(target.file, argv, { cwd: opts.cwd, env, stdio: [opts.input || opts.stdin ? "pipe" : "ignore", "pipe", "pipe"] as ["pipe", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" });
     } catch (err) {
       return fail(String(err));
     }
     // Input is written once, after the delay, and the stream is left open: a program that reads to the end of its
     // input would otherwise see it end. A program that has already gone takes nothing, which is not an error here.
     let feed: ReturnType<typeof setTimeout> | undefined;
+    if (opts.stdin && child.stdin) {
+      const stdin = child.stdin;
+      stdin.on("error", () => undefined);
+      opts.stdin((text) => { if (!stdin.destroyed) stdin.write(text); });
+    }
     if (opts.input && child.stdin) {
       const stdin = child.stdin;
       stdin.on("error", () => undefined);

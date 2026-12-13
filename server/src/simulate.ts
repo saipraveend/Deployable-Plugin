@@ -14,6 +14,8 @@ export interface SimRequest {
   seconds: number;
   /** Renode only: the UART peripheral to capture, e.g. sysbus.usart2 */
   uart?: string;
+  /** Renode only: the SysTick clock (Hz) the firmware counts time by, where the platform's own differs (sysbus.nvic Frequency). */
+  systickHz?: number;
   /**
    * Text sent to the firmware's console after it has started, as a person typing it would send it. Only where the
    * emulator's console is a stream both ways (QEMU); elsewhere the run is refused, not made without it.
@@ -127,6 +129,7 @@ async function simulateRenode(req: SimRequest): Promise<SimResult> {
   if (!RENODE_PLATFORM.test(req.machine) || req.machine.includes("..")) return { ok: false, report: `Invalid Renode platform: ${req.machine}. Expected a path like platforms/boards/stm32f4_discovery-kit.repl`, notRun: true };
   const uart = req.uart ?? "sysbus.usart2";
   if (!RENODE_UART.test(uart)) return { ok: false, report: `Invalid Renode UART: ${uart}. Expected something like sysbus.usart2`, notRun: true };
+  if (req.systickHz !== undefined && !(Number.isInteger(req.systickHz) && req.systickHz >= 1000 && req.systickHz <= 2_000_000_000)) return { ok: false, report: `Invalid SysTick clock: ${req.systickHz}. Expected a whole number of hertz, such as 168000000.`, notRun: true };
   const dir = await mkdtemp(path.join(os.tmpdir(), "deployable-renode-"));
   const log = path.join(dir, "uart.log");
   const script = path.join(dir, "run.resc");
@@ -139,6 +142,7 @@ async function simulateRenode(req: SimRequest): Promise<SimResult> {
       [
         'mach create "deployable"',
         `machine LoadPlatformDescription @${req.machine}`,
+        ...(req.systickHz ? [`sysbus.nvic Frequency ${req.systickHz}`] : []),
         `sysbus LoadELF @${image}`,
         `${uart} CreateFileBackend @${log} true`,
         `emulation RunFor "${req.seconds}"`,
@@ -163,7 +167,7 @@ async function simulateRenode(req: SimRequest): Promise<SimResult> {
       ok: !failed && !crashed,
       report: [
         `$ renode ${req.machine} · ${path.basename(req.firmware)} · ${uart}`,
-        `[Renode: ${r.timedOut ? "did not finish in time" : `exit code ${r.exitCode}`}, ${req.seconds} virtual seconds]`,
+        `[Renode: ${r.timedOut ? "did not finish in time" : `exit code ${r.exitCode}`}, ${req.seconds} virtual seconds${req.systickHz ? `, SysTick at ${req.systickHz} Hz` : ""}]`,
         !captured && !r.timedOut ? "[The run did not get as far as reading the console: the script stopped early. See the emulator log below.]" : "",
         crashed ? "[The emulated CPU faulted, or the firmware reported a fatal error: see the output below.]" : "",
         "",

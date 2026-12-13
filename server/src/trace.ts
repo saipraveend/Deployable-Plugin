@@ -474,6 +474,12 @@ export function imageMemory(programHeaders: string, initialSp: number, ramEnd?: 
   return { flash, ram };
 }
 
+/** The emulator command that writes each register's starting value (a word, at an address): none when there is none to write. */
+export function presetCommand(values: [number, number][]): string[] {
+  if (!values.length) return [];
+  return [`python "sb = self.Machine.SystemBus; [sb.WriteDoubleWord(a, v) for (a, v) in (${values.map(([a, v]) => `(${hex(a)}, ${hex(v)})`).join(", ")},)]"`];
+}
+
 /** The emulator's platform description: a core, its interrupt controller, the image's memory, and plain memory at every peripheral range. */
 export function platformText(core: string, memory: ImageMemory, regions: Region[]): string {
   const block = (name: string, kind: string, r: Region) => `${name}: Memory.${kind} @ sysbus ${hex(r.start)}\n    size: 0x${(r.end - r.start).toString(16).toUpperCase()}\n`;
@@ -661,11 +667,223 @@ export interface TraceRequest {
   signal?: AbortSignal;
 }
 
-/** The programs a trace starts, as it starts them: stood in for where a test states what each one answers. */
-export interface TraceTools { run: typeof run }
+/**
+ * The programs a trace starts, as it starts them: stood in for where a test states what each one answers.
+ * `oneEmulator`: all the runs of a trace are made in one emulator, started once (see Emulator); without it, each run
+ * starts the emulator anew. `keepEmulator`: that emulator is kept for the next trace once this one is done (see
+ * warmEmulator).
+ */
+export interface TraceTools { run: typeof run; oneEmulator?: boolean; keepEmulator?: boolean }
+/** The programs as a trace starts them on this bench. */
+const BENCH_TOOLS: TraceTools = { run, oneEmulator: process.platform !== "win32", keepEmulator: true };
+
+/**
+ * How the emulator is started. Its log goes to the access log only (--hide-log): written to the console as well, a
+ * line of it costs more than twice as much, and a trace writes hundreds of thousands.
+ */
+const RENODE_ARGS = ["--disable-xwt", "--console", "--plain", "--hide-log"];
+/** How often a run's log is looked at while it goes on, to stop the run once its log is full or has become a wait. */
+const WATCH_MS = 50;
+/**
+ * In one emulator kept for all the runs of a trace: how much of the run's own time, in microseconds, it runs between
+ * two looks at whether the run is to stop. One of the emulator's time quanta: a run that has become a wait goes on for
+ * a few thousand reads more at most, and pausing that often costs little (a few tenths of a second in a run of 0.2 s).
+ * Run in such stretches or in one, the run is the same (the emulator pauses at the end of a quantum either way); each
+ * pause logs a line (see PAUSE_LINE).
+ */
+const RUN_CHUNK_US = 100;
+/** The line the emulator logs each time a run made in stretches pauses or resumes: nothing the firmware did. */
+const PAUSE_LINE = /^[^\n]*\] [^\s:\]]+: Machine (?:paused|resumed)\.\r?\n/gm;
+/** A run's log without the emulator's own pauses (see RUN_CHUNK_US). */
+export const withoutPauses = (log: string): string => log.replace(PAUSE_LINE, "");
+/** What the emulator prints once it has done all it was given for one run: see Emulator. */
+const RUN_END = "DEPLOYABLE-RUN-END";
+const RUN_END_LINE = new RegExp(`(?:^|\\s)${RUN_END} (\\d+)\\r?$`);
+/**
+ * Python for the emulator kept for a trace: `deployable_run` runs the emulation for a stated time, in stretches of
+ * RUN_CHUNK_US, and stops early once the file named exists (the tracer makes it when it has read enough of the log).
+ * `deployable_end` says that the emulator has done what it was given before it, at once: what the emulator prints
+ * otherwise may wait in its output buffer until it quits.
+ */
+const SESSION_PY = [
+  "import System",
+  "from Antmicro.Renode.Time import TimeInterval",
+  "def mc_deployable_run(microseconds, chunk, stop):",
+  "    total = long(microseconds); step = long(chunk); done = long(0)",
+  "    emulation = emulationManager.CurrentEmulation",
+  "    while done < total and not System.IO.File.Exists(str(stop)):",
+  "        now = min(step, total - done)",
+  "        emulation.RunFor(TimeInterval.FromMicroseconds(now))",
+  "        done += now",
+  "def mc_deployable_end(n):",
+  `    System.Console.Out.Write("${RUN_END} %s\\n" % n)`,
+  "    System.Console.Out.Flush()",
+  "",
+].join("\n");
+/** How many runs one emulator makes, over the traces it is kept for, before it is let go and another started. */
+const EMULATOR_RUNS = 400;
+/** How long an emulator kept after a trace (or started ahead of one) waits for a trace before it is let go. */
+const SPARE_MS = 3 * 60_000;
+
+/** How one run of the emulator ended, as far as the trace needs to know. */
+interface EmulatorRun { exitCode: number | null; timedOut: boolean; spawnError?: string }
+
+/**
+ * One emulator, driven through its monitor, for all the runs of a trace. Starting the emulator takes seconds, while a
+ * run of an image's start-up takes a fraction of one, and a trace may make several runs: each run's script is given
+ * to the one emulator in turn. Each script begins by clearing the emulation, so a run is the one it would be in an
+ * emulator of its own. The emulator says when it has done all of a script (RUN_END). A run that takes longer than it
+ * is allowed stops the emulator, as a run of its own would be stopped, and so does a cancelled trace; the next run
+ * starts another.
+ */
+class Emulator {
+  private live?: { write?: (text: string) => void; stop: AbortController; ready: Promise<void>; ended: Promise<EmulatorRun>; heard: string; done: Set<number>; listen?: () => void };
+  private count = 0;
+  constructor(readonly tools: TraceTools) {}
+
+  /** Whether it is running, or starting, and can be given more runs. */
+  get usable(): boolean { return Boolean(this.live) && this.count < EMULATOR_RUNS; }
+
+  private start(): NonNullable<Emulator["live"]> {
+    const stop = new AbortController();
+    const s: NonNullable<Emulator["live"]> = { stop, heard: "", done: new Set(), ready: Promise.resolve(), ended: undefined as unknown as Promise<EmulatorRun> };
+    // The emulator's own Python, in a folder of its own: it outlives the trace that started it.
+    const own = mkdtemp(path.join(os.tmpdir(), "deployable-emulator-")).then(async (dir) => { await writeFile(path.join(dir, "session.py"), SESSION_PY); return dir; });
+    s.ended = this.tools.run("renode", RENODE_ARGS, {
+      stdin: (write) => { s.write = write; },
+      onOutput: (chunk) => {
+        // Only whole lines are looked at.
+        const lines = (s.heard + chunk).split("\n");
+        s.heard = lines.pop() ?? "";
+        for (const line of lines) {
+          const m = RUN_END_LINE.exec(line);
+          if (m) { s.done.add(Number(m[1])); s.listen?.(); }
+        }
+        if (s.heard.length > 4096) s.heard = s.heard.slice(-4096);
+      },
+      // A guard only: each run has its own limit, and an emulator kept for the next trace is let go when it is not needed.
+      timeoutMs: 6 * 3600_000,
+      signal: stop.signal,
+    }).then((r) => ({ exitCode: r.exitCode, timedOut: false, ...(r.spawnError ? { spawnError: r.spawnError } : {}) }))
+      .finally(() => {
+        if (this.live === s) this.live = undefined;
+        s.listen?.();
+        void own.then((dir) => rm(dir, { recursive: true, force: true })).catch(() => undefined);
+      });
+    // Its Python first: a run's script uses it. (Commands written before the emulator is ready wait for it.)
+    s.ready = own.then((dir) => { s.write?.(`include @${path.join(dir, "session.py")}\n`); }, () => { s.stop.abort(); });
+    this.live = s;
+    return s;
+  }
+
+  /**
+   * Starts the emulator if it is not running, so that a trace that comes soon finds it ready, and has it make a small
+   * machine of the same kind once: the emulator's first machine takes a second or two longer to make than the next.
+   */
+  warm(): void {
+    if (this.live) return;
+    const s = this.start();
+    s.ready = s.ready.then(async () => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "deployable-warm-"));
+      const platform = path.join(dir, "warm.repl");
+      const memory: ImageMemory = { flash: { start: 0x0800_0000, end: 0x0800_1000 }, ram: { start: 0x2000_0000, end: 0x2000_1000 } };
+      await writeFile(platform, platformText("cortex-m4", memory, [{ start: 0x4000_0000, end: 0x4000_0400 }]));
+      s.write?.([
+        "mach create",
+        `machine LoadPlatformDescription @${platform}`,
+        "sysbus.cpu MaximumBlockSize 1",
+        "sysbus LogPeripheralAccess sysbus.periph0 true",
+        ...presetCommand([[0x4000_0000, 1]]),
+        "Clear",
+        "",
+      ].join("\n"));
+      void s.ended.then(() => rm(dir, { recursive: true, force: true })).catch(() => undefined);
+    }).catch(() => undefined);
+  }
+
+  /**
+   * Runs one script in the emulator, started if need be. `limitMs` is the real time it may take; `signal` cancels it.
+   * Either stops the emulator.
+   */
+  async run(script: string, limitMs: number, signal?: AbortSignal): Promise<EmulatorRun> {
+    const s = this.live ?? this.start();
+    await s.ready;
+    // Gone already (not installed, or stopped): how it ended is the answer.
+    if (this.live !== s) return { ...(await s.ended), timedOut: false };
+    const n = ++this.count;
+    let exited: EmulatorRun | undefined;
+    void s.ended.then((r) => { exited = r; });
+    s.write?.(`include @${script}\ndeployable_end ${n}\n`);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cancel = () => s.listen?.();
+    signal?.addEventListener("abort", cancel, { once: true });
+    const expired = await new Promise<boolean>((resolve) => {
+      s.listen = () => { if (s.done.has(n) || exited || signal?.aborted) resolve(false); };
+      timer = setTimeout(() => resolve(true), limitMs);
+      void s.ended.then(() => resolve(false));
+      s.listen();
+    }).finally(() => { clearTimeout(timer); s.listen = undefined; signal?.removeEventListener("abort", cancel); });
+    if (expired || (signal?.aborted && !s.done.has(n))) {
+      s.stop.abort();
+      if (this.live === s) this.live = undefined;
+      return { exitCode: null, timedOut: expired };
+    }
+    if (s.done.has(n)) return { exitCode: null, timedOut: false };
+    return exited ?? (await s.ended);
+  }
+
+  /** Lets the emulator go: asked to quit, and stopped if it has not within a few seconds. */
+  close(): void {
+    const s = this.live;
+    this.live = undefined;
+    if (!s) return;
+    s.write?.("quit\n");
+    const kill = setTimeout(() => s.stop.abort(), 3000);
+    kill.unref?.();
+    void s.ended.then(() => clearTimeout(kill));
+  }
+}
+
+/** The emulator kept for the next trace (see warmEmulator), and what lets it go when no trace comes. */
+let spare: { emulator: Emulator; idle: ReturnType<typeof setTimeout> } | undefined;
+/** The emulator kept for the next trace with these tools, taken for a trace; undefined when there is none. */
+function takeSpare(with_: TraceTools): Emulator | undefined {
+  const kept = spare;
+  if (!kept || kept.emulator.tools.run !== with_.run) return undefined;
+  spare = undefined;
+  clearTimeout(kept.idle);
+  if (kept.emulator.usable) return kept.emulator;
+  kept.emulator.close();
+  return undefined;
+}
+/** Keeps an emulator for the next trace, for SPARE_MS; one kept already is let go. */
+function keepSpare(emulator: Emulator): void {
+  if (!emulator.usable) { emulator.close(); return; }
+  if (spare && spare.emulator !== emulator) { clearTimeout(spare.idle); spare.emulator.close(); }
+  const idle = setTimeout(() => { if (spare?.emulator === emulator) spare = undefined; emulator.close(); }, SPARE_MS);
+  idle.unref?.();
+  spare = { emulator, idle };
+}
+/**
+ * Starts an emulator ahead of a trace that is likely to come (a board build whose image is traced once it is made),
+ * so that the trace does not wait seconds for it to start. Only on a bench where traces keep their emulator; one
+ * already waiting is enough. It is let go if no trace comes within SPARE_MS.
+ */
+export function warmEmulator(with_: TraceTools = BENCH_TOOLS): void {
+  if (!with_.oneEmulator || !with_.keepEmulator || (spare && spare.emulator.tools.run === with_.run && spare.emulator.usable)) return;
+  const emulator = new Emulator(with_);
+  emulator.warm();
+  keepSpare(emulator);
+}
+/** Lets go of the emulator kept for the next trace, if any: for a shutdown, or a test. */
+export function releaseEmulator(): void {
+  const kept = spare;
+  spare = undefined;
+  if (kept) { clearTimeout(kept.idle); kept.emulator.close(); }
+}
 
 /** Runs the image and reports its register accesses. Never throws for a missing tool or an image it cannot run: it says why. */
-export async function traceFirmware(req: TraceRequest, tools: TraceTools = { run }): Promise<TraceReport> {
+export async function traceFirmware(req: TraceRequest, tools: TraceTools = BENCH_TOOLS): Promise<TraceReport> {
   const none = (reason: string, more: Partial<TraceReport> = {}): TraceReport => ({ ran: false, reason, events: [], truncated: false, written: {}, irqsEnabled: [], unnamed: [], presetReady: [], ...more });
   const core = emulatorCore(req.core, req.fpu);
   if (!core) return none(req.core ? `the tracer has no ${req.core} core` : "the chip's SVD names no processor core");
@@ -675,6 +893,7 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = { run
   const headers = await tools.run("arm-none-eabi-readelf", ["-lW", req.firmware], { timeoutMs: 30_000 });
   if (headers.spawnError || headers.exitCode !== 0) return none(headers.spawnError ? "the Arm binary tools are not installed on this bench" : "the firmware image could not be read");
   const dir = await mkdtemp(path.join(os.tmpdir(), "deployable-trace-"));
+  const session = tools.oneEmulator ? (tools.keepEmulator ? takeSpare(tools) : undefined) ?? new Emulator(tools) : undefined;
   try {
     const bin = path.join(dir, "image.bin");
     const copied = await tools.run("arm-none-eabi-objcopy", ["-O", "binary", req.firmware, bin], { timeoutMs: 30_000 });
@@ -696,7 +915,6 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = { run
     for (const r of registers) if (r.reset && r.address % 4 === 0) initial.set(r.address, r.reset);
     for (const b of ready) if (b.address % 4 === 0) initial.set(b.address, ((initial.get(b.address) ?? 0) | b.mask) >>> 0);
     const inRegion = (a: number) => regions.some((r) => a >= r.start && a < r.end);
-    const log = path.join(dir, "access.log");
     const platform = path.join(dir, "platform.repl");
     const script = path.join(dir, "trace.resc");
     await writeFile(platform, platformText(core, memory, regions));
@@ -705,8 +923,16 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = { run
     /** One run of the image, with these bits taken to clear by themselves. */
     const pass = async (clearing: SelfClearing[], waits: EndedWait[]): Promise<{ read: ReturnType<typeof readTrace> & { logCut?: boolean } } | { fail: TraceReport }> => {
       runs++;
+      // In the one emulator of the trace, each run has a log of its own, and a file whose making stops the run.
+      const log = path.join(dir, session ? `access-${runs}.log` : "access.log");
+      const halt = path.join(dir, `stop-${runs}`);
       await rm(log, { force: true });
+      // The run's own time, as the emulator is told it: in one go in an emulator of its own, in stretches in the one
+      // kept for the trace, which stops early once the tracer has made the file `halt`.
+      const runFor = (us: number, seconds: string) => (session ? `deployable_run ${Math.round(us)} ${RUN_CHUNK_US} "${halt}"` : `emulation RunFor "${seconds}"`);
       await writeFile(script, [
+        // The emulator kept for the trace starts each run from an empty emulation.
+        ...(session ? ["Clear"] : []),
         "mach create",
         `machine LoadPlatformDescription @${platform}`,
         `sysbus LoadELF @${req.firmware}`,
@@ -714,26 +940,27 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = { run
         // start of a longer stretch of code, so a finding names the right source line.
         "sysbus.cpu MaximumBlockSize 1",
         ...(stimuli.length ? [`sysbus.cpu PerformanceInMips ${STIMULUS_MIPS}`] : []),
-        ...[...initial].filter(([a]) => inRegion(a)).map(([a, v]) => `sysbus WriteDoubleWord ${hex(a)} ${hex(v)}`),
+        // All in one command: a command of its own for each of a few hundred registers takes a tenth of a second.
+        ...presetCommand([...initial].filter(([a]) => inRegion(a))),
         ...regions.map((_, i) => `sysbus LogPeripheralAccess sysbus.periph${i} true`),
         "sysbus LogPeripheralAccess sysbus.nvic true",
         // A bit taken to clear by itself (see below) is cleared just before each read of its register.
         ...clearing.map(selfClearingHook),
         ...waits.map(endedWaitHook),
-        `logFile @${log} true`,
+        `logFile @${log} false`,
         // Each stimulus: run up to it, mark the log, and write the field's bits only, the rest of the word kept.
         // The emulator logs that write with no processor named, which is how it is told from the firmware's.
         ...stimuli.flatMap((s, i) => [
-          `emulation RunFor "${(s.afterMs / 1000).toFixed(6)}"`,
+          runFor(s.afterMs * 1000, (s.afterMs / 1000).toFixed(6)),
           `log "DEPLOYABLE-STIMULUS ${i + 1}"`,
           `python "sb = self.Machine.SystemBus; sb.WriteDoubleWord(${hex(s.address)}, (int(sb.ReadDoubleWord(${hex(s.address)})) & ${hex(~s.mask >>> 0)}) | ${hex(s.bits)})"`,
         ]),
-        `emulation RunFor "${stimuli.length ? (lastMs / 1000).toFixed(6) : seconds}"`,
+        runFor((stimuli.length ? lastMs / 1000 : seconds) * 1e6, `${stimuli.length ? (lastMs / 1000).toFixed(6) : seconds}`),
         // The emulator writes its log behind the run and drops what is still waiting when it quits: how much that
         // is depends on how busy the machine is (the same image, run to the end of its own time, was reported
         // with a different number of accesses each time). So the log is written out before every run ends.
         'python "from Antmicro.Renode.Logging import Logger; Logger.Flush()"',
-        "quit",
+        ...(session ? [] : ["quit"]),
         "",
       ].join("\n"));
       // Firmware that polls a register in a tight loop makes millions of accesses in a fraction of a second of its
@@ -742,22 +969,29 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = { run
       const stop = new AbortController();
       const forward = () => stop.abort();
       req.signal?.addEventListener("abort", forward, { once: true });
+      // An emulator of the run's own is stopped; the one kept for the trace is told to stop the run.
+      const end = () => (session ? void writeFile(halt, "").catch(() => undefined) : stop.abort());
       // And as soon as its end shows the run has become a wait: more of the same read tells nothing new.
       let full = false;
       let waiting = false;
       let looking = false;
       const watch = setInterval(() => {
         void stat(log).then(async (info) => {
-          if (info.size >= logLimit) { full = true; stop.abort(); return; }
+          if (full || waiting) return;
+          if (info.size >= logLimit) { full = true; end(); return; }
           // A run with stimuli is not stopped for being a wait: the wait may be for the very input a stimulus changes.
-          if (looking || waiting || stimuli.length) return;
+          if (looking || stimuli.length) return;
           looking = true;
-          try { if (endsInWait(await readTail(log, WAIT_TAIL_BYTES))) { waiting = true; stop.abort(); } } finally { looking = false; }
+          try {
+            // The emulator writes its log in blocks, not lines: a line still being written is not looked at.
+            const tail = await readTail(log, WAIT_TAIL_BYTES);
+            if (endsInWait(withoutPauses(tail.slice(0, tail.lastIndexOf("\n") + 1)))) { waiting = true; end(); }
+          } finally { looking = false; }
         }, () => undefined);
-      }, 200);
-      let r;
+      }, WATCH_MS);
+      let r: EmulatorRun;
       try {
-        r = await tools.run("renode", ["--disable-xwt", "--console", "--plain", script], { timeoutMs: limitMs, signal: stop.signal });
+        r = session ? await session.run(script, limitMs, req.signal) : await tools.run("renode", [...RENODE_ARGS, script], { timeoutMs: limitMs, signal: stop.signal });
       } finally {
         clearInterval(watch);
         req.signal?.removeEventListener("abort", forward);
@@ -765,7 +999,7 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = { run
       if (req.signal?.aborted) return { fail: none("the trace was cancelled") };
       if (r.spawnError) return { fail: none("the emulator (Renode) is not installed on this bench") };
       const text = await readHead(log, logLimit);
-      const lines = text.slice(0, text.lastIndexOf("\n") + 1);
+      const lines = withoutPauses(text.slice(0, text.lastIndexOf("\n") + 1));
       // What is read of the run is decided by the log alone, not by the moment the run was stopped: up to where it
       // became a wait, or the fixed amount that is read, or its end. (A run with stimuli is not ended by a wait.)
       const upTo = stimuli.length ? { text: lines, waited: false } : waitCut(lines);
@@ -843,6 +1077,8 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = { run
     const names = clearing.map((c) => { const reg = registers.find((r) => r.address === c.address); const bits = reg?.fields.filter((f) => f.offset !== undefined && f.width === 1 && ((c.mask >>> f.offset) & 1)).map((f) => f.name) ?? []; return `${reg ? `${reg.peripheral}.${reg.register}` : hex(c.address)}${bits.length ? `.${bits.join("/")}` : ` bits ${hex(c.mask)}`}`; });
     return { ran: true, seconds, runs, ...read, ...(stimuli.length ? { stimuli: given, instructionsPerMs: STIMULUS_MIPS * 1000 } : {}), ...(names.length ? { assumedSelfClearing: names } : {}), ...(waits.length ? { assumedWaits: waits.map((w) => { const reg = registers.find((r) => r.address === w.address); return { name: reg ? `${reg.peripheral}.${reg.register}` : hex(w.address), pc: w.pc }; }) } : {}), ...(Object.keys(sources).length ? { sources } : {}), presetReady: ready.filter((b) => inRegion(b.address)).map((b) => b.name), irqsDefaulted: handlers.defaulted, ...(handlers.unjudged ? { irqsUnjudged: handlers.unjudged } : {}), ...(handlers.zephyr ? { zephyrIrqTable: true as const } : {}) };
   } finally {
+    if (session && tools.keepEmulator && !req.signal?.aborted) keepSpare(session);
+    else session?.close();
     await rm(dir, { recursive: true, force: true });
   }
 }

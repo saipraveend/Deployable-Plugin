@@ -13,6 +13,8 @@
  * Whether a requirement says what its source says is a question of meaning, and stays with the model's second look.
  * A finding marked `rewrite` sends the list back to the model once; what is left is shown to the person.
  */
+import { partsReadable } from "./parts.js";
+
 /** A named value of the project, as far as these rules read it. */
 export interface RuleValue { name: string; value: string; unit?: string; from?: string }
 type NamedValue = RuleValue;
@@ -132,10 +134,10 @@ function unitPart(text: string): string {
 const TIME_UNITS: [name: string, seconds: number, aliases: string[]][] = [
   ["ns", 1e-9, ["ns", "nsec", "nsecs", "nanosecond", "nanoseconds"]],
   ["us", 1e-6, ["us", "μs", "usec", "usecs", "μsec", "μsecs", "microsecond", "microseconds", "微秒", "マイクロ秒", "mikrosekunde", "mikrosekunden", "microseconde", "microsecondes", "microsegundo", "microsegundos"]],
-  ["ms", 1e-3, ["ms", "msec", "msecs", "millisec", "millisecs", "millisecond", "milliseconds", "毫秒", "ミリ秒", "밀리초", "millisekunde", "millisekunden", "milliseconde", "millisecondes", "milliseconden", "milisegundo", "milisegundos", "milissegundo", "milissegundos", "millisecondo", "millisecondi", "milisekunda", "milisekundy", "milisekund", "milisaniye", "мс", "миллисекунда", "миллисекунды", "миллисекунд"]],
-  ["s", 1, ["s", "sec", "secs", "second", "seconds", "秒", "초", "sekunde", "sekunden", "seconde", "secondes", "seconden", "segundo", "segundos", "secondo", "secondi", "sekunda", "sekundy", "sekund", "sekunder", "saniye", "сек", "секунда", "секунды", "секунд", "секунду"]],
-  ["min", 60, ["min", "mins", "minute", "minutes", "分钟", "分鐘", "分", "분", "minuten", "minuto", "minutos", "minuti", "minuta", "minuty", "minut", "minuter", "minuut", "dakika", "мин", "минута", "минуты", "минут", "минуту"]],
-  ["h", 3600, ["h", "hr", "hrs", "hour", "hours", "小时", "小時", "時間", "시간", "stunde", "stunden", "heure", "heures", "hora", "horas", "uur", "godzina", "godziny", "godzin", "timme", "timmar", "saat", "час", "часа", "часов"]],
+  ["ms", 1e-3, ["मिलीसेकंड", "मिलीसेकेंड", "ms", "msec", "msecs", "millisec", "millisecs", "millisecond", "milliseconds", "毫秒", "ミリ秒", "밀리초", "millisekunde", "millisekunden", "milliseconde", "millisecondes", "milliseconden", "milisegundo", "milisegundos", "milissegundo", "milissegundos", "millisecondo", "millisecondi", "milisekunda", "milisekundy", "milisekund", "milisaniye", "мс", "миллисекунда", "миллисекунды", "миллисекунд"]],
+  ["s", 1, ["s", "sec", "secs", "second", "seconds", "秒", "초", "सेकंड", "सेकेंड", "सेकण्ड", "sekunde", "sekunden", "seconde", "secondes", "seconden", "segundo", "segundos", "secondo", "secondi", "sekunda", "sekundy", "sekund", "sekunder", "saniye", "сек", "секунда", "секунды", "секунд", "секунду"]],
+  ["min", 60, ["min", "mins", "minute", "minutes", "分钟", "分鐘", "分", "분", "minuten", "minuto", "minutos", "minuti", "minuta", "minuty", "minut", "minuter", "minuut", "dakika", "мин", "минута", "минуты", "минут", "минуту", "मिनट"]],
+  ["h", 3600, ["h", "hr", "hrs", "hour", "hours", "小时", "小時", "時間", "시간", "stunde", "stunden", "heure", "heures", "hora", "horas", "uur", "godzina", "godziny", "godzin", "timme", "timmar", "saat", "час", "часа", "часов", "घंटा", "घंटे"]],
   ["day", 86400, ["day", "days"]],
 ];
 const RATE_UNITS: [name: string, hertz: number, aliases: string[]][] = [
@@ -241,13 +243,40 @@ const said = (f: Figure) => `${+f.value.toPrecision(6)}${f.unit ? ` ${f.unit}` :
 
 // ── Figures in words: "every 500 ms", "twice a second", "3 times every 2 s" ─────────────────────────────────────
 
-const WORD_NUMBERS: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, fifteen: 15, twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, hundred: 100 };
-const TIMES_WORDS: Record<string, number> = { once: 1, twice: 2, thrice: 3 };
+/**
+ * Numbers in words, in the languages these rules read. The words for one ("un", "eine", "een", "uma") are also "a",
+ * so they are loose (see LOOSE), as "a second" is; "due" is an English word, so it counts only before "volte".
+ */
+const WORD_NUMBERS: Record<string, number> = {
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, fifteen: 15, twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, hundred: 100,
+  dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10, doce: 12, quince: 15, veinte: 20, treinta: 30, sesenta: 60, cien: 100,
+  deux: 2, trois: 3, quatre: 4, cinq: 5, sept: 7, huit: 8, neuf: 9, dix: 10, douze: 12, quinze: 15, vingt: 20, trente: 30, soixante: 60, cent: 100,
+  zwei: 2, drei: 3, vier: 4, "fünf": 5, sechs: 6, sieben: 7, acht: 8, neun: 9, zehn: 10, "zwölf": 12, "fünfzehn": 15, zwanzig: 20, "dreißig": 30, sechzig: 60, hundert: 100,
+  tre: 3, quattro: 4, cinque: 5, sei: 6, sette: 7, otto: 8, nove: 9, dieci: 10, dodici: 12, quindici: 15, venti: 20, trenta: 30, sessanta: 60, cento: 100,
+  dois: 2, duas: 2, "três": 3, sete: 7, oito: 8, dez: 10, doze: 12, vinte: 20, cem: 100,
+  twee: 2, drie: 3, vijf: 5, zes: 6, zeven: 7, negen: 9, tien: 10, twaalf: 12, vijftien: 15, twintig: 20, dertig: 30, zestig: 60, honderd: 100,
+  "два": 2, "две": 2, "три": 3, "четыре": 4, "пять": 5, "шесть": 6, "семь": 7, "восемь": 8, "девять": 9, "десять": 10, "двенадцать": 12, "пятнадцать": 15, "двадцать": 20, "тридцать": 30, "шестьдесят": 60, "сто": 100,
+  "दो": 2, "तीन": 3, "चार": 4, "पाँच": 5, "पांच": 5, "छह": 6, "सात": 7, "आठ": 8, "नौ": 9, "दस": 10, "बीस": 20, "सौ": 100,
+};
+/** Counts written as one word or a fixed phrase: "twice", "zweimal", "une fois". */
+const TIMES_WORDS: Record<string, number> = {
+  once: 1, twice: 2, thrice: 3, einmal: 1, zweimal: 2, dreimal: 3, viermal: 4, "fünfmal": 5, zehnmal: 10, eenmaal: 1, tweemaal: 2, driemaal: 3,
+  "una vez": 1, "une fois": 1, "uma vez": 1, "una volta": 1, "een keer": 1, "één keer": 1, "один раз": 1, "एक बार": 1,
+};
+/** Numbers that count only before a word for times: Korean native numerals before 번, Italian "due" before "volte". */
+const COUNT_ONLY: Record<string, number> = { "한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5, "여섯": 6, "일곱": 7, "여덟": 8, "아홉": 9, "열": 10, due: 2 };
+const KO_NUM = "(?:다섯|여섯|일곱|여덟|아홉|한|두|세|네|열)";
+/** Half, in the languages read: "every half second", "cada medio segundo", "toutes les demi-secondes", "jede halbe Sekunde". */
+const HALF_WORD = "(?:half(?:\\s+an?)?|medio|media|demi|demie|halbe[nr]?|mezzo|meio|meia|halve)";
 /** Digits standing as a number of their own: not the 0 of led0, the 32 of STM32 or the 1 of v4.1. */
 const DIGITS = "(?<![\\p{Script=Latin}\\p{Script=Greek}\\p{Script=Cyrillic}\\p{N}_.,'])\\d+(?:[.,\\u00a0\\u202f\\u2009']\\d+)*";
-const WORDNUM = `(?<![\\p{L}])(?:${Object.keys(WORD_NUMBERS).join("|")})(?![\\p{L}])`;
+const WORDNUM = `(?<![\\p{L}\\p{M}])(?:${Object.keys(WORD_NUMBERS).sort((a, b) => b.length - a.length).join("|")})(?![\\p{L}\\p{M}])`;
 const NUM = `(?:${DIGITS}|${WORDNUM})`;
-const TIMES = `(?<![\\p{L}])(?:once|twice|thrice)(?![\\p{L}])`;
+const TIMES = `(?<![\\p{L}\\p{M}])(?:${Object.keys(TIMES_WORDS).sort((a, b) => b.length - a.length).map((w) => w.replace(/ /g, "\\s+")).join("|")})(?![\\p{L}\\p{M}])`;
+/** The word that joins a count to its span: "per", "a", "por", "par", "pro", "al", "в", "प्रति". */
+const CONN = "(?:per|a|an|each|every|por|par|pro|al|alla|à|a\\s+cada|cada|chaque|jede[nrs]?|ogni|elke|в|за|प्रति|में)";
+/** "en un segundo", "in einer Sekunde": one of a span, said with the word for "a". */
+const ONE_OF = "(?:un|una|uno|une|ein|eine|einer|een|um|uma|одну|एक)";
 /** "one and a half", "2 and a half". */
 const HALF_MORE = "(?:\\s+and\\s+a\\s+half)?";
 /** A word that ends a count before its span: "3 LEDs for a second" is no rate, nor is "2 LEDs toggle once a second" two a second. */
@@ -259,11 +288,14 @@ const HAN_NUMERALS: Record<string, number> = { 一: 1, 二: 2, 两: 2, 兩: 2, �
 const HAN_NUM = `[${Object.keys(HAN_NUMERALS).join("")}]+`;
 const FIGURE_IN_WORDS = new RegExp([
   // A count in a span, written without spaces: "每秒闪烁两次", "毎秒2回", "1秒に2回", "초당 2번".
-  `(?:[每毎]\\s*|(?<qn>${NUM}|${HAN_NUM})\\s*|(?<![\\p{L}\\p{N}_]))(?<qu>${TU})\\s*[にでの内에당]?\\s*[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}]{0,4}?\\s*(?<qc>\\d+|${HAN_NUM})\\s*[次回번]`,
+  `(?:[每毎매]\\s*|(?<qn>${NUM}|${HAN_NUM})\\s*|(?<![\\p{L}\\p{N}_]))(?<qu>${TU})\\s*[にでの内에당]?\\s*[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}]{0,4}?\\s*(?<qc>\\d+|${HAN_NUM}|${KO_NUM})\\s*[次回번회]`,
+  // The span first, then the count, in Hindi: "हर सेकंड दो बार", "एक सेकंड में दो बार". And Russian "раз в секунду", once a second.
+  `(?:(?<![\\p{L}\\p{M}])(?:हर|प्रति)\\s+|(?<in>${NUM}|एक)\\s+)(?<iu>${TU})\\s+(?:में\\s+)?(?<ic>${NUM}|एक)\\s+बार(?![\\p{L}\\p{M}])`,
+  `(?<!(?:${NUM})\\s+)(?<![\\p{L}])(?<oc>раз)\\s+в\\s+(?<ou>${TU})`,
   // A count in a span of time: "twice a second", "3 times per second", "two full cycles every 2 s".
-  `(?<c>${TIMES}|${NUM})(?!\\s*(?:-\\s*)?(?:${TU}|${RU}))(?:\\s*[x×](?![\\p{L}]))?(?:\\s+(?!${NOT_BETWEEN})[\\p{L}][\\p{L}-]*){0,3}?(?<conn>\\s+(?:per|a|an|each|every)\\s+|\\s*/\\s*)(?:(?<cn>${NUM}|other)\\s*(?:-\\s*)?)?(?<cu>${TU})`,
+  `(?<c>${TIMES}|${NUM}|(?<![\\p{L}])due(?=\\s+volt[ae](?![\\p{L}])))(?!\\s*(?:-\\s*)?(?:${TU}|${RU}))(?:\\s*[x×](?![\\p{L}])|\\s*-?\\s*(?:mal|maal)(?![\\p{L}]))?(?:\\s+(?!${NOT_BETWEEN})[\\p{L}][\\p{L}\\p{M}-]*){0,3}?(?<conn>\\s+${CONN}\\s+|\\s*/\\s*)(?:(?<cn>${NUM}|other)\\s*(?:-\\s*)?|${ONE_OF}\\s+)?(?<cu>${TU})`,
   // A period: "every 500 ms", "each second", "every half second", "every second and a half", "每500毫秒".
-  `(?:(?<![\\p{L}])(?:every|each|alle|jede[nrs]?|toutes les|tous les|chaque|cada|ogni|elke|co)\\s+|[每毎]\\s*)(?:(?<pn>${NUM}${HALF_MORE}|half(?:\\s+an?)?|other)\\s*(?:-\\s*)?)?(?<pu>${TU})(?<ph>\\s+and\\s+a\\s+half(?![\\p{L}]))?${ORDINAL}`,
+  `(?:(?<![\\p{L}\\p{M}])(?:every|each|alle|jede[nrs]?|toutes les|tous les|chaque|cada|ogni|elke|iedere|co|каждую|каждые|каждый|каждое|каждой|हर)\\s+|[每毎매]\\s*)(?:(?<pn>${NUM}${HALF_MORE}|${HALF_WORD}|other)\\s*(?:-\\s*)?)?(?<pu>${TU})(?<ph>\\s+and\\s+a\\s+half(?![\\p{L}]))?${ORDINAL}`,
   // Half a span: "half a second", "half-second".
   `(?<![\\p{L}])half(?:\\s+an?\\s+|\\s*-\\s*|\\s+)(?<hu>${TU})`,
   // A number and a unit of time or of rate: "500 ms", "2-second", "10 Hz", "one and a half seconds".
@@ -271,7 +303,7 @@ const FIGURE_IN_WORDS = new RegExp([
   `(?<rn>${NUM})\\s*(?:-\\s*)?(?<ru>${RU})`,
 ].join("|"), "giu");
 /** Words that may be a figure but are not exact ("for a second", "every couple of seconds"): they excuse a stated figure, and ask for none. */
-const LOOSE = new RegExp(`(?<![\\p{L}])(?:(?<one>an?|one)|(?:a\\s+)?couple(?:\\s+of)?)\\s+(?<lu>${TU})`, "giu");
+const LOOSE = new RegExp(`(?<![\\p{L}])(?:(?<one>an?|one|${ONE_OF}|один)|(?:a\\s+)?couple(?:\\s+of)?)\\s+(?<lu>${TU})`, "giu");
 const ANY_NUMBER = new RegExp(`${DIGITS}|${WORDNUM}|${TIMES}`, "giu");
 /** A number followed by one of these counts things: it is not a figure in a unit of time these tables do not know. */
 const COUNTED = /^\s*(?:times|x|×|blinks?|flash(?:es)?|pulses?|cycles?|press(?:es)?|beeps?|lines?|leds?|buttons?|pins?|toggles?|steps?|levels?|counts?|items?|characters?|chars?|bytes?|bits?|%|percent|v|mv|ma|volts?|degrees?|°|baud|bps)(?![\p{L}])/iu;
@@ -281,13 +313,16 @@ const numberIn = (text: string | undefined): number[] => {
   const more = /^(.+?)\s+and\s+a\s+half$/.exec(t);
   if (more) return numberIn(more[1]).map((n) => n + 0.5);
   if (t in WORD_NUMBERS) return [WORD_NUMBERS[t]!];
-  if (t in TIMES_WORDS) return [TIMES_WORDS[t]!];
+  const said = t.replace(/\s+/g, " ");
+  if (said in TIMES_WORDS) return [TIMES_WORDS[said]!];
+  if (t in COUNT_ONLY) return [COUNT_ONLY[t]!];
+  if (t === "раз" || t === "एक") return [1];
   if (/^[一二两兩三四五六七八九十]+$/.test(t)) {
     // 两 is 2, 十二 is 12, 二十 is 20.
     const [a, b] = t.split("十").map((d) => (d ? HAN_NUMERALS[d] : undefined));
     return [t.includes("十") ? (a ?? 1) * 10 + (b ?? 0) : HAN_NUMERALS[t] ?? NaN].filter((n) => Number.isFinite(n));
   }
-  if (t.startsWith("half")) return [0.5];
+  if (new RegExp(`^${HALF_WORD}$`, "u").test(t)) return [0.5];
   if (t === "other") return [2];
   return readingsOf(t);
 };
@@ -320,12 +355,19 @@ function wordFigures(text: string): WordFigures {
       const spans = g.qn ? numberIn(g.qn) : [1];
       for (const c of numberIn(g.qc)) for (const n of spans) readings.push({ value: c / (n * unit.k), unit: "Hz" });
       for (const n of spans) readings.push({ value: n, unit: unit.name });
+    } else if (g.iu) {
+      const unit = timeName(g.iu);
+      const spans = g.in ? numberIn(g.in) : [1];
+      for (const c of numberIn(g.ic)) for (const n of spans) readings.push({ value: c / (n * unit.k), unit: "Hz" });
+      for (const n of spans) readings.push({ value: n, unit: unit.name });
+    } else if (g.ou) {
+      readings.push({ value: 1 / timeName(g.ou).k, unit: "Hz" }, { value: 1, unit: timeName(g.ou).name });
     } else if (g.cu) {
       const unit = timeName(g.cu);
       const spans = g.cn ? numberIn(g.cn) : [1];
       for (const c of numberIn(g.c)) for (const n of spans) readings.push({ value: c / (n * unit.k), unit: "Hz" });
       // "3 times every 2 s" also names the span itself; "1/2 second" may be half of one.
-      if (!/\/|per|\ban?\b/i.test(g.conn!)) for (const n of spans) readings.push({ value: n, unit: unit.name });
+      if (!/\/|per|por|par|pro|al|à|в|за|प्रति|(?<![\p{L}])an?(?![\p{L}])/iu.test(g.conn!)) for (const n of spans) readings.push({ value: n, unit: unit.name });
       else if (g.conn!.includes("/") && g.cn) for (const c of numberIn(g.c)) for (const n of spans) readings.push({ value: c / n, unit: unit.name });
     } else if (g.pu) for (const n of g.pn ? numberIn(g.pn) : [1]) readings.push({ value: n + (g.ph ? 0.5 : 0), unit: timeName(g.pu).name });
     else if (g.hu) readings.push({ value: 0.5, unit: timeName(g.hu).name });
@@ -333,7 +375,7 @@ function wordFigures(text: string): WordFigures {
     else if (g.ru) { const k = g.ru === "mHz" ? 1e-3 : RATE.get(g.ru.toLowerCase())!.k; for (const n of numberIn(g.rn)) readings.push({ value: n * k, unit: "Hz" }); }
     if (!readings.length) continue;
     groups.push(readings);
-    periodic.push(Boolean(g.qu || g.cu || g.pu || g.ru));
+    periodic.push(Boolean(g.qu || g.iu || g.ou || g.cu || g.pu || g.ru));
     used.push([m.index!, m.index! + m[0].length]);
   }
   const loose = [...t.matchAll(LOOSE)].map((m) => ({ value: m.groups!.one ? 1 : 2, unit: timeName(m.groups!.lu!).name }));
@@ -349,7 +391,7 @@ function wordFigures(text: string): WordFigures {
 }
 
 /** Words that give a figure on their face: digits, or once, twice, N times, every, per, Hz. */
-const GIVES_FIGURE = new RegExp(`${DIGITS}|(?<![\\p{L}])(?:once|twice|thrice|times|every|each|per|half|hz)(?![\\p{L}])`, "iu");
+const GIVES_FIGURE = new RegExp(`${DIGITS}|${TIMES}|${WORDNUM}|(?<![\\p{L}\\p{M}])(?:times|every|each|per|half|hz|veces|vez|fois|mal|volte|vezes|keer|раза?|बार|cada|chaque|jede[nrs]?|ogni|elke|toutes|каждую|каждые|каждый|हर|प्रति)(?![\\p{L}\\p{M}])|[每毎매次回번]`, "iu");
 
 /** Whether a stated figure is one the quoted words give: the same number with its unit, or a rate as its period. */
 function inWords(figure: Figure, words: WordFigures): boolean {
@@ -414,7 +456,9 @@ export interface EngineInput {
 
 const VALUE_NAME = /\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g;
 /** Words that join statements and change nothing they ask: left out between two quotes, the request is still covered. */
-const FILLER = new Set(["and", "then", "also", "please", "the", "a", "an", "so", "too", "plus", "but", "hi", "hello", "hey", "thanks", "thank", "you", "ok", "okay", "和", "并", "且", "与", "及", "让", "请", "也"]);
+const FILLER = new Set(["and", "then", "also", "please", "the", "a", "an", "so", "too", "plus", "but", "hi", "hello", "hey", "thanks", "thank", "you", "ok", "okay", "和", "并", "且", "与", "及", "让", "请", "也",
+  "y", "e", "et", "und", "en", "и", "а", "और", "그리고", "そして", "また", "然后", "再", "puis", "ensuite", "dann", "luego", "después", "poi", "depois", "daarna", "потом", "затем", "फिर", "también", "aussi", "auch", "anche", "também", "ook", "тоже", "также", "भी",
+  "favor", "bitte", "s", "il", "vous", "plaît", "svp", "grazie", "gracias", "merci", "danke", "obrigado", "obrigada", "bedankt", "спасибо", "धन्यवाद", "谢谢", "謝謝", "hola", "bonjour", "hallo", "ciao", "olá", "привет", "नमस्ते", "你好"]);
 /** Words of a source field that are no words of the request. */
 const SOURCE_WORDS = /(?<![\p{L}\p{N}])(?:[SAD]\s?\d{1,3}|request|answer|detail|own|none|and|from)(?![\p{L}\p{N}])/giu;
 const cut = (text: string, n = 120) => (text.length <= n ? text : `${text.slice(0, n).replace(/\s+\S*$/, "")}…`);
@@ -549,6 +593,26 @@ export function checkRequirements(input: EngineInput): EngineFinding[] {
     if (unknown.length) findings.push({ refs: [r.id], kind: "unknown-name", rewrite: false, problem: `${r.id} uses ${unknown.join(", ")}, which ${unknown.length === 1 ? "is not a named value" : "are not named values"} of this project, so its figure is stated nowhere.`, fix: "Declare the value with its number and unit." });
   }
   return findings;
+}
+
+/** The languages whose words for figures these rules read, for a person reading a note. */
+export const FIGURE_LANGUAGES = "English, Spanish, French, German, Italian, Portuguese, Dutch, Russian, Hindi, Chinese, Japanese and Korean";
+
+/**
+ * What the rules could not decide, said plainly so the agent checks it itself: a statement in a language whose words
+ * these rules do not read, which states a figure they cannot find in its words. The figure is taken as stated (a
+ * finding would send back a list that is right); figures written in digits with a unit are checked in any language.
+ */
+export function figureNotes(input: EngineInput): string[] {
+  const words = tokensOf(input.request);
+  const placed = placeStatements(input.stated, words);
+  const notes: string[] = [];
+  for (const s of input.stated) {
+    if (!placed.has(s.n) || s.context || !s.figure || partsReadable(s.quote)) continue;
+    if (inWords(s.figure, wordFigures(s.quote))) continue;
+    notes.push(`S${s.n}'s figure ${said(s.figure)} is taken as stated: Deployable reads figures written in digits with a unit, and in words of ${FIGURE_LANGUAGES}, and could not read one in “${cut(s.quote)}”. Check that it is the figure the person gave.`);
+  }
+  return notes;
 }
 
 /** The findings as lines for the model that wrote the requirements. */
