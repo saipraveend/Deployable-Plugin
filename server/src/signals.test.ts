@@ -232,7 +232,7 @@ describe("analogue inputs and PWM outputs", () => {
     // Nought volts, and a duty of 0 %, are a value: drawn as the lowest mark, not left blank as if nothing were known.
     expect(rows.find((x) => x.startsWith("ain0"))).toBe("ain0     ▁▁▄▄████");
     expect(rows.find((x) => x.startsWith("pwm_led0"))).toBe("pwm_led0 ▁▁▄▄████");
-    expect(runText(run)).toContain("PWM pwm_led0: 4 settings; period us: 20000; duty %: from 0 to 66.6");
+    expect(runText(run)).toContain("PWM pwm_led0: 4 settings; period us: 20000; pulse us: 0 to 13327; duty %: from 0 to 66.6");
   });
   it("tell the level of a pin at a moment", () => {
     const pins = [{ name: "led0", ms: 1000, level: 1 as const }, { name: "led0", ms: 3000, level: 0 as const }];
@@ -244,8 +244,8 @@ describe("analogue inputs and PWM outputs", () => {
 describe("the recorder", () => {
   it("carries the inputs asked for, in order, as data", () => {
     const c = probeSource([{ kind: 0, device: "gpio_emul", pin: 8, atMs: 0, value: 1 }, { kind: 0, device: "gpio_emul", pin: 8, atMs: 1500, value: 0 }, { kind: 1, device: "adc", pin: 0, atMs: 2000, value: 1650 }]);
-    expect(c).toContain('{ 0, 0, "gpio_emul", 8, 1 },\n\t{ 1500, 0, "gpio_emul", 8, 0 },\n\t{ 2000, 1, "adc", 0, 1650 },');
-    expect(probeSource([])).toContain("{ 0, 0, NULL, 0, 0 },");
+    expect(c).toContain('{ 0, 0, "gpio_emul", 8, 1, 0 },\n\t{ 1500, 0, "gpio_emul", 8, 0, 0 },\n\t{ 2000, 1, "adc", 0, 1650, 0 },');
+    expect(probeSource([])).toContain("{ 0, 0, NULL, 0, 0, 0 },");
   });
 });
 
@@ -324,7 +324,7 @@ describe("a button that bounces", () => {
       { pin: "led0", measure: "delay_ms", after: "sw0", expect: 25, op: "<=" },
     ]);
     expect(exact!.pass).toBe(true);
-    expect(exact!.text).toMatch(/^PASS pin led0 delay_ms: measured 20\.1, required 20 within 2 %; 5 of 8 presses of sw0 were let go again within 20 ms and got no change of led0 \(bounces/);
+    expect(exact!.text).toMatch(/^PASS pin led0 delay_ms after sw0: measured 20\.1, required 20 within 2 %; 5 of 8 presses of sw0 were let go again within 20 ms and got no change of led0 \(bounces/);
     expect(exact!.text).not.toContain("had no change of led0 after it");
     expect(least!.pass).toBe(true);
     // "Answers within 25 ms" is about every press: an unanswered one still fails it.

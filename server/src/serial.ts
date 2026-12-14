@@ -1,6 +1,7 @@
 import { closeSync, constants, openSync, writeSync } from "node:fs";
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { isatty, ReadStream } from "node:tty";
 import { run } from "./exec.js";
 
@@ -31,6 +32,37 @@ export interface CaptureOptions {
    */
   sendAfterMs?: number;
   signal?: AbortSignal;
+  /**
+   * Called with each piece as it arrives, and how long after the port was opened that was, in ms. These are this
+   * computer's times: a piece is seen when the operating system hands it over, some ms after the board sent it.
+   * Not called where the port is read through PowerShell, which hands the text over only in batches.
+   */
+  onData?: (atMs: number, data: Buffer) => void;
+}
+
+/** A line a board sent, with when its first byte reached this computer (ms after the port was opened). */
+export interface TimedLine { ms: number; text: string }
+
+/**
+ * The lines in what a board sent, each with the arrival time of the piece its first byte came in. A line cut in two
+ * by the link keeps the time of its first part. Empty lines are left out; a last line with no line end is kept.
+ */
+export function timedLines(pieces: { ms: number; data: Buffer }[]): TimedLine[] {
+  const decoder = new StringDecoder("utf8");
+  const out: TimedLine[] = [];
+  let cur = "";
+  let at: number | undefined;
+  const close = () => { const text = cur.replace(/\r+$/, ""); if (text.trim() && at !== undefined) out.push({ ms: at, text }); cur = ""; at = undefined; };
+  for (const p of pieces) {
+    for (const ch of decoder.write(p.data)) {
+      if (ch === "\n") { close(); continue; }
+      if (at === undefined) at = p.ms;
+      cur += ch;
+    }
+  }
+  cur += decoder.end();
+  close();
+  return out;
 }
 
 const sendDelay = (opts: CaptureOptions) => Math.max(0, Math.min(opts.sendAfterMs ?? 1000, opts.seconds * 1000 / 2));
@@ -161,14 +193,17 @@ async function captureWithLibrary(lib: any, opts: CaptureOptions): Promise<strin
     };
     const timer = setTimeout(() => finish(), opts.seconds * 1000);
     opts.signal?.addEventListener("abort", () => finish(), { once: true });
+    let opened = Date.now();
     port.on("data", (d: Buffer) => {
       chunks.push(d);
+      opts.onData?.(Date.now() - opened, d);
       size += d.length;
       if (size > MAX_CAPTURE) finish();
     });
     port.on("error", (e: Error) => finish(e));
     port.open((e: Error | null) => {
       if (e) return finish(new Error(`Could not open ${opts.port}: ${e.message}`));
+      opened = Date.now();
       if (opts.send) setTimeout(() => { if (!done) port.write(opts.send); }, sendDelay(opts));
     });
   });
@@ -209,6 +244,7 @@ async function captureWithStty(opts: CaptureOptions): Promise<string> {
   const open = (flags: number) => openSync(opts.port, flags | constants.O_NOCTTY | constants.O_NONBLOCK);
   let fd: number;
   try { fd = open(constants.O_RDONLY); } catch (err) { throw new Error(`Could not open ${opts.port}: ${(err as Error).message}`); }
+  const opened = Date.now();
   if (!isatty(fd)) { closeSync(fd); throw new Error(`${opts.port} is not a serial port.`); }
   let stream: ReadStream;
   try { stream = new ReadStream(fd); } catch (err) { closeSync(fd); throw new Error(`Could not read ${opts.port}: ${(err as Error).message}`); }
@@ -233,6 +269,7 @@ async function captureWithStty(opts: CaptureOptions): Promise<string> {
     opts.signal?.addEventListener("abort", stop, { once: true });
     stream.on("data", (d: Buffer) => {
       chunks.push(d);
+      opts.onData?.(Date.now() - opened, d);
       size += d.length;
       if (size > MAX_CAPTURE) finish();
     });

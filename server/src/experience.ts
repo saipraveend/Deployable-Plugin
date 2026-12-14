@@ -418,6 +418,25 @@ export function redactLessonText(text: string): string {
     .replace(CONFIG_STRING, `$1$2"${NOT_KEPT}"`);
 }
 
+/** What stands where a value is not shown on a page or in a report. */
+export const HIDDEN = "(hidden)";
+// Kconfig's own words when a settings line fails: they quote the value the line gave.
+const KCONFIG_UNDEFINED = /(attempt to assign the value )'(?:[^'\n]|'(?! to the undefined symbol))*'( to the undefined symbol )(\w+)/g;
+const KCONFIG_ASSIGNED = /(\b)(\w+)( \(defined at [^)\n]*\) was assigned the value )'[^'\n]*'( but got\s+the value )'[^'\n]*'/g;
+
+/**
+ * Text of a record (an evidence summary, a build's error line, the end of a build log) as a page or a report shows
+ * it: the value of any setting whose name says it is a secret is replaced by "(hidden)". A build that fails on such
+ * a setting quotes its value in the error, and the page is published and shared. y, n and m are kept. Only what is
+ * shown is changed.
+ */
+export function hideSecretValues(text: string): string {
+  return text
+    .replace(KCONFIG_UNDEFINED, (all: string, before: string, mid: string, name: string) => (SECRET.test(name) ? `${before}'${HIDDEN}'${mid}${name}` : all))
+    .replace(KCONFIG_ASSIGNED, (all: string, lead: string, name: string, mid: string, got: string) => (SECRET.test(name) ? `${lead}${name}${mid}'${HIDDEN}'${got}'${HIDDEN}'` : all))
+    .replace(SECRET_ASSIGNED, (all: string, name: string, eq: string, value: string) => (/^[ynm]$/.test(value) || value === HIDDEN || value === NOT_KEPT ? all : `${name}${eq}${HIDDEN}`));
+}
+
 /* ───── lessons ───── */
 
 const isLesson = (x: unknown): x is Lesson => {

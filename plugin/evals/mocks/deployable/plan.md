@@ -1,4 +1,4 @@
-Project "{{input.folder}}" is the project the other tools now use when no project is named.
+The project is the folder {{input.folder}}. Write the firmware's files there; the other tools now use it when no project is named, and take "{{input.folder}}" as project.
 R1: Blink (from S2)
 R2: Tick line (from S3)
 Set aside as context, with nothing to build: S1 "Zephyr, no board yet".

@@ -13,13 +13,14 @@ import { realpathSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { STEP_NAME, canvasState, readEvidenceOutput, readRequest, type Evidence, type EvidenceLevel, type Link, type RequestRecord, type RequirementStatus, type RequirementView } from "./canvas.js";
+import { STEP_NAME, canvasState, stepName, readEvidenceOutput, readRequest, type Evidence, type EvidenceLevel, type Link, type RequestRecord, type RequirementStatus, type RequirementView } from "./canvas.js";
 import { cleanDeep, cleanOutput, hasHidden, revealHidden } from "./clean.js";
 import { parseStated, refsOf, type Stated } from "./rules.js";
 import { canvasPath, canvasPathForRead, readRegular, writeWhole } from "./safefs.js";
+import { hideSecretValues } from "./experience.js";
 import { readTarget } from "./target.js";
 import type { BoardPins, CheckResult, SignalRun } from "./signals.js";
-import { lineText } from "./signals.js";
+import { SENSOR_CHANNELS, lineText } from "./signals.js";
 
 /**
  * Text as it goes into the page. Much of it comes from outside (what a program printed, a build log, names in a
@@ -87,6 +88,8 @@ function isSavedSignals(x: unknown): x is SavedSignals {
   if (!maybe(run.pwm, (v) => list(v, (e) => name(e.name) && time(e.ms) && fin(e.periodUs) && fin(e.pulseUs)))) return false;
   if (!maybe(run.analog, (v) => list(v, (e) => name(e.name) && time(e.ms) && fin(e.mv)))) return false;
   if (!maybe(run.names, (v) => Array.isArray(v) && v.every(name))) return false;
+  if (!maybe(run.sensors, (v) => list(v, (e) => name(e.name) && name(e.channel) && time(e.ms) && fin(e.value) && maybe(e.rampMs, time)))) return false;
+  if (!maybe(run.typed, (v) => list(v, (e) => time(e.ms) && typeof e.text === "string" && e.text.length <= 4000))) return false;
   if (!list(x.checks, (e) => typeof e.text === "string" && e.text.length <= MAX_CHECK_TEXT && typeof e.pass === "boolean")) return false;
   return maybe(x.board, (b) => obj(b) && list(b.pins, (e) => name(e.name) && maybe(e.label, (l) => typeof l === "string" && l.length <= 200)));
 }
@@ -172,7 +175,11 @@ const runSeconds = (seconds: unknown): number => (typeof seconds === "number" &&
  * slice of the run it spent high: drawn as a band, and played back as a lamp at that brightness, as an eye sees it.
  * PWM outputs and analogue inputs are steps of [ms, value]. The record keeps everything; this is for showing.
  */
-export interface Series { n: string; k: "led" | "pwm" | "btn" | "ain"; c?: string; v0?: number; t?: number[]; w?: number; b?: number[]; p?: [number, number][] }
+export interface Series {
+  n: string; k: "led" | "pwm" | "btn" | "ain" | "sen"; c?: string; v0?: number; t?: number[]; w?: number; b?: number[]; p?: [number, number][];
+  /** A pretend sensor's readings: their unit, the least and greatest value of the row, and the figures a check measures a delay from. */
+  u?: string; lo?: number; hi?: number; th?: number[];
+}
 const DENSE = 400;
 const BINS = 240;
 const COLOURS: Record<string, string> = { red: "#ff453a", green: "#32d74b", yellow: "#ffd60a", blue: "#0a84ff", orange: "#ff9f0a", white: "#f2f2f7" };
@@ -202,7 +209,7 @@ function steps<T>(list: T[], max: number): T[] {
 }
 
 /** The run as the page needs it: outputs, inputs, printed lines. Small enough to read before it is published. */
-export function benchData(s: SavedSignals, words: string): { s: number; x: Series[]; l: [number, string][]; untimed: number } {
+export function benchData(s: SavedSignals, words: string): { s: number; x: Series[]; l: [number, string][]; y?: [number, string][]; untimed: number } {
   const run = s.run;
   const seconds = runSeconds(run.seconds);
   const colour = (name: string, i: number): string => {
@@ -226,16 +233,41 @@ export function benchData(s: SavedSignals, words: string): { s: number; x: Serie
   const pressed = [...new Set(run.inputs.filter((p) => p.ms > 1).map((p) => p.name))].slice(0, 4);
   for (const n of pressed) x.push({ n, k: "btn", ...binary(run.inputs.filter((p) => p.name === n), seconds) });
   for (const n of [...new Set((run.analog ?? []).map((a) => a.name))].slice(0, 2)) x.push({ n, k: "ain", p: steps((run.analog ?? []).filter((a) => a.name === n).map((a) => [a.ms, a.mv] as [number, number]), 120) });
+  // What the run gave a pretend sensor drove the program as much as a button does: a row of its readings, with the
+  // figure any check measures a delay from (above or below it) drawn across it.
+  const round = (v: number) => Math.round(v * 1000) / 1000;
+  for (const key of [...new Set((run.sensors ?? []).map((e) => `${e.name} ${e.channel}`))].slice(0, 3)) {
+    const [n, channel] = key.split(" ") as [string, string];
+    const own = (run.sensors ?? []).filter((e) => e.name === n && e.channel === channel).sort((a, b) => a.ms - b.ms);
+    // The value starts at 0, as the pretend parts do. A ramp is drawn as short steps along its line.
+    const p: [number, number][] = [[0, 0]];
+    let cur = 0;
+    for (const e of own) {
+      const ramp = e.rampMs ?? 0;
+      if (ramp > 0) for (let k = 1; k <= 12; k++) p.push([round(e.ms + (ramp * k) / 12), round(cur + ((e.value - cur) * k) / 12)]);
+      else p.push([round(e.ms), round(e.value)]);
+      cur = e.value;
+    }
+    const th = [...new Set(s.checks.flatMap((c) => {
+      const k = c.check as { after?: unknown; above?: unknown; below?: unknown } | undefined;
+      if (!k || (k.after !== n && k.after !== `${n}.${channel}`)) return [];
+      return [k.above, k.below].filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+    }))].slice(0, 4);
+    const values = [...p.map((e) => e[1]), ...th];
+    x.push({ n: (run.sensors ?? []).some((e) => e.name === n && e.channel !== channel) ? `${n}.${channel}` : n, k: "sen", p: steps(p, 240), u: SENSOR_CHANNELS[channel] ?? "", lo: Math.min(...values), hi: Math.max(...values), ...(th.length ? { th } : {}) });
+  }
   const timed = run.lines.filter((l) => l.ms !== undefined);
-  return { s: seconds, x, l: timed.slice(0, 200).map((l) => [l.ms!, lineText(l).slice(0, 160)]), untimed: run.lines.length - timed.length };
+  // What the run typed on the console, each line at its moment.
+  const typed = (run.typed ?? []).slice(0, 100).map((t) => [round(t.ms), t.text.replace(/[\r\n]+$/, "").slice(0, 160)] as [number, string]);
+  return { s: seconds, x, l: timed.slice(0, 200).map((l) => [l.ms!, lineText(l).slice(0, 160)]), ...(typed.length ? { y: typed } : {}), untimed: run.lines.length - timed.length };
 }
 
 // ── The code ────────────────────────────────────────────────────────────────────────────────────────────────────
 
-const CODE_EXT = new Set([".c", ".h", ".cpp", ".hpp", ".cc", ".ino", ".rs", ".py", ".toml", ".conf", ".defaults", ".overlay", ".dts", ".dtsi", ".txt", ".ini", ".s", ".ld", ".yml", ".yaml"]);
-const CODE_NAMES = /^(CMakeLists\.txt|prj\.conf|Kconfig.*|Makefile|platformio\.ini|Cargo\.toml|sdkconfig\.defaults|app\.overlay|.*\.(c|h|cpp|hpp|cc|ino|rs|py|conf|overlay|dtsi?|s|ld))$/i;
+const CODE_EXT = new Set([".c", ".h", ".cpp", ".hpp", ".cc", ".ino", ".rs", ".py", ".toml", ".conf", ".defaults", ".overlay", ".dts", ".dtsi", ".txt", ".ini", ".s", ".ld", ".yml", ".yaml", ".v", ".sv", ".vhd", ".vhdl", ".pcf", ".xdc", ".lpf", ".ioc"]);
+const CODE_NAMES = /^(CMakeLists\.txt|prj\.conf|Kconfig.*|Makefile|platformio\.ini|Cargo\.toml|sdkconfig\.defaults|app\.overlay|.*\.(c|h|cpp|hpp|cc|ino|rs|py|conf|overlay|dtsi?|s|ld|v|sv|vhdl?|pcf|xdc|lpf))$/i;
 /** The file a person would open first: the program's entry, by the names the frameworks give it. */
-const MAIN_FILE = /(^|\/)(main\.(c|cpp|cc|rs|py)|code\.py|[^/]+\.ino)$/i;
+const MAIN_FILE = /(^|\/)(main\.(c|cpp|cc|rs|py)|code\.py|[^/]+\.(?:ino|v|sv|vhdl?))$/i;
 
 /** A file whose name says it holds secrets (secrets.h, credentials.conf, private_key.c) is not put on the page at all. */
 const SECRET_FILE = /secret|credential|passw|token|private|(?:^|[._-])(?:api[._-]?)?keys?(?:[._-]|$)/i;
@@ -362,15 +394,19 @@ function runWords(ev: Evidence): string {
   return `${/^[aeiou]/i.test(step) ? "an" : "a"} ${step} ${WHERE[ev.level]}`;
 }
 
-function howShown(r: RequirementView, last: Link | undefined, ev: Evidence | undefined): string {
-  if (!last || !ev) return r.method === "manual" ? "Only you can check this, at the board. Tell Claude what you see." : "No run has shown this yet.";
+function howShown(r: RequirementView, last: Link | undefined, ev: Evidence | undefined, noBoard = false): string {
+  // With no board named there is no firmware to try yet: the person is told what it takes, not sent to a board.
+  if (!last || !ev) return r.method !== "manual" ? "No run has shown this yet." : noBoard ? "Only you can check this, on a real board. Tell Claude which board you have to get a firmware file for it." : "Only you can check this, at the board. Tell Claude what you see.";
   if (last.by === "user") return `You checked this at the board: ${last.verdict === "pass" ? "it works" : last.verdict === "fail" ? "it does not work" : "it could not be told"}${last.note ? ` (“${last.note}”)` : ""}.`;
-  const by = last.by === "check" ? "Decided by a rule from the run's own figures" : "Decided by the agent's judgement, not by a rule";
+  // Lines read from a serial port are timed by this computer, not by the board: said wherever a rule used them.
+  const by = last.by !== "check" ? "Decided by the agent's judgement, not by a rule"
+    : ev.kind === "serial" ? "Decided by a rule from the lines the board sent. Where a check times them, the times are when each line reached this computer's serial port (host arrival times, with the USB link's own jitter of a few ms), not the board's own clock"
+    : "Decided by a rule from the run's own figures";
   return `Shown by ${ev.id}, ${runWords(ev)}. ${by}.${r.status === "stale" ? " The code has changed since, so it needs running again." : ""}`;
 }
 
 /** How a framework other than Zephyr is written on the page. */
-const FRAMEWORK_NAME: Record<string, string> = { arduino: "Arduino", espidf: "ESP-IDF", platformio: "PlatformIO", stm32cube: "STM32Cube HAL", freertos: "FreeRTOS", mbed: "Mbed", rust: "Rust", micropython: "MicroPython", circuitpython: "CircuitPython", picosdk: "Pico SDK", baremetal: "bare metal", linux: "Linux" };
+const FRAMEWORK_NAME: Record<string, string> = { arduino: "Arduino", espidf: "ESP-IDF", platformio: "PlatformIO", stm32cube: "STM32Cube HAL", freertos: "FreeRTOS", mbed: "Mbed", rust: "Rust", micropython: "MicroPython", circuitpython: "CircuitPython", picosdk: "Pico SDK", baremetal: "bare metal", linux: "Linux", hdl: "Verilog or VHDL (FPGA)" };
 
 /**
  * What the page is told that is not in the project's record. `boardBuildBlocked`: why a build for the planned board
@@ -396,6 +432,8 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   const tidy = pathTidier(dir, os.homedir());
   /** Any text of the record, as it goes into the page: paths shortened, hidden characters out, escaped. */
   const show = (text: unknown): string => esc(tidy(String(text ?? "")));
+  /** The same for what a build or a run left behind (a summary, an error line, the end of a log): a secret's value quoted there is hidden. */
+  const shownRecord = (text: unknown): string => esc(hideSecretValues(tidy(String(text ?? ""))));
   // One name for the project however the caller spelled it ("fw/blinky", "fw-blinky"): its folder's own name.
   const name = path.basename(path.resolve(dir)) || projectName;
   // Only what was recorded on this computer decides anything on the page. The rest is listed in the log, marked.
@@ -449,19 +487,22 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   // The last attempt at a simulated run, where it decided nothing (its build failed, or it did not finish): said as
   // that, whatever an earlier run of other code showed.
   const stopped = !framework && lastSim && !lastSim.ok && !emulatorOf(lastSim) ? lastSim : undefined;
-  if (stopped) stages.push({ name: "Run", state: stopped.fingerprint !== state.fingerprint ? "now" : "bad", note: stopped.fingerprint !== state.fingerprint ? "did not finish; the code has changed since" : stopped.detail.stage === "build" ? "the build failed" : "did not finish" });
+  if (stopped) stages.push({ name: "Run", state: stopped.fingerprint !== state.fingerprint ? "now" : "bad", note: `${stopped.detail.stage === "build" ? "the build failed" : "did not finish"}${stopped.fingerprint !== state.fingerprint ? "; the code has changed since" : ""}` });
   else if (saved) stages.push({ name: "Run", state: failed ? "bad" : stale && !passed ? "now" : "done", note: failed ? `${failed} failing` : run?.level === "hardware" ? "recorded on the board" : run?.kind === "measure" ? `${secs} s from a recording` : `${secs} s on pretend pins` });
   else if (emuRun) stages.push({ name: "Run", state: !emuRun.ok || failed ? "bad" : emuRun.fingerprint !== state.fingerprint ? "now" : "done", note: !emuRun.ok ? `the run on ${emulator} failed` : failed ? `${failed} failing` : `emulated on ${emulator}${emuRun.fingerprint !== state.fingerprint ? ", out of date" : ""}` });
   // A run in the ledger whose signals are not there to play (the file is gone, or is not one Deployable wrote) is still a run.
   else if (!framework && lastSim) stages.push({ name: "Run", state: failed ? "bad" : lastSim.fingerprint !== state.fingerprint ? "now" : "done", note: failed ? `${failed} failing` : lastSim.fingerprint !== state.fingerprint ? "on pretend pins, out of date" : "on pretend pins" });
   else if (!framework) stages.push({ name: "Run", state: mainFile ? "now" : "wait", note: "not run" });
+  // For another framework: whether its own build of the code as it is now succeeded.
+  let builtNow = false;
   if (framework) {
     const build = here.findLast((e) => e.kind === "build");
     const fresh = Boolean(build?.ok && build.fingerprint === state.fingerprint);
+    builtNow = fresh;
     const read = here.findLast((e) => e.kind === "serial");
     const programmed = here.findLast((e) => e.kind === "flash" && e.ok);
     stages.push({ name: "Build", state: !build ? (mainFile ? "now" : "wait") : !build.ok ? "bad" : fresh ? "done" : "now", note: !build ? "not built yet" : !build.ok ? "failed" : fresh ? `built${typeof build.detail.system === "string" ? ` with ${build.detail.system}` : ""}` : "out of date" });
-    stages.push({ name: "On your board", state: onHardware ? "done" : fresh || programmed || read ? "now" : "wait", note: recorded ? `${recorded} shown by what the board did` : seen ? `${seen} seen by you` : read ? "its serial output was read" : programmed ? "programmed: say what you see" : "after the build" });
+    stages.push({ name: "On your board", state: onHardware ? "done" : fresh || programmed || read ? "now" : "wait", note: recorded ? `${recorded} shown by what the board did` : seen ? `${seen} seen by you` : read ? "its serial output was read" : programmed ? "programmed: say what you see" : fresh ? "put the build on it, then say what you see" : "after the build" });
   } else if (boardName) {
     stages.push(blocked
       ? { name: "Board build", state: "na", note: `${boardName}: not possible on this computer yet` }
@@ -483,16 +524,17 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   const off = offBoard.length
     ? emulators.every((x): x is string => Boolean(x)) ? `in an emulated run on ${emulators.join(" and ")}` : offBoard.every((e) => e.kind === "simulate" || e.kind === "measure") ? "in a simulated run on pretend pins" : "in runs that are not on hardware"
     : emulator ? `in an emulated run on ${emulator}` : saved && run?.level !== "hardware" ? "in a simulated run on pretend pins" : "";
-  const where = stopped && !passed && !failed ? `${stopped.detail.stage === "build" ? "The code did not build for the simulated run" : "The simulated run did not finish"}, so nothing is decided yet (${stopped.id}: ${tidy(cleanOutput(stopped.summary))}).`
+  const where = stopped && !passed && !failed ? `${stopped.detail.stage === "build" ? "The code did not build for the simulated run" : "The simulated run did not finish"}, so nothing is decided yet (${stopped.id}: ${hideSecretValues(tidy(cleanOutput(stopped.summary)))}).`
     : !ran ? (request ? "Nothing has been run yet." : "")
     : onHardware ? `${onHardware} shown on real hardware (${[recorded ? `${recorded} read from the board` : "", seen ? `${seen} seen by you` : ""].filter(Boolean).join(", ")})${passed > onHardware && off ? `; the rest ${off}` : ""}.`
     : off ? `Shown ${off}, not on real hardware.`
     : "Nothing has been shown on real hardware yet.";
   const extra = [stale ? `${stale} out of date: the code changed after ${stale === 1 ? "it was" : "they were"} shown.` : "", open + inconclusive && ran ? `${open + inconclusive} not shown yet.` : "", notChecked.length ? `${notChecked.length} not checked by Deployable.` : ""].filter(Boolean).join(" ");
   const next = !request ? "" : !total || !checked ? "Claude is drawing up the requirements from your request."
-    : !mainFile && !ran ? "Read the requirements below and tell Claude whether they say what you want. The code comes next."
+    // An attempt that stopped is said first: there is code, whatever its main file is called.
     : stopped && !passed && !failed ? (stopped.fingerprint === state.fingerprint ? "Claude is fixing what stopped the run. This page updates after the next one." : "The code changed after the last attempt, so it needs running again.")
-    : !ran ? (framework ? `Claude is writing the code in ${framework}. Nothing is decided until it has run on your board.` : "Claude is writing the code and will run it next.")
+    : !mainFile && !ran ? "Read the requirements below and tell Claude whether they say what you want. The code comes next."
+    : !ran ? (framework ? (builtNow ? "The code is built. Put it on your board, then tell Claude what you see there. Nothing is decided until it has run on your board." : `Claude is writing the code in ${framework}. Nothing is decided until it has run on your board.`) : "Claude is writing the code and will run it next.")
     : failed ? "Claude is fixing what failed. This page updates after the next run."
     : stale ? "The code changed after the last run, so it needs running again."
     : blocked ? `${blocked} Nothing in the code needs changing for it.`
@@ -501,11 +543,19 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     : manualOpen.length ? `Check ${manualOpen.map((r) => r.id).join(", ")} at the board yourself, and tell Claude what you see.`
     : boardBuild && !boardBuild.ok ? `The build for ${boardName} failed; Claude is looking at why.`
     : buildFresh && !emulatedBoard && !onHardware ? (firmware ? `Copy the firmware file onto ${boardName}, then tell Claude what you see.` : `Program ${boardName} with this build, then tell Claude what you see.`)
-    : !framework && !emuRun && !boardName && total > 0 && passed === total ? "Everything asked for was shown in simulation. Name your board to get a firmware file for it."
+    : !framework && !emuRun && !boardName && total > 0 && passed === total
+      ? (typeof unsupportedBoard === "string" && unsupportedBoard
+        ? `Everything asked for was shown in simulation. Zephyr has no board named ${tidy(cleanOutput(unsupportedBoard)).slice(0, 60)}: tell Claude its Zephyr name, or build the image with your own board files.`
+        : "Everything asked for was shown in simulation. Name your board to get a firmware file for it.")
     : "";
   const summary = `${passed} of ${total} requirements passed${total ? `; ${onHardware} shown on real hardware` : ""}.`;
 
   // ── The requirements view ──
+  // What Claude said you saw at the board, where Deployable could not ask you yourself: shown as that, and not counted.
+  const toldLine = (r: RequirementView): string => {
+    const l = r.unconfirmed?.at(-1);
+    return l ? `<p class="how">Claude reported that you saw ${l.verdict === "pass" ? "it work" : "it not work"} at the board${l.note ? ` (“${show(l.note)}”)` : ""}. Deployable could not ask you to confirm that here, so it is not counted as your word.</p>` : "";
+  };
   const card = (r: RequirementView) => {
     const last = lastOf(r);
     const ev = last ? ledger.get(last.evidence) : undefined;
@@ -513,7 +563,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     const items = checkItems(last).map((c) => `<li class="${c.pass === true ? "ok" : c.pass === false ? "bad" : ""}">${show(c.text)}</li>`).join("");
     const src = sourceText(r.from, request, stated);
     const elsewhere = r.notCounted?.length ? `<p class="how">${plural(r.notCounted.length, "earlier result")} of this ${r.notCounted.length === 1 ? "was" : "were"} not made on this computer and ${r.notCounted.length === 1 ? "is" : "are"} not counted.</p>` : "";
-    return `<article class="req ${cls}"><header><span class="id">${esc(r.id)}</span><h3>${show(r.title)}</h3><span class="pill ${cls}">${word}</span></header><p>${show(r.statement)}</p>${src ? `<p class="from">From ${show(src)}</p>` : `<p class="from none">No words of the request were given as its source.</p>`}${items ? `<ul class="checks">${items}</ul>` : ""}<p class="how">${show(howShown(r, last, ev))}</p>${elsewhere}</article>`;
+    return `<article class="req ${cls}"><header><span class="id">${esc(r.id)}</span><h3>${show(r.title)}</h3><span class="pill ${cls}">${word}</span></header><p>${show(r.statement)}</p>${src ? `<p class="from">From ${show(src)}</p>` : `<p class="from none">No words of the request were given as its source.</p>`}${items ? `<ul class="checks">${items}</ul>` : ""}<p class="how">${show(howShown(r, last, ev, !boardName && !framework))}</p>${elsewhere}${toldLine(r)}</article>`;
   };
   // Not checked by Deployable: each with why, and whether a rule or Claude set it apart. The person's own word at the board still shows.
   const apartCard = (r: RequirementView) => {
@@ -521,7 +571,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     const last = lastOf(r);
     const why = typeof x.why === "string" && x.why ? x.why : "Deployable has no way to run or measure this";
     const said = last?.by === "user" ? ` You said at the board: ${last.verdict === "pass" ? "it works" : last.verdict === "fail" ? "it does not work" : "it could not be told"}${last.note ? ` (“${last.note}”)` : ""}.` : "";
-    return `<article class="req"><header><span class="id">${esc(r.id)}</span><h3>${show(r.title)}</h3><span class="pill">Not checked</span></header><p>${show(r.statement)}</p><p class="how">${show(`${x.by === "agent" ? "Claude marked it" : "By rule"}: ${why}.${said}`)}</p></article>`;
+    return `<article class="req"><header><span class="id">${esc(r.id)}</span><h3>${show(r.title)}</h3><span class="pill">Not checked</span></header><p>${show(r.statement)}</p><p class="how">${show(`${x.by === "agent" ? "Claude marked it" : "By rule"}: ${why}.${said}`)}</p>${toldLine(r)}</article>`;
   };
   const askedView = request ? `<blockquote>${show(request.request)}</blockquote>${request.answers.length ? `<dl class="answers">${request.answers.map((a, i) => `<div><dt>A${i + 1}. ${show(a.question)}</dt><dd>${show(a.answer)}</dd></div>`).join("")}</dl>` : ""}` : `<p class="quiet">No request has been recorded.</p>`;
   const contexts = stated.filter((s) => s.context);
@@ -534,7 +584,16 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   const chipHead = /^ON THE CHIP \((.*)\):?$/.exec(chipLines[0] ?? "");
   const traceOld = trace ? trace.fingerprint !== state.fingerprint : false;
   const notTraced = trace && !trace.ok ? (chipLines.map((l) => /^Not traced: (.*)$/.exec(l)?.[1]).find(Boolean) ?? /not traced \((.*)\)\s*$/.exec(trace.summary)?.[1] ?? "no reason was recorded").replace(/\.$/, "").slice(0, 400) : "";
-  const chipView = !trace ? ""
+  // A chip was named and no trace was ever started: said in one line with what it is waiting for, so the person
+  // does not look for a panel that will not come.
+  const noTraceWhy = trace || !target.part || framework ? ""
+    : !target.board ? "no board is named, so there is no board image to trace"
+    : blocked ? `the image for ${target.board} cannot be built on this computer yet, and the trace is of that image`
+    : boardBuild && !boardBuild.ok ? `the build for ${target.board} failed, and the trace is of that image`
+    : !buildFresh ? `the image for ${target.board} has not been built from this code yet, and the trace is of that image`
+    : reqs.some((r) => r.method !== "manual" && r.status !== "verified") ? "the image is traced once every requirement a run can decide has passed"
+    : "the trace of this image has not been recorded yet";
+  const chipView = !trace ? (noTraceWhy ? `<h2>On the chip</h2><div class="onchip"><p class="quiet">${show(target.part)} was not traced: ${show(noTraceWhy)}.</p></div>` : "")
     : !trace.ok ? `<h2>On the chip</h2><div class="onchip${traceOld ? " old" : ""}"><p class="quiet">The image built for the board was not traced (${esc(trace.id)}): ${show(notTraced)}.</p></div>`
     : chipLines.length ? `<h2>On the chip</h2><div class="onchip${traceOld ? " old" : ""}"><p class="quiet">${show(((h) => h.charAt(0).toUpperCase() + h.slice(1))(chipHead ? chipHead[1]! : "a register trace of the image built for the board, on a bare processor core; not a run on the board"))} (${esc(trace.id)}).${traceOld ? " <em>The code has changed since this trace.</em>" : ""}</p><ul>${chipLines.slice(chipHead ? 1 : 0, 14).map((l) => `<li>${show(l)}</li>`).join("")}</ul></div>`
     : "";
@@ -545,7 +604,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   const words = `${request?.request ?? ""} ${reqs.map((r) => `${r.title} ${r.statement}`).join(" ")}`.toLowerCase();
   // The run goes into the page as data a script reads: cleaned like every other text, and its paths shortened.
   const bench0 = saved ? benchData(saved, words) : undefined;
-  const data = bench0 ? cleanDeep({ ...bench0, l: bench0.l.map(([ms, text]) => [ms, tidy(text)] as [number, string]) }) : undefined;
+  const data = bench0 ? cleanDeep({ ...bench0, l: bench0.l.map(([ms, text]) => [ms, tidy(text)] as [number, string]), ...(bench0.y ? { y: bench0.y.map(([ms, text]) => [ms, tidy(text)] as [number, string]) } : {}) }) : undefined;
   const termOf = async (ev: Evidence, title: string, n: number): Promise<string> => {
     const text = lastLines(tidy((await readEvidenceOutput(dir, ev.id)) ?? ""), n);
     return `<div class="term"><div class="termhead"><span>${title}</span><span>${esc(ev.id)}${ev.fingerprint !== state.fingerprint ? ", older code" : ""}</span></div><pre class="con">${text ? esc(text) : "<i>nothing was printed</i>"}</pre></div>`;
@@ -564,25 +623,30 @@ ${await termOf(emuRun, "What the program printed", 14)}
     bench = `<section class="band pcbband" aria-label="Your board"><div class="bench idle">
 <div class="board"><span class="silk">${esc(`your board${boardName ? ` · ${boardName}` : ""} · ${framework}`)}</span>
 ${read ? await termOf(read, "Serial output read from the board", 14) : ""}
-<p class="silk-note">${read ? "This is what the board itself sent. Nothing here was simulated." : `Deployable does not simulate ${esc(framework)} code. What the board prints, a capture of its pins and what you see there are shown here once the code is on it.`}</p>
+<p class="silk-note">${read ? "This is what the board itself sent. Nothing here was simulated. Where a check times these lines, the times are when each line reached this computer (host arrival times, with the USB link's own jitter), not the board's own clock." : `Deployable does not simulate ${esc(framework)} code. What the board prints, a capture of its pins and what you see there are shown here once the code is on it.`}</p>
 </div></div></section>`;
   } else {
     // Before any run, the board shows the parts the requirements speak of, unlit, so the person sees what is coming.
     const named = [...new Set([...words.matchAll(/\b(led[0-3]|sw[01]|ain[01]|pwm_led[0-3])\b/g)].map((m) => m[1]!))];
     const idle: Series[] = (named.length || !total ? named : ["led0"]).map((n, i) => ({ n, k: /^sw/.test(n) ? "btn" : /^ain/.test(n) ? "ain" : /^pwm/.test(n) ? "pwm" : "led", c: Object.values(COLOURS)[i % 4] }));
     const shown = data?.x ?? idle;
-    const part = (x: Series) => `<div class="part ${x.k}" data-n="${esc(x.n)}"${x.c && /^#[0-9a-f]{3,8}$/i.test(x.c) ? ` style="--c:${x.c}"` : ""}><i></i><small>${esc(x.n)}</small><b class="v"></b></div>`;
-    const ins = shown.filter((x) => x.k === "btn" || x.k === "ain").map((x) => `<div class="lane">${part(x)}<span class="tr" data-n="${esc(x.n)}"></span></div>`).join("");
+    const part = (x: Series) => `<div class="part ${x.k === "sen" ? "ain sen" : x.k}" data-n="${esc(x.n)}"${x.c && /^#[0-9a-f]{3,8}$/i.test(x.c) ? ` style="--c:${x.c}"` : ""}><i></i><small>${esc(x.n)}</small><b class="v"></b></div>`;
+    const ins = shown.filter((x) => x.k === "btn" || x.k === "ain" || x.k === "sen").map((x) => `<div class="lane">${part(x)}<span class="tr" data-n="${esc(x.n)}"></span></div>`).join("");
     const outs = shown.filter((x) => x.k === "led" || x.k === "pwm").map((x) => `<div class="lane"><span class="tr" data-n="${esc(x.n)}"></span>${part(x)}</div>`).join("");
     // The chip is the planned board's, whether or not it has been built for yet.
     const chip = boardName ?? "your program";
     const onBoard = run?.level === "hardware";
     const recording = run?.kind === "measure";
-    const results = saved?.checks.length ? `<ul class="checks measured">${saved.checks.map((c) => `<li class="${c.pass === true ? "ok" : "bad"}">${show(c.text.replace(/^(PASS|FAIL) /, ""))}</li>`).join("")}</ul>` : "";
-    const runNote = recording && run ? show(run.summary) : saved ? esc(`${secs} s of simulated time on Zephyr's native_sim board. Times are exact to 0.1 ms; nothing electrical is modelled.`) : "";
+    // The run that plays is the last one that finished. Where a later attempt built or ran and decided nothing, the
+    // panel says it shows an older run, and its checks are not drawn as results of the code as it is now.
+    const older = run && stopped && here.indexOf(stopped) > here.indexOf(run) ? stopped : undefined;
+    const olderWhy = older ? `${older.detail.stage === "build" ? "did not build" : "did not finish"}` : "";
+    const results = saved?.checks.length ? `<ul class="checks measured${older ? " old" : ""}">${saved.checks.map((c) => `<li class="${older ? "" : c.pass === true ? "ok" : /^NOT JUDGED /.test(c.text) ? "" : "bad"}">${show(c.text.replace(/^(PASS|FAIL) /, "").replace(/^NOT JUDGED /, "Not judged: "))}</li>`).join("")}</ul>` : "";
+    const olderNote = older && run ? `<b>This is an older run (${esc(run.id)}), not the latest.</b> The latest attempt (${esc(older.id)}) ${olderWhy}, so what plays here, and the checks under it, are of earlier code and say nothing about the code as it is now. ` : "";
+    const runNote = olderNote + (recording && run ? shownRecord(run.summary) : saved ? esc(`${secs} s of simulated time on Zephyr's native_sim board. Times are exact to 0.1 ms; nothing electrical is modelled.`) : "");
     bench = `<section class="band pcbband" aria-label="The bench"><div class="bench${data ? "" : " idle"}">
-<div class="board"><span class="silk">${esc(onBoard ? "recorded on the real board" : recording ? "a recording · not said to be from the board" : "native_sim · pretend pins")}</span>
-<div class="pcb${ins ? "" : " noin"}">${ins ? `<div class="col">${ins}</div>` : ""}<div class="mcu"><div class="chip"><b>${esc(chip)}</b><small>${data ? (onBoard ? "recorded" : recording ? "from a recording" : "simulated") : "waiting for a run"}</small></div></div>${outs ? `<div class="col">${outs}</div>` : `<div class="col"><p class="silk-note">${data ? "This run changed no pin." : "The run plays here once the code is written and verified."}</p></div>`}</div>${data ? "" : `<p class="silk-note">The run plays here once the code is written and verified.</p>`}
+<div class="board"><span class="silk">${esc(older && run ? `older run (${run.id}) · the latest attempt (${older.id}) ${olderWhy}` : onBoard ? "recorded on the real board" : recording ? "a recording · not said to be from the board" : "native_sim · pretend pins")}</span>
+<div class="pcb${ins ? "" : " noin"}">${ins ? `<div class="col">${ins}</div>` : ""}<div class="mcu"><div class="chip"><b>${esc(chip)}</b><small>${data ? (older ? "an older run" : onBoard ? "recorded" : recording ? "from a recording" : "simulated") : "waiting for a run"}</small></div></div>${outs ? `<div class="col">${outs}</div>` : `<div class="col"><p class="silk-note">${data ? "This run changed no pin." : "The run plays here once the code is written and verified."}</p></div>`}</div>${data ? "" : `<p class="silk-note">The run plays here once the code is written and verified.</p>`}
 ${data ? `<div class="term"><div class="termhead"><span>Serial console</span><span>${plural(data.l.length + data.untimed, "line")}${data.untimed ? `, ${data.untimed} without a time` : ""}</span></div><pre id="con" class="con" aria-live="off"></pre></div>` : ""}
 </div>
 ${data ? `<div class="scope"><div class="controls"><button type="button" id="play" aria-label="Pause">❚❚</button><input type="range" id="seek" min="0" max="1000" value="0" aria-label="Moment in the run"><span id="clock"></span></div><svg id="tl" role="img" aria-label="Timeline of the pins and printed lines"></svg><p class="note">${runNote}</p>${results}</div>` : ""}
@@ -595,9 +659,9 @@ ${data ? `<div class="scope"><div class="controls"><button type="button" id="pla
   const codeNotes = `${marked.length ? `<p class="warn">${esc(marked.map((f) => f.rel).join(", "))} ${marked.length === 1 ? "holds" : "hold"} characters that draw nothing or change the order text is read in. They are shown here as marks such as ⟪U+202E⟫, so what you read is what is compiled.</p>` : ""}<p class="quiet codenote">Values of settings named like passwords, keys or tokens are shown as “(hidden)”${hiddenValues ? ` (${plural(hiddenValues, "value")} here)` : ""}, and files named like secrets are left out${code.leftOut ? ` (${plural(code.leftOut, "file")} here)` : ""}. The files on disk are unchanged.</p>`;
   const codeView = files.length ? `<div class="files" role="tablist">${files.map((f, i) => `<button type="button" class="file" data-f="${i}" aria-pressed="${i === 0}">${esc(f.rel)}</button>`).join("")}</div>${files.map((f, i) => `<pre class="code" data-f="${i}" data-ext="${esc(path.extname(f.rel).toLowerCase() || path.basename(f.rel))}"${i ? " hidden" : ""}>${esc(f.text)}</pre>`).join("")}${codeNotes}` : `<p class="quiet">The firmware's files appear here once they are written.</p>${code.leftOut ? codeNotes : ""}`;
   const lastBuild = here.findLast((e) => e.kind === "build");
-  const tail = lastBuild ? lastLines(tidy((await readEvidenceOutput(dir, lastBuild.id)) ?? ""), 14) : "";
+  const tail = lastBuild ? hideSecretValues(lastLines(tidy((await readEvidenceOutput(dir, lastBuild.id)) ?? ""), 14)) : "";
   const apartNote = apart ? `<p class="quiet apart">${plural(apart, "record")} in this folder ${apart === 1 ? "was" : "were"} not made on this computer and ${apart === 1 ? "is" : "are"} not counted. Run verify again here.</p>` : "";
-  const logRow = (e: Evidence) => `<li class="${e.foreign ? "far" : e.ok ? "ok" : "bad"}"><span class="id">${esc(e.id)}</span><b>${esc(STEP_NAME[e.kind] ?? e.kind)}</b><span>${show(e.summary)}${e.foreign ? ` <em class="far">from another computer</em>` : e.fingerprint !== state.fingerprint ? ` <em>older code</em>` : ""}</span><time datetime="${esc(e.at)}">${esc(String(e.at ?? "").slice(11, 16))}</time></li>`;
+  const logRow = (e: Evidence) => `<li class="${e.foreign ? "far" : e.ok ? "ok" : "bad"}"><span class="id">${esc(e.id)}</span><b>${esc(stepName(e))}</b><span>${shownRecord(e.summary)}${e.foreign ? ` <em class="far">from another computer</em>` : e.fingerprint !== state.fingerprint ? ` <em>older code</em>` : ""}</span><time datetime="${esc(e.at)}">${esc(String(e.at ?? "").slice(11, 16))}</time></li>`;
   const logView = state.evidence.length ? `${apartNote}<ol class="log">${state.evidence.slice(-30).reverse().map(logRow).join("")}</ol>${tail ? `<h2>Last build${lastBuild?.ok ? "" : " (failed)"}, final lines</h2><pre class="out">${esc(tail)}</pre>` : ""}` : `<p class="quiet">Every build and run is listed here with its time and result.</p>`;
 
   const tally = total && ran ? [[passed, "ok", "passed"], [failed, "bad", "failing"], [stale, "todo", "out of date"], [open + inconclusive, "idle", "not shown"]].filter(([n]) => n) as [number, string, string][] : [];
@@ -780,26 +844,31 @@ out+=E(src.slice(last));const n=src.split('\n').length;pre.innerHTML='<span clas
 const raw=$('#run');let D=null;try{D=raw?JSON.parse(raw.textContent):null}catch(e){D=null}
 if(D&&Array.isArray(D.x)&&$('#tl')&&$('#seek')&&$('#play')){
 function axisTicks(T,W){${AXIS_TICKS}}
-if(!Array.isArray(D.l))D.l=[];
+if(!Array.isArray(D.l))D.l=[];if(!Array.isArray(D.y))D.y=[];
+const C=D.l.map(l=>[l[0],l[1],0]).concat(D.y.map(l=>[l[0],l[1],1])).sort((a,b)=>a[0]-b[0]);
 let T=(+D.s||0)*1000;if(!(T>=1)||!isFinite(T))T=1;
 const N=v=>isFinite(v)?+v:0,speed=T>20000?T/20000:1,S=D.x.filter(x=>x&&typeof x==='object');
 const lv=(x,t)=>{if(x.b)return N(x.b[Math.min(x.b.length-1,Math.floor(t/x.w))]/100);if(x.t){let lo=0,hi=x.t.length;while(lo<hi){const m=(lo+hi)>>1;if(x.t[m]<=t)lo=m+1;else hi=m}return(N(x.v0)+lo)%2}let v=0;for(const p of x.p||[]){if(p[0]<=t)v=p[1];else break}return N(v)};
 const parts=$$('.part[data-n]').map(el=>({el,x:S.find(s=>s.n===el.dataset.n),tr:$$('.tr').filter(t=>t.dataset.n===el.dataset.n),v:$('.v',el)}));
 const con=$('#con'),clock=$('#clock'),seek=$('#seek'),btn=$('#play'),svg=$('#tl');let t=0,playing=!matchMedia('(prefers-reduced-motion: reduce)').matches,prev=null,ph=null,X=()=>0;
 const fmt=ms=>ms>=1000?(+(ms/1000).toFixed(ms%1000?2:0))+' s':Math.round(ms)+' ms';
-function draw(){const W=Math.max(280,svg.clientWidth||600),L=66,R=10,rh=34,rows=S.length+(D.l.length?1:0),H=rows*rh+30;X=ms=>L+(W-L-R)*Math.min(Math.max(N(ms),0),T)/T;
+function draw(){const W=Math.max(280,svg.clientWidth||600),L=66,R=10,rh=34,rows=S.length+(D.l.length?1:0)+(D.y.length?1:0),H=rows*rh+30;X=ms=>L+(W-L-R)*Math.min(Math.max(N(ms),0),T)/T;
 let g='';const ticks=axisTicks(T,W);
 ticks.forEach((ms,i)=>{g+='<line x1="'+X(ms)+'" x2="'+X(ms)+'" y1="0" y2="'+(H-22)+'" stroke="#1d3328"/><text x="'+X(ms)+'" y="'+(H-6)+'" text-anchor="'+(i===0?'start':i===ticks.length-1?'end':'middle')+'">'+fmt(ms)+'</text>'});
 S.forEach((x,i)=>{const y0=i*rh+4,hi=y0+5,lo=y0+rh-9,col=E(x.c||'#c9d6cf');let d='';
 if(x.t){let l=N(x.v0);d='M'+X(0)+' '+(l?hi:lo);for(const ms of x.t){l=1-l;d+=' H'+X(ms)+' V'+(l?hi:lo)}d+=' H'+X(T);g+='<path d="'+d+'" fill="none" stroke="'+col+'" stroke-width="2"/>'}
+else if(x.k==='sen'){const mn=N(x.lo),mx=N(x.hi),Y=v=>lo-(lo-hi)*(mx>mn?(N(v)-mn)/(mx-mn):.5);const pts=x.p||[];
+d='M'+X(0)+' '+Y(pts.length?pts[0][1]:mn);for(const [ms,v] of pts)d+=' H'+X(ms)+' V'+Y(v);d+=' H'+X(T);g+='<path d="'+d+'" fill="none" stroke="'+col+'" stroke-width="1.8"/>';
+for(const th of (Array.isArray(x.th)?x.th:[])){g+='<line x1="'+X(0)+'" x2="'+X(T)+'" y1="'+Y(th)+'" y2="'+Y(th)+'" stroke="#ffd60a" stroke-width="1" stroke-dasharray="4 3"/><text x="'+(W-R)+'" y="'+(Y(th)-2)+'" text-anchor="end" fill="#ffd60a">'+E(N(th)+(x.u?' '+x.u:''))+'</text>'}}
 else{const pts=x.b?x.b.map((v,k)=>[k*x.w,v/100]):(x.p||[]).map(p=>[p[0],x.k==='ain'?p[1]:p[1]/100]);const top=x.k==='ain'?Math.max(1,...pts.map(p=>N(p[1]))):1,Y=v=>lo-(lo-hi)*N(v)/top;
 d='M'+X(0)+' '+lo;for(const [ms,v] of pts)d+=' H'+X(ms)+' V'+Y(v);d+=' H'+X(T)+' V'+lo+' Z';g+='<path d="'+d+'" fill="'+col+'" fill-opacity=".28" stroke="'+col+'" stroke-width="1.6"/>'}
 g+='<text class="nm" x="0" y="'+(lo-2)+'" fill="'+col+'">'+E(x.n)+'</text>'+(x.b?'<text x="'+(W-R)+'" y="'+(hi+9)+'" text-anchor="end">fast: average level</text>':'')});
-if(D.l.length){const y=S.length*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">printed</text>';for(const l of D.l)g+='<rect x="'+X(l[0])+'" y="'+y+'" width="3" height="18" rx="1" fill="#63e6be"><title>'+E(fmt(N(l[0]))+'  '+l[1])+'</title></rect>'}
+if(D.y.length){const y=S.length*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">typed</text>';for(const l of D.y)g+='<rect x="'+X(l[0])+'" y="'+y+'" width="3" height="18" rx="1" fill="#ffd60a"><title>'+E(fmt(N(l[0]))+'  typed: '+l[1])+'</title></rect>'}
+if(D.l.length){const y=(S.length+(D.y.length?1:0))*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">printed</text>';for(const l of D.l)g+='<rect x="'+X(l[0])+'" y="'+y+'" width="3" height="18" rx="1" fill="#63e6be"><title>'+E(fmt(N(l[0]))+'  '+l[1])+'</title></rect>'}
 g+='<line id="ph" y1="0" y2="'+(H-22)+'" stroke="#fff" stroke-width="1.5" opacity=".85"/>';svg.setAttribute('viewBox','0 0 '+W+' '+H);svg.setAttribute('height',H);svg.innerHTML=g;ph=$('#ph',svg);show()}
-function show(){for(const p of parts){if(!p.x)continue;const r=lv(p.x,t),k=p.x.k,on=N(k==='pwm'?r/100:k==='ain'?r/3300:r);p.el.style.setProperty('--on',on.toFixed(3));for(const w of p.tr)w.style.setProperty('--on',on.toFixed(3));p.el.classList.toggle('on',on>.5);
-p.v.textContent=k==='btn'?(on?'pressed':'released'):k==='ain'?Math.round(r)+' mV':k==='pwm'||p.x.b?Math.round(on*100)+' %':on?'on':'off'}
-if(con){let lo=0,hi=D.l.length;while(lo<hi){const m=(lo+hi)>>1;if(D.l[m][0]<=t)lo=m+1;else hi=m}con.innerHTML=D.l.slice(Math.max(0,lo-7),lo).map(l=>'<i>'+E(fmt(N(l[0])).padStart(8))+'</i>  '+E(l[1])).join('\n')||'<i>nothing printed yet</i>'}
+function show(){for(const p of parts){if(!p.x)continue;const r=lv(p.x,t),k=p.x.k,on=N(k==='pwm'?r/100:k==='ain'?r/3300:k==='sen'?(N(p.x.hi)>N(p.x.lo)?(r-N(p.x.lo))/(N(p.x.hi)-N(p.x.lo)):.5):r);p.el.style.setProperty('--on',on.toFixed(3));for(const w of p.tr)w.style.setProperty('--on',on.toFixed(3));p.el.classList.toggle('on',on>.5);
+p.v.textContent=k==='btn'?(on?'pressed':'released'):k==='ain'?Math.round(r)+' mV':k==='sen'?(Math.round(r*10)/10)+(p.x.u?' '+p.x.u:''):k==='pwm'||p.x.b?Math.round(on*100)+' %':on?'on':'off'}
+if(con){let lo=0,hi=C.length;while(lo<hi){const m=(lo+hi)>>1;if(C[m][0]<=t)lo=m+1;else hi=m}con.innerHTML=C.slice(Math.max(0,lo-7),lo).map(l=>'<i>'+E(fmt(N(l[0])).padStart(8))+'</i>  '+(l[2]?'<i>typed ›</i> ':'')+E(l[1])).join('\n')||'<i>nothing printed yet</i>'}
 if(ph){const x=X(t);ph.setAttribute('x1',x);ph.setAttribute('x2',x)}
 if(document.activeElement!==seek)seek.value=String(Math.round(1000*t/T));if(clock)clock.textContent=fmt(t)+' of '+fmt(T)+(speed>1?' · '+Math.round(speed)+'× speed':'')}
 function tick(now){if(playing){if(prev!==null)t=N((t+(now-prev)*speed)%T);prev=now;show()}else prev=null;requestAnimationFrame(tick)}

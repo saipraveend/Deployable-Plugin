@@ -34,7 +34,8 @@ describe("the workbench page", () => {
     expect(html).toContain("From your words “Blink the LED twice a second, slowly” and your answer “two full cycles”");
     expect(html).toContain("Shown by E1, a simulated run on pretend pins, not on hardware. Decided by a rule from the run&#39;s own figures.");
     expect(html).toContain('<li class="ok">pin led0 period_ms: measured 500</li>');
-    expect(html).toContain("Only you can check this, at the board. Tell Claude what you see.");
+    // No board is named yet, so the hand check says what it takes and does not send the person to a board.
+    expect(html).toContain("Only you can check this, on a real board. Tell Claude which board you have to get a firmware file for it.");
     expect(html).toContain('<li class="done"><b>Requirements</b><small>2, held to your words</small></li>');
     // No board named or built for, so the two stages that belong to a real board are not shown.
     expect(html).not.toContain("<b>Board build</b>");
@@ -508,5 +509,61 @@ describe("the page says what was really done", () => {
     expect(html).toContain("tick 1\ntick 2</pre>");
     expect(html).toContain("1 shown on real hardware (1 read from the board).");
     for (const wrong of ["pretend pins", "native_sim", "simulated run", "the rest"]) expect(html, wrong).not.toContain(wrong);
+  });
+});
+
+describe("a chip that was named and never traced", () => {
+  const start = async (target: Parameters<typeof writeTarget>[1]) => {
+    const dir = path.join(await mkdtemp(path.join(os.tmpdir(), "page-")), "fw");
+    await mkdir(dir);
+    await writeRequest(dir, { request: "Blink the LED twice a second.", answers: [], stated: ['S1 | "Blink the LED twice a second." | 2 Hz'] });
+    await addRequirement(dir, { title: "Blink", statement: "led0 has a period of 500 ms.", method: "simulate", from: "S1" });
+    await writeTarget(dir, target);
+    return dir;
+  };
+  const page = async (dir: string, facts = {}) => readFile((await writeResultPage(dir, "fw", true, facts)).path, "utf8");
+
+  it("says so in one line with what the trace is waiting for", async () => {
+    // A chip with no board: there is no image to trace.
+    expect(await page(await start({ part: "STM32G431RB" }))).toContain("<h2>On the chip</h2><div class=\"onchip\"><p class=\"quiet\">STM32G431RB was not traced: no board is named, so there is no board image to trace.</p></div>");
+    const dir = await start({ board: "nucleo_g431rb", part: "STM32G431RB" });
+    expect(await page(dir)).toContain("STM32G431RB was not traced: the image for nucleo_g431rb has not been built from this code yet, and the trace is of that image.");
+    expect(await page(dir, { boardBuildBlocked: "No compiler for Arm chips is installed." })).toContain("was not traced: the image for nucleo_g431rb cannot be built on this computer yet");
+    const built = await recordEvidence(dir, { kind: "build", level: "host", ok: true, summary: "zephyr build succeeded", command: "zephyr build", actor: "agent", detail: { system: "zephyr", board: "nucleo_g431rb" } }, "ok");
+    expect(await page(dir)).toContain("was not traced: the image is traced once every requirement a run can decide has passed.");
+    const run = await recordEvidence(dir, { kind: "simulate", level: "simulated", ok: true, summary: "run", command: "sim", actor: "agent", detail: { engine: "native_sim" } }, "out");
+    await linkEvidence(dir, { requirement: "R1", evidence: run.id, verdict: "pass", actor: "agent", byCheck: true });
+    expect(await page(dir)).toContain("was not traced: the trace of this image has not been recorded yet.");
+    // Once a trace is recorded, the line gives way to its account (or to why it could not be made).
+    await recordEvidence(dir, { kind: "trace", level: "traced", ok: false, summary: "register trace: not traced (no SVD for this chip)", command: "trace", actor: "agent", detail: {} }, "ON THE CHIP (x):\nNot traced: no SVD for this chip.");
+    const traced = await page(dir);
+    expect(traced).not.toContain("has not been recorded yet");
+    expect(traced).toContain("The image built for the board was not traced");
+    expect(built.ok).toBe(true);
+  });
+
+  it("is not said where no chip was named, or for another framework", async () => {
+    expect(await page(await start({ board: "nucleo_g431rb" }))).not.toContain("<h2>On the chip</h2>");
+    expect(await page(await start({ board: "uno", part: "ATMEGA328P", framework: "arduino" }))).not.toContain("<h2>On the chip</h2>");
+  });
+});
+
+describe("a run that decided nothing", () => {
+  it("says whether the build failed or the run did not finish, also once the code has changed", async () => {
+    const dir = path.join(await mkdtemp(path.join(os.tmpdir(), "page-")), "fw");
+    await mkdir(dir);
+    await writeRequest(dir, { request: "Blink the LED twice a second.", answers: [], stated: ['S1 | "Blink the LED twice a second." | 2 Hz'] });
+    await addRequirement(dir, { title: "Blink", statement: "led0 has a period of 500 ms.", method: "simulate", from: "S1" });
+    await writeFile(path.join(dir, "prj.conf"), "CONFIG_GPIO=y\n");
+    await recordEvidence(dir, { kind: "simulate", level: "simulated", ok: false, summary: "native_sim: the code did not build for the simulated board: main.c:3: error: expected ';'", command: "sim", actor: "agent", detail: { engine: "native_sim", stage: "build" } }, "log");
+    let html = await readFile((await writeResultPage(dir, "fw", true)).path, "utf8");
+    expect(html).toContain('<li class="bad"><b>Run</b><small>the build failed</small></li>');
+    expect(html).toContain("The code did not build for the simulated run, so nothing is decided yet (E1: native_sim: the code did not build for the simulated board: main.c:3: error: expected &#39;;&#39;).");
+    expect(html).toContain("Claude is fixing what stopped the run.");
+    expect(html).not.toContain("Nothing has been run yet.");
+    await writeFile(path.join(dir, "prj.conf"), "CONFIG_GPIO=y\nCONFIG_PWM=y\n");
+    html = await readFile((await writeResultPage(dir, "fw", true)).path, "utf8");
+    expect(html).toContain('<li class="now"><b>Run</b><small>the build failed; the code has changed since</small></li>');
+    expect(html).toContain("The code changed after the last attempt, so it needs running again.");
   });
 });

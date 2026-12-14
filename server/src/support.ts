@@ -46,7 +46,18 @@ export const saysNotSupported = (reply: string) => /^NOT SUPPORTED BY DEPLOYABLE
 // ── What the simulated run has, and the kinds of part it does not ───────────────────────────────────────────────
 
 /** The parts of the pretend board, as a reply names them. */
-export const PRETEND_PARTS = "led0 to led3, sw0 and sw1, pwm_led0 to pwm_led3, ain0 and ain1, and printed lines";
+export const PRETEND_PARTS = "led0 to led3, sw0 and sw1, pwm_led0 to pwm_led3, ain0 and ain1, pretend sensors read through Zephyr's sensor API (ambient_temp0, accel0 and others), a console that prints and can be typed into, and printed lines";
+
+/**
+ * The pretend sensors of the simulated board, by the name a program reaches each through (DT_ALIAS(ambient_temp0)),
+ * with the channel that name stands for when a run's input names none. sensor0 and sensor1 stand for no channel.
+ */
+export const PRETEND_SENSORS: [alias: string, channel: string][] = [
+  ["ambient_temp0", "ambient_temp"], ["die_temp0", "die_temp"], ["humidity0", "humidity"], ["pressure0", "press"], ["light0", "light"],
+  ["distance0", "distance"], ["accel0", "accel_x"], ["gyro0", "gyro_x"], ["magn0", "magn_x"], ["sensor0", ""], ["sensor1", ""],
+];
+/** Their names as a reply lists them. */
+export const PRETEND_SENSOR_NAMES = PRETEND_SENSORS.map(([a]) => a).join(", ");
 
 /** The kinds of part (as parts.ts names them) whose behaviour a simulated run sees. */
 const MODELLED = new Set(["a button", "a light or LED", "printed output", "an analogue input or sensor", "a PWM output"]);
@@ -57,8 +68,7 @@ const MODELLED = new Set(["a button", "a light or LED", "printed output", "an an
  * requirement uses.
  */
 const BEYOND: [name: string, words: RegExp][] = [
-  ["a sensor or device on an I2C or SPI bus", /\b(?:i2c|i²c|iic|twi|spi|1-?wire|onewire|bm[epi]\d{3}\w*|sht\d+\w*|sh[t]c\d\w*|aht\d+\w*|hdc\d+\w*|hts\d+\w*|lps\d+\w*|lis\d\w+|lsm\d\w+|mpu-?\d+\w*|icm-?\d+\w*|bno\d+\w*|adxl\d+\w*|ina\d{3}\w*|tmp1\d\d\w*|lm75\w*|ds18b20|ds3231|mcp\d{4}\w*|ads1\d{3}\w*|vl53\w+|max\d{4,5}\w*|ssd13\d\d|sh110\d|st77\d\d\w*|ili9\d+\w*|imus?|accelerometers?|gyro(?:scope)?s?|magnetometers?|barometers?|sd cards?|rfid|nfc)\b/i],
-  ["typed console input", /\b(?:typed|typing|keystrokes?|echo(?:es|ed|ing)?|shell|command line|cli|commands? (?:typed|entered|received|sent|over|on|from)|(?:reads?|receiv\w+|accepts?|waits? for|takes?|parses?) (?:a |an |the |each |any |one )?(?:\w+ )?(?:commands?|characters?|chars?|bytes?|input|lines?|text|keys?)\b[^.\n]{0,30}\b(?:uart|serial|console|terminal|usart)|(?:uart|serial|console|terminal) (?:input|commands?|rx)|user (?:types|enters|sends))\b/i],
+  ["a device on an I2C or SPI bus", /\b(?:i2c|i²c|iic|twi|spi|1-?wire|onewire|ds3231|mcp\d{4}\w*|ads1\d{3}\w*|max\d{4,5}\w*|ssd13\d\d|sh110\d|st77\d\d\w*|ili9\d+\w*|sd cards?|rfid|nfc)\b/i],
   ["a CAN bus", /\b(?:can[- ]?bus|can[- ]?fd|canopen|j1939|twai|can (?:frames?|messages?|ids?|transceiver|interface|network|nodes?))\b/i],
   ["USB", /\b(?:usb|hid|cdc[- ]acm|mass storage)\b/i],
   ["an addressable LED strip", /\b(?:led strips?|neopixels?|ws281\d\w*|sk68\d\d\w*|apa102\w*|dotstars?|addressable leds?|rgb strips?)\b/i],
@@ -66,6 +76,15 @@ const BEYOND: [name: string, words: RegExp][] = [
   ["a real-time clock", /\b(?:rtc|real[- ]time clock|wall[- ]clock|time of day|calendar (?:time|date)|alarm at \d)\b/i],
   ["audio or a DAC", /\b(?:dac|i2s|audio|microphones?|codec)\b/i],
 ];
+
+/**
+ * A sensor a program reads values from, named by its chip or by what it is. The simulated board has pretend sensors
+ * that answer Zephyr's sensor API with the values a run gives them, so what the program does with a reading is seen;
+ * the chip itself and the bus it sits on are not modelled, and need not be for that.
+ */
+const SENSOR_WORDS = /\b(?:bm[epi]\d{3}\w*|sht\d+\w*|sh[t]c\d\w*|aht\d+\w*|hdc\d+\w*|hts\d+\w*|lps\d+\w*|lis\d\w+|lsm\d\w+|mpu-?\d+\w*|icm-?\d+\w*|bno\d+\w*|adxl\d+\w*|ina\d{3}\w*|tmp1\d\d\w*|lm75\w*|ds18b20|vl53\w+|dht\d+\w*|imus?|accelerometers?|gyro(?:scope)?s?|magnetometers?|barometers?|(?:temperature|humidity|pressure|light|distance|proximity|motion) sensors?)\b/i;
+/** The kind of part a sensor is, in parts.ts's words. */
+const SENSOR_KIND = "an analogue input or sensor";
 
 /** How each unmodelled kind is said in a "why". */
 const UNMODELLED_NOTE = "the pretend board has no such part";
@@ -78,16 +97,17 @@ export interface Reach {
 }
 
 /**
- * The kinds of part a text speaks of, split by whether a simulated run sees them. A sensor read over a bus is the bus
- * device and not also an analogue input: "read the temperature from a BME280 over I2C" names one part.
+ * The kinds of part a text speaks of, split by whether a simulated run sees them. A sensor read over a bus is one
+ * part, the sensor, which the run models with a pretend one: "read the temperature from a BME280 over I2C" names no
+ * second, unmodelled part. A bus named with no sensor (an EEPROM, a display's chip, raw transfers) is not modelled.
  */
 export function reachOf(text: string): Reach {
-  const beyond = BEYOND.filter(([, w]) => w.test(text)).map(([n]) => n);
+  const sensor = SENSOR_WORDS.test(text);
+  const beyond = BEYOND.filter(([n, w]) => w.test(text) && !(sensor && n === "a device on an I2C or SPI bus" && !/\b(?:ds3231|mcp\d{4}\w*|ssd13\d\d|sh110\d|st77\d\d\w*|ili9\d+\w*|sd cards?|rfid|nfc)\b/i.test(text))).map(([n]) => n);
   const known = kindsIn(text);
-  const bus = beyond.includes("a sensor or device on an I2C or SPI bus");
   // A screen named by its chip on a bus (an SSD1306 OLED) is the display, said once.
   const unmodelled = [...known.filter((k) => !MODELLED.has(k)), ...beyond];
-  const modelled = known.filter((k) => MODELLED.has(k) && !(bus && k === "an analogue input or sensor"));
+  const modelled = [...new Set([...known.filter((k) => MODELLED.has(k)), ...(sensor ? [SENSOR_KIND] : [])])];
   return { modelled, unmodelled: [...new Set(unmodelled)] };
 }
 
@@ -156,8 +176,34 @@ export function contextAsks(quote: string): string[] {
 
 // ── The board ───────────────────────────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Names people call well-known boards by that share no word with Zephyr's own name for them, with that name. Each
+ * is offered only where the installed Zephyr has the board.
+ */
+const NICKNAMES: [nick: RegExp, boards: string[]][] = [
+  [/^blue[-_ ]?pill/, ["stm32_min_dev@blue"]],
+  [/^black[-_ ]?pill/, ["blackpill_f411ce", "blackpill_f401ce", "blackpill_f401cc", "stm32_min_dev@black"]],
+  [/^(?:raspberry[-_ ]?pi[-_ ]?)?pico[-_ ]?2/, ["rpi_pico2"]],
+  [/^(?:raspberry[-_ ]?pi[-_ ]?)?pico[-_ ]?w$/, ["rpi_pico/rp2040/w"]],
+  [/^(?:raspberry[-_ ]?pi[-_ ]?)?pico$/, ["rpi_pico"]],
+  [/^micro[-_: ]?bit(?:[-_ ]?v?1)?$/, ["bbc_microbit", "bbc_microbit_v2"]],
+  [/^micro[-_: ]?bit[-_ ]?v?2$/, ["bbc_microbit_v2"]],
+  [/^(?:stm32)?f4[-_ ]?disco(?:very)?$|^discovery[-_ ]?f4/, ["stm32f4_disco"]],
+  [/^esp32[-_ ]?(?:dev[-_ ]?(?:kit|module|board)?|wroom)/, ["esp32_devkitc_wroom", "esp32_devkitc"]],
+  [/^teensy[-_ ]?4/, ["teensy40", "teensy41"]],
+];
+
 /** Up to five board names of the tree that share most with a name it does not have, best first. */
 export function nearBoards(name: string, known: Iterable<string>, limit = 5): string[] {
+  const all = [...known];
+  const has = new Set(all);
+  const plain = name.trim().toLowerCase();
+  const nick = NICKNAMES.filter(([re]) => re.test(plain)).flatMap(([, boards]) => boards).filter((b) => has.has(b.split(/[@/]/)[0]!));
+  const rest = nearByWords(name, all, limit);
+  return [...new Set([...nick, ...rest])].slice(0, limit);
+}
+
+function nearByWords(name: string, known: Iterable<string>, limit: number): string[] {
   const tokens = (s: string) => s.toLowerCase().split(/[^a-z0-9]+|(?<=[a-z])(?=\d)|(?<=\d)(?=[a-z])/).filter((t) => t.length > 0);
   const want = tokens(name.split(/[@/]/)[0] ?? name);
   if (!want.length) return [];
@@ -279,7 +325,7 @@ export function noCompiler(board: string, reason: string): Unsupported {
  * Names a program may reach on the pretend board, and names of the same families beyond the ones it has (led5, sw2):
  * such a name is a slip in the program, to be put right there, and never a part the run "does not support".
  */
-const PRETEND_NAME = /^(?:led\d+|sw\d+|pwm_?led\d+|zephyr_user|zephyr_console|zephyr_shell_uart)$/;
+const PRETEND_NAME = new RegExp(`^(?:led\\d+|sw\\d+|pwm_?led\\d+|zephyr_user|zephyr_console|zephyr_shell_uart|${PRETEND_SENSORS.map(([a]) => a).join("|")})$`);
 
 export interface SimBuildLimit {
   /** device: a devicetree device the pretend board lacks. console: console or UART input. hostlib: a library this computer lacks. compiler: no C compiler here. */
@@ -316,10 +362,10 @@ export function simBuildLimitText(l: SimBuildLimit): string {
   const head = `${NOT_SUPPORTED} (simulated run)`;
   if (l.kind === "device") {
     const guard = l.as?.startsWith("DT_CHOSEN") ? `#if DT_HAS_CHOSEN(${l.name})` : l.as?.startsWith("DT_NODELABEL") ? `#if DT_NODE_EXISTS(DT_NODELABEL(${l.name}))` : `#if DT_HAS_ALIAS(${l.name})`;
-    return `${head}: the device ${l.name} (${l.as}).\nThe pretend board has only ${PRETEND_PARTS}; it has no I2C or SPI devices, display, CAN or other parts. The program is not at fault, and nothing was decided.\nCARRY ON: keep the code that uses ${l.name} inside ${guard} … #endif. It is then compiled in on the person's board and left out on the pretend one, so the rest runs and is checked. Call verify again, with no check for the requirement about ${l.name}: give that requirement the method unsupported in plan (or manual, if the person will check it at the board). ${NO_RESULT}`;
+    return `${head}: the device ${l.name} (${l.as}).\nThe pretend board has only ${PRETEND_PARTS}; it has no I2C or SPI devices, display, CAN or other parts. The program is not at fault, and nothing was decided.\nCARRY ON: if ${l.name} is a sensor the program reads through Zephyr's sensor API, reach it through one of the pretend sensors' names instead (${PRETEND_SENSOR_NAMES}; the person's board then needs that alias in its devicetree or the project's overlay for it), and give the run its values as inputs. Otherwise keep the code that uses ${l.name} inside ${guard} … #endif. It is then compiled in on the person's board and left out on the pretend one, so the rest runs and is checked. Call verify again, with no check for the requirement about ${l.name}: give that requirement the method unsupported in plan (or manual, if the person will check it at the board). ${NO_RESULT}`;
   }
   if (l.kind === "console") {
-    return `${head}: a device the pretend board describes but has no driver for (the build could not link ${l.name}; this is what reading typed input from the console's UART, or another device without a simulated driver, gives).\nThe run can press and release sw0 and sw1 and set ain0 and ain1 (0 to 3300 mV); it cannot type into the console, and it has no other devices. The program is not at fault, and nothing was decided.\nCARRY ON: keep the code that uses that device out of the simulated build (#if DT_HAS_CHOSEN(name) or #if DT_HAS_ALIAS(name) for a device named in the devicetree; #ifndef CONFIG_BOARD_NATIVE_SIM around console input), and call verify again with no check for the requirement about it: give that requirement the method unsupported in plan (or manual). ${NO_RESULT}`;
+    return `${head}: a device the pretend board describes but has no driver for (the build could not link ${l.name}; this is what a bus, a second serial port or another device without a simulated driver gives, or a console read in a project that describes the simulated board itself).\nThe pretend board has only ${PRETEND_PARTS}. The program is not at fault, and nothing was decided.\nCARRY ON: keep the code that uses that device out of the simulated build (#if DT_HAS_CHOSEN(name) or #if DT_HAS_ALIAS(name) for a device named in the devicetree; #ifndef CONFIG_BOARD_NATIVE_SIM otherwise), and call verify again with no check for the requirement about it: give that requirement the method unsupported in plan (or manual). ${NO_RESULT}`;
   }
   if (l.kind === "hostlib") {
     return `${NOT_SUPPORTED} ON THIS MACHINE (simulated run): a simulated driver that needs the library ${l.name} on this computer, which is not installed.\nThe program is not at fault, and nothing was decided. The pretend board has only ${PRETEND_PARTS}.\nCARRY ON: keep the setting that brings the driver in (a display, touch input) out of the simulated build: put it in the board's own settings file (boards/<board>.conf) and not in prj.conf, and call verify again. Give the requirement about that part the method unsupported in plan (or manual). ${NO_RESULT}`;
@@ -332,8 +378,8 @@ const UNSEEN_SETTINGS: [setting: RegExp, what: string][] = [
   [/^BT(?:_|$)/, "Bluetooth"], [/^(?:NETWORKING|NET_\w+|WIFI\w*|MQTT_LIB|LWM2M|HTTP_CLIENT)$/, "networking or Wi-Fi"], [/^CAN(?:_|$)/, "CAN"],
   [/^USB_DEVICE_STACK\w*$|^USBD_\w+$/, "USB"], [/^(?:NVS|SETTINGS|FLASH|FLASH_MAP|ZMS)$/, "memory kept across resets"], [/^(?:WATCHDOG|WDT_\w+)$/, "the watchdog"],
   [/^PM(?:_DEVICE)?$/, "sleep modes"], [/^RTC$/, "the real-time clock"], [/^DAC$/, "a DAC"], [/^I2S$|^AUDIO\w*$/, "audio"], [/^LED_STRIP$/, "an LED strip"],
-  [/^STEPPER$/, "a stepper motor"], [/^I2C$/, "I2C devices"], [/^SPI$/, "SPI devices"], [/^SENSOR$/, "sensors"], [/^(?:DISPLAY|LVGL)$/, "a display"],
-  [/^(?:SHELL|CONSOLE_GETCHAR|CONSOLE_GETLINE|CONSOLE_SUBSYS|UART_INTERRUPT_DRIVEN|UART_ASYNC_API)$/, "typed console input"], [/^EEPROM$/, "an EEPROM"],
+  [/^STEPPER$/, "a stepper motor"], [/^I2C$/, "I2C devices"], [/^SPI$/, "SPI devices"], [/^(?:DISPLAY|LVGL)$/, "a display"],
+  [/^UART_ASYNC_API$/, "the serial port's async calls (the pretend console answers polling and interrupt-driven reads only)"], [/^EEPROM$/, "an EEPROM"],
 ];
 
 /** The parts a project's settings turn on whose effects no simulated run sees: [{ what: "Bluetooth", setting: "CONFIG_BT" }]. */
@@ -360,15 +406,19 @@ export function unmodelledNames(source: string): string[] {
   return [...out];
 }
 
-/** Inputs of a run that the pretend board cannot be given: only sw0, sw1, ain0 and ain1 can. */
+/** What a run can be given, as a reply says it. */
+export const RUN_INPUTS = `press and release sw0 and sw1, set ain0 and ain1 (0 to 3300 mV, at once or as a ramp), give the pretend sensors their readings (${PRETEND_SENSOR_NAMES}) and type lines into the console (name "console")`;
+
+/** Inputs of a run that the pretend board cannot be given: only buttons, analogue inputs, the pretend sensors and the console can. */
 export function unmodelledInputs(names: string[]): string[] {
-  return [...new Set(names.filter((n) => !/^(?:sw\d+|ain\d+|button\d+)$/i.test(n.trim())))];
+  const sensors = new Set(PRETEND_SENSORS.map(([a]) => a));
+  return [...new Set(names.filter((n) => !/^(?:sw\d+|ain\d+|button\d+|console)$/i.test(n.trim()) && !sensors.has(n.trim().split(".")[0]!)))];
 }
 
 /** The reply for inputs the run cannot give. */
 export function unmodelledInputsText(names: string[]): string {
-  const typed = names.some((n) => /uart|console|serial|usart|stdin|shell|rx/i.test(n));
-  return `${NOT_SUPPORTED} (simulated run): the input${names.length === 1 ? "" : "s"} ${names.map((n) => `"${n}"`).join(", ")}${typed ? " (typed console input)" : ""}.\nThe run can press and release sw0 and sw1 and set ain0 and ain1 (0 to 3300 mV); it cannot type into the console or drive any other part. Nothing was run, so nothing was decided.\nCARRY ON: remove ${names.length === 1 ? "that input" : "those inputs"} and the checks that need ${names.length === 1 ? "it" : "them"} from this verify call, and call it again for the rest. Give the requirement that needs ${names.length === 1 ? "it" : "them"} the method unsupported in plan (or manual, if the person will check it at the board). ${NO_RESULT}`;
+  const serial = names.some((n) => /uart|serial|usart|stdin|shell|rx/i.test(n));
+  return `${NOT_SUPPORTED} (simulated run): the input${names.length === 1 ? "" : "s"} ${names.map((n) => `"${n}"`).join(", ")}.\nThe run can ${RUN_INPUTS}; it cannot drive any other part${serial ? " (typed input goes to the console only: name it console; a second serial port is not modelled)" : ""}. Nothing was run, so nothing was decided.\nCARRY ON: remove ${names.length === 1 ? "that input" : "those inputs"} and the checks that need ${names.length === 1 ? "it" : "them"} from this verify call, and call it again for the rest. Give the requirement that needs ${names.length === 1 ? "it" : "them"} the method unsupported in plan (or manual, if the person will check it at the board). ${NO_RESULT}`;
 }
 
 // ── Requirements ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -390,6 +440,7 @@ export function traceLimitText(reason: string): string {
   if (/tracer has no .* core|names no processor core/i.test(reason)) return `${NOT_SUPPORTED}: the register trace of this chip (${reason}; the tracer runs Arm Cortex-M0, M0+, M3, M4, M7, M23 and M33 cores only). ${rest}`;
   if (/needs Linux on x86-64/i.test(reason)) return `${NOT_SUPPORTED} ON THIS MACHINE: the register trace (it runs Renode, which Deployable installs on Linux x86-64 only). ${rest}`;
   if (/could not (?:be )?(?:reach|install|download|fetch)|not every source could be asked|unreachable|is not installed/i.test(reason)) return `${NOT_SUPPORTED} ON THIS MACHINE YET: the register trace (${reason.slice(0, 240)}). ${rest} Verify again once this computer can download what it needs.`;
+  if (/memory layout could not be worked out/i.test(reason)) return `${NOT_SUPPORTED}: the register trace of this image (it does not begin with its vector table and names none, so where its stack and RAM lie is not known; the tracer takes an Arm Cortex-M image that begins with its vector table or names it by a symbol). ${rest}\nCARRY ON: the simulated run and the board build are not affected. ${NO_RESULT}`;
   if (/no SVD for this chip/i.test(reason)) return `${NOT_SUPPORTED}: the register trace of this chip (Deployable reads chips from Arm CMSIS packs and found no description, SVD, for it). ${rest}`;
   return "";
 }
@@ -397,4 +448,65 @@ export function traceLimitText(reason: string): string {
 /** A serial port that is not on this computer: no board is attached to it (a cloud session has none). */
 export function noSerialPortText(port: string, reason: string): string {
   return `${NOT_SUPPORTED} ON THIS MACHINE: reading the board's serial port (${port} could not be opened: ${reason.replace(/\.$/, "").slice(0, 200)}).\nNo board is attached to this computer at that port. Nothing was read or recorded.\nCARRY ON: ask the person which port their board is on if it is plugged into this computer; otherwise ask them to copy what the board prints, or record what they saw with requirement_witness. ${NO_RESULT}`;
+}
+
+/**
+ * An emulated run this computer cannot make because the emulator is not on it. `program` is the command that was
+ * not found (qemu-system-arm, renode); `reason` is what starting it said.
+ */
+export function noEmulatorText(program: string, reason: string): string {
+  const qemu = /qemu/i.test(program);
+  return notSupportedText({
+    what: `emulated runs on ${qemu ? "QEMU" : "Renode"}`,
+    evidence: `${program} could not be started here: ${reason.replace(/\s+/g, " ").replace(/\.$/, "").slice(0, 160)}`,
+    limit: "machine", scope: "machine",
+    instead: `${qemu ? "QEMU is installed with this computer's package manager (on Debian or Ubuntu: apt install qemu-system-arm), which is the person's to decide" : "Deployable installs Renode itself on Linux x86-64 only; elsewhere it is installed by hand and put on the PATH"}. Nothing was run or recorded.`,
+    carryOn: "tell the person the emulator is not on this computer, and ask before installing anything; what the program prints can still be read from the real board with serial_capture",
+  });
+}
+
+/** An emulated run of a chip no emulator Deployable uses has a model of: it runs on the board only. */
+export function noEmulatedRunText(chip: string, starter?: string): string {
+  return notSupportedText({
+    what: `an emulated run of the ${chip}`,
+    evidence: `no emulator Deployable uses models this chip${starter ? `; this folder holds the starter ${starter}` : ""}`,
+    scope: "run",
+    instead: "The program runs on the board only. Nothing was run or recorded.",
+    carryOn: "program the board with flash where it is plugged into this computer, or give the person the firmware file; read what it prints with serial_capture, and record what the person sees with requirement_witness",
+  });
+}
+
+/** The oldest Zephyr whose simulated board (native_sim/native/64) Deployable's run is made for. */
+export const OLDEST_ZEPHYR = "3.7";
+
+/**
+ * A Zephyr tree a simulated run cannot be made with: one older than the simulated board Deployable uses, or a folder
+ * that is no Zephyr tree at all (it has no VERSION file). `version` is the tree's own, undefined where it has none;
+ * `base` is where the tree is, as ZEPHYR_BASE names it. Undefined for a tree that will do.
+ */
+export function zephyrTreeLimit(version: string | undefined, base: string): Unsupported | undefined {
+  const m = /^(\d+)\.(\d+)/.exec(version ?? "");
+  const [needMajor, needMinor] = OLDEST_ZEPHYR.split(".").map(Number) as [number, number];
+  if (m && (Number(m[1]) > needMajor || (Number(m[1]) === needMajor && Number(m[2]) >= needMinor))) return undefined;
+  return {
+    what: m ? `simulated runs with Zephyr ${version}` : "simulated runs with this Zephyr tree",
+    evidence: m ? `ZEPHYR_BASE is ${base}; the simulated board Deployable uses needs Zephyr ${OLDEST_ZEPHYR} or later` : `ZEPHYR_BASE is ${base}, which has no VERSION file, so it is not a Zephyr tree Deployable can read`,
+    limit: "machine", scope: "machine",
+    instead: "Start Claude Code without ZEPHYR_BASE set and Deployable uses its own Zephyr, installed on first use. Nothing was run, decided or recorded.",
+    carryOn: "tell the person which Zephyr this is and that the choice of tree is theirs; write the code as planned",
+  };
+}
+
+/** The programs a simulated run needs on this computer: a C compiler for it, and what Zephyr's build is made of. */
+export const RUN_TOOLS = ["gcc", "cmake", "ninja", "python3", "git"];
+
+/** Simulated runs this computer cannot make until the named programs are installed. Undefined when none is missing. */
+export function missingToolsLimit(missing: string[]): Unsupported | undefined {
+  if (!missing.length) return undefined;
+  return {
+    what: "simulated runs", evidence: `${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} not installed on this computer, and a simulated run needs ${missing.length === 1 ? "it" : "them"}`,
+    limit: "yet", scope: "machine",
+    instead: "Nothing in the request or the code is at fault. The requirements are still held to the person's words, and the page is written.",
+    carryOn: `write the code as planned; tell the person that ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} missing and ask before installing anything; call verify once ${missing.length === 1 ? "it is" : "they are"} there`,
+  };
 }

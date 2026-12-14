@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { detectToolchains, findZephyr } from "./build.js";
+import { unmarked } from "./clean.js";
 import { Engine } from "./engine.js";
 import { BOARD_PACKS, packCheck, type BoardPack } from "./packs.js";
 
@@ -113,8 +114,8 @@ export async function selfTest(log: (line: string) => void = console.log, opts: 
               for (const l of lines) { const n = /^tick (\d+) at \d+ ms\r?$/.exec(l)?.[1]; if (n) arrived.set(Number(n), performance.now()); }
             };
             const r = await engine.simulate(dir, { engine: "qemu", machine: qemu.machine, seconds: 3 }, { onOutput });
-            const ran = r.ok && EXPECT.test(r.report);
-            const timing = ran ? tickTiming(ticksOf(r.report).map((t) => ({ ...t, ...(arrived.has(t.n) ? { at: arrived.get(t.n)! } : {}) }))) : undefined;
+            const ran = r.ok && EXPECT.test(unmarked(r.report));
+            const timing = ran ? tickTiming(ticksOf(unmarked(r.report)).map((t) => ({ ...t, ...(arrived.has(t.n) ? { at: arrived.get(t.n)! } : {}) }))) : undefined;
             const ok = ran && timing!.ok;
             checks.push({ name: `${pack.name}: QEMU`, result: ok ? "pass" : "fail", detail: ok ? `ran on ${/ran on "([^"]+)"/.exec(r.report)?.[1] ?? qemu.machine}; ${timing!.detail}` : timing?.detail ?? lastLines(r.report) });
           }
@@ -124,9 +125,9 @@ export async function selfTest(log: (line: string) => void = console.log, opts: 
           else {
             const seconds = 3;
             const r = await engine.simulate(dir, { engine: "renode", machine: renode.platform, uart: renode.uart, seconds, ...(renode.systickHz ? { systickHz: renode.systickHz } : {}) });
-            const ran = r.ok && EXPECT.test(r.report);
+            const ran = r.ok && EXPECT.test(unmarked(r.report));
             // Renode runs for `seconds` of its own time, however long that takes here.
-            const timing = ran ? tickTiming(ticksOf(r.report), seconds * 1000) : undefined;
+            const timing = ran ? tickTiming(ticksOf(unmarked(r.report)), seconds * 1000) : undefined;
             const ok = ran && timing!.ok;
             // A mapping not yet confirmed anywhere is reported, but its failure is information, not a broken bench.
             checks.push({ name: `${pack.name}: Renode`, result: ok ? "pass" : renode.tested ? "fail" : "skip", detail: ok ? `ran on ${renode.platform}; ${timing!.detail}` : `${renode.tested ? "" : "untried mapping did not work: "}${timing?.detail ?? lastLines(r.report)}` });

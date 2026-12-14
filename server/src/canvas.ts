@@ -3,6 +3,7 @@ import { lstat, readFile, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { boundedTest, usablePattern } from "./bounded.js";
 import { cleanOutput } from "./clean.js";
+import { hideSecretValues } from "./experience.js";
 import { LinkRefused, appendRegular, canvasPath, canvasPathForRead, readRegular, sign, signedHere, writeWhole } from "./safefs.js";
 
 /**
@@ -64,8 +65,12 @@ export interface Link {
   evidence: string;
   /** `inconclusive`: the evidence holds nothing that could decide it, e.g. the board printed nothing at all. */
   verdict: "pass" | "fail" | "inconclusive";
-  /** `check`: the bridge matched the requirement's pattern against the output. Otherwise a judgement. */
-  by: "check" | Actor;
+  /**
+   * `check`: the bridge matched the requirement's pattern against the output. `said`: an agent reported what the
+   * person saw at the board and the person could not be asked to confirm it; kept and shown, and never counted as
+   * the person's word or as a result. Otherwise a judgement.
+   */
+  by: "check" | Actor | "said";
   note?: string;
   /** The checks of a run that decided this link by rule, each with its own result, as shown to a person. */
   checks?: { text: string; pass: boolean }[];
@@ -125,6 +130,8 @@ export interface RequirementView extends Requirement {
   notCounted?: Link[];
   /** What to tell the person about them, when there are any. */
   note?: string;
+  /** What an agent said the person saw at the board, where the person could not be asked. Shown, never counted. */
+  unconfirmed?: Link[];
 }
 
 export interface StageView {
@@ -159,6 +166,13 @@ export const STEP_NAME: Record<EvidenceKind, string> = {
   measure: "instrument reading",
   trace: "register trace",
 };
+
+/**
+ * The step as a list of steps names it. A run on Zephyr's native_sim board is a simulated run on pretend pins; only
+ * a run in QEMU or Renode is on an emulated chip.
+ */
+export const stepName = (e: { kind: EvidenceKind; detail?: Record<string, unknown> }): string =>
+  e.kind === "simulate" && e.detail?.engine === "native_sim" ? "simulated run" : (STEP_NAME[e.kind] ?? e.kind);
 
 // Captures from a logic analyser (.vcd, .sr, .sal, .csv) are measurements, not source: putting one in the folder changes nothing that ran.
 const SKIP_DIRS = new Set([CANVAS_DIR, ".git", ".pio", ".vscode", ".idea", "build", "target", "node_modules", "dist", "out", "managed_components", "twister-out", "__pycache__", "CMakeFiles"]);
@@ -317,7 +331,7 @@ function linkOf(v: unknown): Link | undefined {
   const { evidence, verdict, by, note, checks, at, mac } = v;
   if (typeof evidence !== "string" || !EVIDENCE_ID.test(evidence) || typeof at !== "string") return undefined;
   if (verdict !== "pass" && verdict !== "fail" && verdict !== "inconclusive") return undefined;
-  if (by !== "check" && by !== "agent" && by !== "user") return undefined;
+  if (by !== "check" && by !== "agent" && by !== "user" && by !== "said") return undefined;
   if (note !== undefined && typeof note !== "string") return undefined;
   if (checks !== undefined && !(Array.isArray(checks) && checks.every((c) => isRecord(c) && typeof c.text === "string" && typeof c.pass === "boolean"))) return undefined;
   const list = ((checks ?? []) as { text: string; pass: boolean }[]).slice(0, 30).map((c) => ({ text: c.text.slice(0, 300), pass: c.pass }));
@@ -688,7 +702,8 @@ const RAN_ONLY = new Set<EvidenceKind>(["simulate", "measure", "serial", "flash"
  * Attaches evidence to a requirement.
  *
  * - A person's verdict (`actor: "user"`) is recorded as they gave it, against the firmware they can have on the board.
- *   No pattern overrules what a person saw.
+ *   No pattern overrules what a person saw. With `unconfirmed` (the person could not be asked whether it is theirs)
+ *   it is kept as what an agent said, which decides nothing.
  * - A verdict a rule worked out from a run's own figures (`byCheck`, set only by Deployable's own code, never from a
  *   tool argument an agent fills) stands as it is.
  * - With an `expect` pattern the verdict is decided here by matching the captured output, not by whoever asks.
@@ -699,7 +714,7 @@ const RAN_ONLY = new Set<EvidenceKind>(["simulate", "measure", "serial", "flash"
  */
 export async function linkEvidence(
   dir: string,
-  input: { requirement: string; evidence?: string; verdict?: "pass" | "fail"; note?: string; actor: Actor; byCheck?: boolean; checks?: { text: string; pass: boolean }[] },
+  input: { requirement: string; evidence?: string; verdict?: "pass" | "fail"; note?: string; actor: Actor; byCheck?: boolean; checks?: { text: string; pass: boolean }[]; unconfirmed?: boolean },
 ): Promise<{ requirement: Requirement; link: Link; evidence: Evidence }> {
   return canvasLock(dir, async () => {
   const ledger = await readEvidence(dir);
@@ -729,7 +744,8 @@ export async function linkEvidence(
         : "Nothing has been built or run for this project yet, so there is no firmware the person can have tried. Run verify first, then give them the file.");
     }
     if (input.verdict === "pass" && !evidence.ok) throw new Error(`${evidence.id} is a failed ${STEP_NAME[evidence.kind]}, so it is not firmware that can have worked on the board. Link the person's word to the build they flashed.`);
-    return keep({ evidence: evidence.id, verdict: input.verdict, by: "user", note, at }, evidence);
+    // Where the person could not be asked themselves, what is kept is that an agent said so: never their word.
+    return keep({ evidence: evidence.id, verdict: input.verdict, by: input.unconfirmed ? "said" : "user", note, at }, evidence);
   }
 
   // What Deployable cannot check gets no result from a run, a capture or a judgement: only the person's own word
@@ -802,6 +818,10 @@ export async function linkEvidence(
   } else if (!input.verdict && req.method !== "manual") {
     // That a run ran says nothing about what a requirement asks of it: only a build, an analysis or a test run
     // decides by succeeding.
+    // A run on an emulated chip (simulate) returns only what the program printed: no check of verify's reads it,
+    // and verify does not run such a project at all. The way on is said for that run, not for a Zephyr one.
+    const emulated = evidence.kind === "simulate" && typeof evidence.detail.engine === "string" && evidence.detail.engine !== "native_sim";
+    if (emulated) throw new Error(`${evidence.id} is a run on an emulated chip: that it ran says nothing about whether ${req.id} holds. Such a run returns only what the program printed. If a printed line shows ${req.id}, give ${req.id} an expect pattern in plan (the run then decides it), or pass a verdict here with a note quoting the line. Pin timing is not decided by an emulated run: use a logic-analyser capture (recording) or the person at the board (requirement_witness).`);
     if (RAN_ONLY.has(evidence.kind)) throw new Error(`${evidence.id} is ${STEP_NAME[evidence.kind] === "emulated run" ? "a run" : `a ${STEP_NAME[evidence.kind]}`}: that it ran says nothing about whether ${req.id} holds. Decide it with a check (verify with a check naming ${req.id}), or give a verdict with a note of what in the output shows it.`);
     link = {
       evidence: evidence.id,
@@ -831,19 +851,24 @@ export function viewRequirement(req: Requirement, ledger: Map<string, Evidence>,
   // shown as theirs; it does not turn the requirement into one Deployable verified or failed.
   if (req.method === "unsupported") {
     const own = req.links.filter((l) => { const e = ledger.get(l.evidence); return e && !e.foreign && !l.foreign && l.by === "user"; });
-    return { ...req, links: own, status: "not-supported", ...(own.length ? { level: "hardware" as const, decided: own.at(-1)! } : {}) };
+    const told = req.links.filter((l) => { const e = ledger.get(l.evidence); return e && !e.foreign && !l.foreign && l.by === "said"; });
+    return { ...req, links: own, status: "not-supported", ...(own.length ? { level: "hardware" as const, decided: own.at(-1)! } : {}), ...(told.length ? { unconfirmed: told } : {}) };
   }
   const linked: { l: Link; e: Evidence }[] = [];
   const apart: Link[] = [];
+  // What an agent said the person saw, unconfirmed by them, is kept beside the results and is none of them.
+  const told: Link[] = [];
   for (const l of req.links) {
     const e = ledger.get(l.evidence);
-    if (e && !e.foreign && !l.foreign) linked.push({ l, e });
-    else apart.push({ ...l, foreign: true });
+    if (!e || e.foreign || l.foreign) apart.push({ ...l, foreign: true });
+    else if (l.by === "said") told.push(l);
+    else linked.push({ l, e });
   }
   const n = apart.length;
   const base = {
     ...req,
     links: linked.map((x) => x.l),
+    ...(told.length ? { unconfirmed: told } : {}),
     ...(n ? { notCounted: apart, note: `${n} earlier result${n === 1 ? "" : "s"} of ${req.id} ${n === 1 ? "was" : "were"} ${ELSEWHERE}. Run verify again on this computer${req.method === "manual" ? ", and ask the person again what they see on the board" : ""}.` } : {}),
   };
   if (!linked.length) return { ...base, status: "open" };
@@ -920,13 +945,15 @@ export async function writeReport(dir: string, projectName: string): Promise<{ p
     lines.push("");
     for (const r of state.requirements) {
       lines.push(`### ${r.id} — ${r.title}`, "", r.statement || "_No statement._", "", `Method: ${r.method === "unsupported" ? `not supported by Deployable${r.why ? ` (${r.by === "rule" ? "by rule" : "marked by the agent"}: ${r.why})` : ""}` : r.method}${r.expect ? (r.method === "trace" ? ` · the traced image must leave \`${r.expect}\`` : ` · output must match \`/${r.expect}/\``) : ""}`, "");
-      if (r.links.length === 0 && !r.notCounted?.length) lines.push("_No evidence linked._", "");
+      if (r.links.length === 0 && !r.notCounted?.length && !r.unconfirmed?.length) lines.push("_No evidence linked._", "");
       for (const l of r.links) {
         const ev = ledger.get(l.evidence);
         lines.push(`- ${l.at} — **${l.verdict}** by ${l.by === "check" ? "automatic check" : l.by} on ${l.evidence}${ev ? ` (${STEP_NAME[ev.kind]}, ${LEVEL_TEXT[ev.level]}, fingerprint \`${ev.fingerprint}\`)` : ""}${l.note ? ` — ${l.note}` : ""}`);
       }
       // What came with the folder is listed as such, without its claim of who decided it or where.
       for (const l of r.notCounted ?? []) lines.push(`- ${l.at} — a result on ${l.evidence}, ${ELSEWHERE}`);
+      // What an agent said the person saw, where the person could not be asked: listed as that, and counted nowhere.
+      for (const l of r.unconfirmed ?? []) lines.push(`- ${l.at} — said by the agent, not confirmed by the person: "${l.verdict === "pass" ? "it works" : "it does not work"}" on ${l.evidence}${l.note ? ` — ${l.note}` : ""}. Not counted.`);
       if (r.note) lines.push("", r.note);
       lines.push("");
     }
@@ -937,8 +964,8 @@ export async function writeReport(dir: string, projectName: string): Promise<{ p
     lines.push("| ID | When | Step | Where | Result | Current | Summary |", "|---|---|---|---|---|---|---|");
     for (const e of state.evidence) {
       lines.push(e.foreign
-        ? `| ${e.id} | ${cell(e.at)} | ${STEP_NAME[e.kind]} | — | ${ELSEWHERE} | — | ${cell(e.summary)} |`
-        : `| ${e.id} | ${e.at} | ${STEP_NAME[e.kind]} | ${LEVEL_TEXT[e.level]} | ${e.ok ? "passed" : "failed"} | ${e.fingerprint === state.fingerprint ? "yes" : "no"} | ${cell(e.summary)} |`);
+        ? `| ${e.id} | ${cell(e.at)} | ${stepName(e)} | — | ${ELSEWHERE} | — | ${cell(hideSecretValues(e.summary))} |`
+        : `| ${e.id} | ${e.at} | ${stepName(e)} | ${LEVEL_TEXT[e.level]} | ${e.ok ? "passed" : "failed"} | ${e.fingerprint === state.fingerprint ? "yes" : "no"} | ${cell(hideSecretValues(e.summary))} |`);
     }
     lines.push("");
   }

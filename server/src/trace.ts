@@ -425,6 +425,29 @@ async function readHead(file: string, limit: number): Promise<string> {
     return buffer.subarray(0, bytesRead).toString("utf8");
   } catch { return ""; } finally { await handle?.close().catch(() => undefined); }
 }
+/**
+ * Where the image keeps its vector table, from `nm` output: Zephyr's _vector_table, or the __isr_vector,
+ * g_pfnVectors or __Vectors of vendor and CMSIS start-up code. Undefined where it names none.
+ */
+export function vectorTableOf(symbols: string): number | undefined {
+  for (const name of ["_vector_table", "__isr_vector", "g_pfnVectors", "__Vectors", "__vectors", "__vector_table"]) {
+    const m = new RegExp(`^([0-9a-fA-F]+)\\s+\\w\\s+${name}$`, "m").exec(symbols);
+    if (m) return Number.parseInt(m[1]!, 16);
+  }
+  return undefined;
+}
+
+/** `limit` bytes of a file from `offset`; fewer when it is shorter or cannot be read. */
+async function readAt(file: string, offset: number, limit: number): Promise<Buffer> {
+  let handle;
+  try {
+    handle = await open(file, "r");
+    const buffer = Buffer.alloc(limit);
+    const { bytesRead } = await handle.read(buffer, 0, limit, offset);
+    return buffer.subarray(0, bytesRead);
+  } catch { return Buffer.alloc(0); } finally { await handle?.close().catch(() => undefined); }
+}
+
 /** The first `limit` bytes of a file; fewer when it is shorter or cannot be read. */
 async function readStart(file: string, limit: number): Promise<Buffer> {
   let handle;
@@ -496,7 +519,9 @@ export function readyBits(registers: TraceRegister[]): { name: string; address: 
   for (const r of registers) {
     for (const f of r.fields) {
       if (f.width !== 1 || f.offset === undefined || f.access !== "read-only") continue;
-      if (!/(?:RDY|READY)F?$/i.test(f.name) && !/\bready\b/i.test(f.description ?? "")) continue;
+      // A flag by its own name or words, or any flag of a register that is itself a set of them (a reset
+      // controller's RESET_DONE has one bit per peripheral, each named after the peripheral).
+      if (!/(?:RDY|READY)F?$/i.test(f.name) && !/\bready\b/i.test(f.description ?? "") && !/(?:^|_)(?:RESET_DONE|RDY|READY)$/i.test(r.register)) continue;
       if (/\bnot ready\b|\binterrupt\b|\bflag clear\b/i.test(f.description ?? "")) continue;
       out.push({ name: `${r.peripheral}.${r.register}.${f.name}`, address: r.address, mask: (1 << f.offset) >>> 0 });
     }
@@ -1056,11 +1081,17 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = BENCH
     // Only its first two words are needed here; the whole of it only if the image enables interrupts (see below).
     const flat = await stat(bin).then((i) => i.size, () => 0);
     if (flat > MAX_STORED_SPAN) return none(tooWide(flat));
-    const first = await readStart(bin, 8);
-    if (first.length < 8) return none("the firmware image is empty");
     const nm = await tools.run("arm-none-eabi-nm", [image], { timeoutMs: 30_000, keepBytes: 16 * 1024 * 1024 });
+    // Most images begin with their vector table. One that keeps something before it (the RP2040's second-stage
+    // boot code fills the first 256 bytes of its flash) names the table by a symbol: the stack pointer and the
+    // start address are then read from there, and the core is started there, as the chip's own boot code does.
+    const lowest = stored.length ? Math.min(...stored.map((l) => l.paddr)) : 0;
+    const table = nm.exitCode === 0 ? vectorTableOf(nm.output) : undefined;
+    const vectorsAt = table !== undefined && table > lowest && table - lowest < flat - 8 ? table - lowest : 0;
+    const first = await readAt(bin, vectorsAt, 8);
+    if (first.length < 8) return none("the firmware image is empty");
     const memory = imageMemory(headers.output, first.readUInt32LE(0), nm.exitCode === 0 ? ramEndOf(nm.output) : undefined);
-    if (!memory) return none("the firmware image's memory layout could not be worked out");
+    if (!memory) return none(`the firmware image's memory layout could not be worked out: its first word (${hex(first.readUInt32LE(0))}) is not a stack pointer in RAM, and it names no vector table (_vector_table, __isr_vector, g_pfnVectors) to read one from`);
     const stimuli = (req.stimuli ?? []).slice(0, MAX_STIMULI);
     // With stimuli: a stretch before each, and one after the last as long as the longest of those.
     const lastMs = stimuli.length ? Math.max(...stimuli.map((s) => s.afterMs)) : 0;
@@ -1096,6 +1127,8 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = BENCH
         "mach create",
         `machine LoadPlatformDescription @${platform}`,
         `sysbus LoadELF @${image}`,
+        // An image whose vector table is not at its start is started from the table, as the chip's boot code starts it.
+        ...(vectorsAt ? [`sysbus.cpu VectorTableOffset ${hex(lowest + vectorsAt)}`, `sysbus.cpu SP ${hex(first.readUInt32LE(0))}`, `sysbus.cpu PC ${hex(first.readUInt32LE(4))}`] : []),
         // One instruction at a time: the address logged with each access is then the instruction's own, not the
         // start of a longer stretch of code, so a finding names the right source line.
         "sysbus.cpu MaximumBlockSize 1",
@@ -1258,7 +1291,7 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = BENCH
     // handlers through a table of its own (Zephyr), from that table, found by the image's own symbols.
     const symbols = read.irqsEnabled.length ? await tools.run("arm-none-eabi-readelf", ["-sW", image], { timeoutMs: 30_000, keepBytes: 64 * 1024 * 1024 }) : undefined;
     // The vectors and the table of handlers are read from the whole binary (of a size checked above), and only for an image that enables an interrupt.
-    const whole = read.irqsEnabled.length ? await readFile(bin).catch(() => first) : first;
+    const whole = read.irqsEnabled.length ? await readFile(bin).then((b) => b.subarray(vectorsAt), () => first) : first;
     const handlers = interruptHandlers(whole, read.irqsEnabled, symbols && !symbols.spawnError && symbols.exitCode === 0 && !symbols.truncated ? { symbols: imageSymbols(symbols.output), programHeaders: headers.output } : undefined);
     const names = clearing.map((c) => { const reg = registers.find((r) => r.address === c.address); const bits = reg?.fields.filter((f) => f.offset !== undefined && f.width === 1 && ((c.mask >>> f.offset) & 1)).map((f) => f.name) ?? []; return `${reg ? `${reg.peripheral}.${reg.register}` : hex(c.address)}${bits.length ? `.${bits.join("/")}` : ` bits ${hex(c.mask)}`}`; });
     const nameOf = (address: number) => { const reg = registers.find((r) => r.address === address); return reg ? `${reg.peripheral}.${reg.register}` : hex(address); };

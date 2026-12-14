@@ -93,22 +93,36 @@ export function overlayFile(board: string): string {
 }
 
 /** What the agent is told about the board before it writes code: what its own file declares, or why that is not known. */
+/**
+ * Boards whose only on-board light is one addressable RGB LED (a WS2812 or SK68xx, driven by a timed data signal on
+ * one pin) and whose Zephyr board file does not say so. Read from the makers' own board descriptions.
+ */
+const ADDRESSABLE_ONLY = /^(?:esp32s3_devkitc|esp32s3_devkitm|esp32c3_devkitm|esp32c3_devkitc|esp32c6_devkitc|esp32h2_devkitm|esp32s2_devkitc|esp32s2_saola)(?:[/@]|$)/;
+
+/** Said of a board whose LED cannot be driven as a plain pin, where the request may be counting on one. */
+const ADDRESSABLE_NOTE = (board: string) => `The LED on ${board} is an addressable RGB LED (a WS2812 or one like it): it is driven by a timed data signal (Zephyr's led_strip driver), not by setting a pin, so a gpio-leds led0 on its pin does not light it. The simulated run does not model an addressable LED either. Before writing an overlay, ask the person which light they mean: that RGB LED (written with led_strip, and not checked by a simulated run), or a plain LED they will wire to a pin they name.`;
+
 export function boardAbout(zephyrBase: string, board: string): string {
   const b = zephyrBoard(zephyrBase, board);
   if (!b) return `BOARD ${board}: the installed Zephyr has no board of that name, so the build for it will fail. Check the name with the person; Zephyr's names are listed at docs.zephyrproject.org under Supported Boards.`;
   if (b.problem) return `BOARD ${board}: ${b.problem}. Ask the person which one, and give plan the full name.`;
   const dts = boardFileText(zephyrBase, board);
   if (!dts) return `BOARD ${board}: its devicetree file was not found in the installed Zephyr, so what it declares is not known here.`;
-  return boardText(board, boardDeclares(dts));
+  const d = boardDeclares(dts);
+  const text = boardText(board, d);
+  // A board with no plain LED of its own and an addressable one: said, so that led0 is not declared on the strip's pin.
+  return !d.has.includes("led0") && (d.strip || ADDRESSABLE_ONLY.test(board)) ? `${text}\n${ADDRESSABLE_NOTE(board)}` : text;
 }
 
 /** Which of the simulated board's names a board file declares, and whether it gives the program an analogue input. */
-export function boardDeclares(dts: string): { has: string[]; lacks: string[]; analogue: boolean } {
+export function boardDeclares(dts: string): { has: string[]; lacks: string[]; analogue: boolean; strip?: boolean } {
   const plain = dts.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
   const names = new Set<string>();
   for (const block of plain.matchAll(/\baliases\s*\{([^}]*)\}/g)) for (const a of block[1]!.matchAll(/([a-z0-9][a-z0-9-]*)\s*=/g)) names.add(a[1]!);
   const analogue = /zephyr,user\s*\{[^}]*io-channels\s*=/.test(plain);
-  return { has: SIMULATED_NAMES.filter((n) => names.has(n)), lacks: SIMULATED_NAMES.filter((n) => !names.has(n)), analogue };
+  // An addressable LED: by the alias Zephyr's samples use for one, or by the driver its node names.
+  const strip = names.has("led-strip") || /compatible\s*=\s*"(?:worldsemi,ws2812[\w-]*|apa,apa102|greeled,lpd880\d|ti,tlc5971)"/.test(plain);
+  return { has: SIMULATED_NAMES.filter((n) => names.has(n)), lacks: SIMULATED_NAMES.filter((n) => !names.has(n)), analogue, ...(strip ? { strip } : {}) };
 }
 
 /** What the agent is told about the board before it writes code. */

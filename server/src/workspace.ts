@@ -41,8 +41,10 @@ export class WorkspaceStore {
     let names: string[] = [];
     try { names = await readdir(this.root); } catch { return freed; }
     for (const name of names) {
-      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name) || this.chains.has(name)) continue;
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) continue;
       const dir = path.join(this.root, name);
+      // A project something is working in is left alone, whether its lock is held by its name or by its folder.
+      if (this.chains.has(name) || this.chains.has(dir) || this.chains.has(await realpath(dir).catch(() => dir))) continue;
       // Only a real folder of the workspace is swept: through a link, the build folders removed would be someone else's.
       if (!(await lstat(dir).catch(() => undefined))?.isDirectory()) continue;
       let last = 0;

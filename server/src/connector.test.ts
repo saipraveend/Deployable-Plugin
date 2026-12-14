@@ -32,28 +32,33 @@ const VALUES = [
 
 const base = (root: string, mount: string): BridgeOptions => ({ host: "127.0.0.1", port: 0, token: "test-token-123456", origins: [], workspaceDir: path.join(root, ".home", "workspaces"), instruments: [], allowFlash: false, allowScpiWrite: false, mounts: { default: mount }, defaultProject: "default", connector: true, lean: true, noSync: true });
 
-async function bench(extra: Partial<BridgeOptions> = {}) {
+/** `person`: a client that can put a question to the person, who answers every one that way. Without it the client cannot ask. */
+type Person = "yes" | "no";
+
+async function bench(extra: Partial<BridgeOptions> = {}, person?: Person) {
   const root = await mkdtemp(path.join(os.tmpdir(), "connector-"));
   const dir = path.join(root, "fw");
   await mkdir(dir, { recursive: true });
-  return { dir, root, ...(await connect({ ...base(root, dir), ...extra })) };
+  return { dir, root, ...(await connect({ ...base(root, dir), ...extra }, person)) };
 }
 
-async function connect(opts: BridgeOptions) {
+async function connect(opts: BridgeOptions, person?: Person) {
   const server = buildMcp(opts);
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(a);
-  const client = new Client({ name: "test", version: "1" });
+  const client = new Client({ name: "test", version: "1" }, person ? { capabilities: { elicitation: {} } } : undefined);
+  const asked: string[] = [];
+  if (person) client.setRequestHandler(ElicitRequestSchema, async (q) => { asked.push(q.params.message); return person === "yes" ? { action: "accept", content: { confirm: true } } : { action: "decline" }; });
   await client.connect(b);
   const call = async (name: string, args: Record<string, unknown>) => {
     const r = (await client.callTool({ name, arguments: args })) as { content: { type: string; text: string }[]; isError?: boolean };
     return { text: r.content.map((c) => c.text).join("\n"), isError: Boolean(r.isError) };
   };
-  return { call, client };
+  return { call, client, asked };
 }
 
-async function planned(extra: Partial<BridgeOptions> = {}) {
-  const b = await bench(extra);
+async function planned(extra: Partial<BridgeOptions> = {}, person?: Person) {
+  const b = await bench(extra, person);
   const p = await b.call("plan", { request: REQUEST, stated: STATED, requirements: REQS, values: VALUES });
   expect(p.isError, p.text).toBe(false);
   await writeFile(path.join(b.dir, "prj.conf"), "CONFIG_GPIO=y\n");
@@ -113,7 +118,7 @@ describe("results an agent may record", () => {
   });
 
   it("records the person's verdict as they gave it, against the image built for the board, whatever a pattern says", async () => {
-    const { dir, call } = await planned();
+    const { dir, call, asked } = await planned({}, "yes");
     // R2 has an output pattern the run's output matches; the person says it does not work on the board.
     const reqs = await readRequirements(dir);
     reqs[1]!.expect = "count \\d+";
@@ -127,6 +132,8 @@ describe("results an agent may record", () => {
     expect(w.text).toContain(`R2 ← ${board.id} (build): fail, as the person said on the board (“Nothing on my terminal”)`);
     const link = (await readRequirements(dir))[1]!.links.at(-1)!;
     expect(link).toMatchObject({ verdict: "fail", by: "user", evidence: board.id });
+    // The person was asked themselves, in words they can agree to.
+    expect(asked[0]).toMatch(/record that you checked R2 \(Count\) on your real board and saw this: it does not work \("Nothing on my terminal"\)\. Is that what you saw\?/);
     // A later simulated pass of the same code does not hide what the person saw.
     const ok = await call("requirement_witness", { requirement: "R1", verdict: "fail", note: "LED never lights" });
     expect(ok.isError).toBe(false);
@@ -762,5 +769,96 @@ describe("what the page and the plan say of a run", () => {
     expect(p.text).toContain("Never copy a value");
     expect(p.text).toContain("CONFIG_PWM=y");
     expect(p.text).not.toContain("hunter2");
+  });
+});
+
+describe("what the person saw at the board", () => {
+  it("is not the person's word where the client cannot ask them, and is kept as what the agent said", async () => {
+    const { dir, call } = await planned();
+    const board = await recordEvidence(dir, { kind: "build", level: "host", ok: true, summary: "zephyr build succeeded", command: "zephyr build", actor: "agent", detail: { system: "zephyr", board: "nucleo_g431rb" } }, "built");
+    const w = await call("requirement_witness", { requirement: "R1", verdict: "pass", note: "It blinks" });
+    expect(w.isError, w.text).toBe(false);
+    expect(w.text).toContain(`R1 ← ${board.id} (build): SAID BY THE AGENT, NOT CONFIRMED BY THE PERSON: pass (“It blinks”).`);
+    expect(w.text).toContain("NOT COUNTED AS THE PERSON'S WORD");
+    expect((await readRequirements(dir))[0]!.links.at(-1)).toMatchObject({ verdict: "pass", by: "said", evidence: board.id });
+    // It decides nothing: the requirement is as open as before, and nothing is shown on hardware.
+    const view = (await canvasState(dir)).requirements[0]!;
+    expect(view.status).toBe("open");
+    expect(view.links).toEqual([]);
+    expect(view.level).toBeUndefined();
+    expect(view.unconfirmed).toHaveLength(1);
+    const html = await readFile(path.join(dir, ".deployable", "result.html"), "utf8");
+    expect(html).toContain("Claude reported that you saw it work at the board (“It blinks”). Deployable could not ask you to confirm that here, so it is not counted as your word.");
+    expect(html).not.toContain("You checked this at the board");
+    expect(html).not.toMatch(/[12] of 2 requirements? passed/);
+  });
+
+  it("is not recorded at all when the person is asked and does not say yes", async () => {
+    const { dir, call, asked } = await planned({}, "no");
+    await recordEvidence(dir, { kind: "build", level: "host", ok: true, summary: "zephyr build succeeded", command: "zephyr build", actor: "agent", detail: { system: "zephyr", board: "nucleo_g431rb" } }, "built");
+    const w = await call("requirement_witness", { requirement: "R1", verdict: "pass" });
+    expect(w.isError).toBe(false);
+    expect(asked).toHaveLength(1);
+    expect(w.text).toMatch(/^NOT RECORDED: the person was asked .* and did not say yes\. Nothing was recorded\./);
+    expect((await readRequirements(dir))[0]!.links).toEqual([]);
+    expect((await call("requirement_witness", { requirement: "R9", verdict: "pass" })).text).toBe("No requirement R9.");
+  });
+});
+
+describe("one action at a time on a folder", () => {
+  it("holds for the same folder under two names, and through a link to it", async () => {
+    await started(async (root) => {
+      const { call } = await connect(base(root, root));
+      expect((await call("plan", { ...PLAN, folder: "fw/blink" })).isError).toBe(false);
+      const dir = path.join(root, "fw", "blink");
+      // Each build writes when it starts and when it ends: two at once would interleave.
+      await writeFile(path.join(dir, "Makefile"), "all:\n\t@echo start >> log.txt; sleep 0.4; echo end >> log.txt\n");
+      await symlink(dir, path.join(root, "same"));
+      const all = await Promise.all([call("build", { project: "fw/blink", system: "make" }), call("build", { project: "fw-blink", system: "make" }), call("build", { system: "make" }), call("build", { project: "same", system: "make" })]);
+      for (const r of all) expect(r.isError, r.text).toBe(false);
+      expect((await readFile(path.join(dir, "log.txt"), "utf8")).trim().split("\n")).toEqual(["start", "end", "start", "end", "start", "end", "start", "end"]);
+    });
+  });
+});
+
+describe("a project whose files are another framework's", () => {
+  it("is recorded as that framework when it is built, where the plan had taken it for Zephyr", async () => {
+    const { dir, call } = await bench();
+    expect((await call("plan", PLAN)).isError).toBe(false);
+    expect(JSON.parse(await readFile(path.join(dir, ".deployable", "target.json"), "utf8"))).toEqual({ framework: "zephyr" });
+    await writeFile(path.join(dir, "Makefile"), "all:\n\t@echo built\n");
+    await mkdir(path.join(dir, "Core", "Src"), { recursive: true });
+    await writeFile(path.join(dir, "blinky.ioc"), "Mcu.Name=STM32G431RBTx\n");
+    const b = await call("build", { system: "make" });
+    expect(b.isError, b.text).toBe(false);
+    expect(b.text).toContain("This folder holds a STM32Cube HAL project (blinky.ioc), and the plan had recorded none: it is now recorded as STM32Cube HAL");
+    expect(JSON.parse(await readFile(path.join(dir, ".deployable", "target.json"), "utf8"))).toEqual({ framework: "stm32cube" });
+    // Said once: the record already has it the next time.
+    expect((await call("build", { system: "make" })).text).not.toContain("This folder holds");
+    // The page has no simulated-run stage for it, and plan now holds a simulate requirement to a method that can decide it.
+    const page = await call("result_page", { open: false });
+    expect(await readFile(path.join(dir, ".deployable", "result.html"), "utf8")).toContain("STM32Cube HAL");
+    expect(page.isError).toBe(false);
+    const again = await call("plan", PLAN);
+    expect(again.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: a simulated run of STM32Cube HAL code \(this folder holds blinky\.ioc\)/);
+    expect(again.text).toContain("R1, R2 have the method simulate, and Deployable does not simulate STM32Cube HAL code");
+    expect(again.text).not.toContain("For the code (Zephyr)");
+    // Words that ask for Zephyr are never overruled by what lies in the folder.
+    const zephyr = await call("plan", { ...PLAN, request: `${REQUEST} Use Zephyr.`, stated: [...STATED, 'S3 | "Use Zephyr." | context'] });
+    expect(zephyr.isError, zephyr.text).toBe(false);
+    expect(zephyr.text).not.toContain("NOT SUPPORTED BY DEPLOYABLE");
+  });
+
+  it("leaves a framework the person named as they named it", async () => {
+    const { dir, call } = await bench();
+    const request = "On my Arduino Uno, blink the LED twice a second and print the count on the serial port every 500 ms.";
+    const stated = ['S1 | "On my Arduino Uno" | context', 'S2 | "blink the LED twice a second" | 2 Hz', 'S3 | "print the count on the serial port every 500 ms" | 500 ms'];
+    const values = [{ ...VALUES[0]!, from: "S2" }, { ...VALUES[1]!, from: "S2" }, { ...VALUES[2]!, from: "S3" }];
+    expect((await call("plan", { request, stated, requirements: [{ ...REQS[0]!, from: "S2", method: "manual" }, { ...REQS[1]!, from: "S3", method: "serial" }], values })).isError).toBe(false);
+    await writeFile(path.join(dir, "platformio.ini"), "[env:uno]\nplatform = atmelavr\nboard = uno\nframework = arduino\n");
+    const v = await call("verify", {});
+    expect(v.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: a simulated run of PlatformIO code \(this folder holds platformio\.ini\)/);
+    expect(v.text).not.toContain("it is now recorded as");
+    expect(JSON.parse(await readFile(path.join(dir, ".deployable", "target.json"), "utf8"))).toEqual({ framework: "arduino" });
   });
 });

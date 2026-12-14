@@ -196,15 +196,15 @@ describe("a delay measured from a signal of a recording", () => {
   it("asks which of its changes start a delay, as a file cannot say which level is a press", () => {
     const [r] = checkSignals(run, [{ pin: "led0", measure: "delay_ms", after: "sw0", expect: 5, op: "<=" }]);
     expect(r!.pass).toBe(false);
-    expect(r!.text).toBe("FAIL pin led0 delay_ms: nothing to measure: sw0 is a signal of this run, not a button the run pressed, so which of its changes is a press is not known: give edge (press: each rise to 1; release: each fall to 0; any).");
+    expect(r!.text).toBe("FAIL pin led0 delay_ms after sw0: nothing to measure: sw0 is a signal of this run, not a button the run pressed, so which of its changes is a press is not known: give edge (press: each rise to 1; release: each fall to 0; any).");
   });
   it("is measured from its falls for a button that pulls low, and from its rises when asked", () => {
     const [falls, rises] = checkSignals(run, [
       { pin: "led0", measure: "delay_ms", after: "sw0", edge: "release", expect: 5, op: "<=" },
       { pin: "led0", measure: "delay_ms", after: "sw0", edge: "press", expect: 5, op: "<=" },
     ]);
-    expect(falls!.text).toBe("PASS pin led0 delay_ms: measured 3.5 (from 3 to 4), required <= 5 within 2 %");
-    expect(rises!.text).toBe("FAIL pin led0 delay_ms: measured 204, required <= 5 within 2 %");
+    expect(falls!.text).toBe("PASS pin led0 delay_ms after sw0 (release): measured 3.5 (from 3 to 4), required <= 5 (a limit: no tolerance beyond the run's 0.1 ms time step)");
+    expect(rises!.text).toBe("FAIL pin led0 delay_ms after sw0 (press): measured 204, required <= 5 (a limit: no tolerance beyond the run's 0.1 ms time step); the pin went to 0 each time");
   });
 });
 
@@ -223,7 +223,7 @@ describe("a CSV that gives no times", () => {
   it("names a channel that never changed as such when a delay is measured from it", () => {
     const run = readRecording(`$timescale 1 ms $end\n$var wire 1 ! D0 $end\n$var wire 1 " D1 $end\n$enddefinitions $end\n#0 0! 0"\n#100 1"\n#1000\n`, { D0: "sw0", D1: "led0" });
     const [r] = checkSignals(run, [{ pin: "led0", measure: "delay_ms", after: "sw0", edge: "press", expect: 5, op: "<=" }]);
-    expect(r!.text).toBe("FAIL pin led0 delay_ms: nothing to measure: sw0 never changed in this run, so there was no change of it to measure from.");
+    expect(r!.text).toBe("FAIL pin led0 delay_ms after sw0 (press): nothing to measure: sw0 never changed in this run, so there was no change of it to measure from.");
   });
 });
 

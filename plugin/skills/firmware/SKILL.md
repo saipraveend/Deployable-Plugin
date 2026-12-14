@@ -1,6 +1,6 @@
 ---
 name: firmware
-description: Write, build, run and check embedded firmware held to the person's own words, with a live workbench page beside the chat. Use for any request to make a microcontroller or board do something (blink or fade LEDs, read buttons, debounce, PWM, ADC, timers, serial or console output, state machines), for Zephyr projects, for a named board such as nucleo_g431rb, nrf52840dk or rpi_pico, for "no board yet" requests that should run on simulated pins, and for firmware in another framework (Arduino, ESP-IDF, PlatformIO, STM32Cube, FreeRTOS, Rust, MicroPython, bare metal), which Deployable plans and checks on the real board but does not simulate. Plans requirements from the person's words with Deployable's plan tool, writes the code, runs it on pretend pins where each timing and count is decided by arithmetic (verify), builds the image for the real board, shows the workbench page as an artifact, and records what the person sees on their board.
+description: Write, build, run and check embedded firmware held to the person's own words, with a live workbench page beside the chat. Use for any request to make a microcontroller or board do something (blink or fade LEDs, read buttons, debounce, PWM, ADC, sensors, timers, serial or console output, typed commands, state machines), for Zephyr projects, for a named board such as nucleo_g431rb, nrf52840dk or rpi_pico, for "no board yet" requests that should run on simulated pins, and for firmware in another framework (Arduino, ESP-IDF, PlatformIO, STM32Cube, FreeRTOS, Rust, MicroPython, bare metal), which Deployable plans and checks on the real board but does not simulate. Plans requirements from the person's words with Deployable's plan tool, writes the code, runs it on pretend pins where each timing and count is decided by arithmetic (verify), builds the image for the real board, shows the workbench page as an artifact, and records what the person sees on their board.
 ---
 
 # Firmware with Deployable
@@ -47,6 +47,16 @@ builds where its build tool knows the project's build system (`build`), programs
 records what the person sees (`requirement_witness`). Write the code in the framework they asked for; do not
 convert it to Zephyr unless they ask. Give each requirement the method `serial`, `measure` or `manual`, claim no
 simulated result, and say plainly that nothing is decided until the code has run on their board.
+
+**An Arduino sketch** is built with `build` (system `arduino-cli`, found by itself from the `.ino` file) and
+uploaded with `flash` (give `port`). Put the sketch in a folder with a `.ino` file of the folder's own name
+(`blink/blink.ino`), and name the board to plan in the person's words (`"board": "Arduino Uno"`, `esp32`,
+`nano 33 ble`, `pico w`) or as arduino-cli names it (`arduino:avr:uno`). When arduino-cli or the board's core is
+not on this computer, the reply says `NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET` and lists the exact
+commands that install it: do not run them unasked; show them to the person, carry on with the sketch, and build
+again once they are installed (or the person builds in their own Arduino IDE). A PlatformIO project is built with
+`pio run` and uploaded with `pio run -t upload` the same way (system `platformio`). A build that passes is a build,
+never a run: the sketch's requirements are decided on the board.
 
 ## 2. plan
 
@@ -110,11 +120,26 @@ In the project folder: `CMakeLists.txt`, `prj.conf`, `src/main.c`.
   analogue inputs `ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0)` and `1`; PWM outputs
   `PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0))` to `pwm_led3`. No pin numbers, no vendor HAL calls: the same code then runs
   on the pretend pins and on the real board.
+- A sensor (temperature, humidity, pressure, light, distance, an accelerometer, a gyroscope, a magnetometer),
+  whatever chip it is: read it through Zephyr's sensor API on an alias, `DEVICE_DT_GET(DT_ALIAS(ambient_temp0))`
+  with `sensor_sample_fetch` and `sensor_channel_get(dev, SENSOR_CHAN_AMBIENT_TEMP, &v)`, polled on a period
+  (`CONFIG_SENSOR=y`). The pretend board has `ambient_temp0`, `die_temp0`, `humidity0`, `pressure0`, `light0`,
+  `distance0`, `accel0`, `gyro0`, `magn0`, and `sensor0` and `sensor1` for anything else; each answers with the
+  readings verify's `inputs` give it. Do not talk to the chip over I2C or SPI yourself, and do not use sensor
+  triggers (the pretend sensors are polled only). On the person's board the same alias must point at the real
+  sensor's node: the board's devicetree may have it, else it goes in the project's overlay for that board
+  (`boards/<board>.overlay`), with the chip and bus address the person gives. Say so when a board is named.
+- Typed commands: read the console, `DEVICE_DT_GET(DT_CHOSEN(zephyr_console))`, with the interrupt-driven calls
+  (`uart_irq_callback_user_data_set`, `uart_irq_rx_enable`, `uart_fifo_read`; `CONFIG_SERIAL=y`,
+  `CONFIG_UART_INTERRUPT_DRIVEN=y`) or by polling `uart_poll_in`, or use Zephyr's shell (`CONFIG_SHELL=y`). Take a
+  carriage return or a line feed as the end of a line and skip empty lines: a terminal sends CR, other tools LF or
+  both. Do not use the UART async API (`uart_rx_enable`): the pretend console does not have it.
 - Print with `printk` or `LOG_INF` (each line is timed; a check's `line` pattern matches a log line with or without
   its `module:` prefix). Keep time with absolute deadlines (`K_TIMEOUT_ABS_MS`) or a periodic
   `k_timer`, so the period does not drift by the time the loop body takes.
 - Debounce buttons in code (a `k_work_delayable` re-armed on each edge) when the request involves presses.
-- `prj.conf`: only what the code uses (`CONFIG_GPIO=y`, `CONFIG_PWM=y`, `CONFIG_ADC=y`, `CONFIG_PRINTK=y`).
+- `prj.conf`: only what the code uses (`CONFIG_GPIO=y`, `CONFIG_PWM=y`, `CONFIG_ADC=y`, `CONFIG_SENSOR=y`,
+  `CONFIG_PRINTK=y`).
 
 Bare-metal (no Zephyr): call `starter` to list the starter code Deployable has checked, then `starter` with its id.
 Write the application where it says; do not edit its files. Build it with `build` and run it with `simulate`, not
@@ -137,16 +162,61 @@ analysis and writes the page. Give **every `simulate` requirement at least one c
 }
 ```
 
-- Pins: `period_ms`, `toggle_ms`, `high_ms`, `low_ms`, `duty_percent`, `changes`, `first_high_ms`, `level` (with
-  `atMs`), `pattern_ms` (with `pattern`), `delay_ms` (with `after`: the input's name; `edge`: `press`, `release` or
-  `any`; for `=` and `>=` it leaves out presses released before the expected delay with no answer, as bounces, and
-  says how many). For a repeating sequence, `pattern_ms` needs the whole cycle, its pause included. Printed lines (`line` is a regular expression): `count`, `interval_ms`, `first_ms`. PWM outputs (`pwm`):
-  `pwm_period_us`, `duty_min_percent`, `duty_max_percent`, `duty_sweep_ms`, `duty_at_percent`.
-- `expect` is the figure the requirement gives; `op` `>=` or `<=` for limits; `tolerancePercent` (default 2) only
-  where the person's words allow slack.
+- Pins: `period_ms`, `toggle_ms`, `high_ms`, `low_ms`, `duty_percent`, `changes`, `first_high_ms`, `first_low_ms`,
+  `level` (with `atMs`), `pattern_ms` (with `pattern`), `delay_ms` (with `after`: the input's name; `edge`: `press`,
+  `release` or `any`; `to`: `1` or `0`, the level the pin must go to; for `=` and `>=` it leaves out presses released
+  before the expected delay with no answer, as bounces, and says how many). Give `to` whenever the words say which
+  way the pin goes ("turns on", "goes low"): without it any change of the pin counts, a pin that turns off where on
+  was asked included. With `to`, a pin that goes the other way fails. For a repeating sequence, `pattern_ms` needs the whole cycle, its pause included.
+  `delay_ms` also runs from a scripted value or a typed line: `after` an analogue input or a pretend sensor with
+  `above` or `below` (from the moment its value passes that figure, worked out from the inputs, along a ramp too;
+  without either, from each change the inputs make), or `after: "console"` (from each typed line).
+- Printed lines (`line` is a regular expression): `count`, `interval_ms` (time between matching lines), `first_ms`,
+  `delay_ms` (from each press of `after`, or from each line matching `afterLine`, to the next matching line).
+- PWM outputs (`pwm`: `pwm_led0` to `pwm_led3`), over every setting the program gave the output: `period_ms` or
+  `pwm_period_us`, `pulse_ms` or `pulse_us` (the pulse width), `duty_percent`, `duty_min_percent`,
+  `duty_max_percent`, `duty_sweep_ms`, `duty_at_percent` (with `atMs`).
+- `expect` is the figure the requirement gives; `op` `>=` or `<=` for limits. `tolerancePercent` is only for where
+  the person's words allow slack: an exact figure (`=`) gets 2 % by default, a limit gets none unless you give it
+  (only the simulation's own 0.1 ms step). For a range the person gave, use `min` and `max` in place of `expect`
+  (either one alone is a limit); no tolerance is added to a range.
+- **A part of the run**: any check takes `fromMs` and `toMs` and then judges only what happens from `fromMs` up to
+  `toMs`. `first_high_ms`, `first_low_ms` and `first_ms` are then counted from `fromMs`. The reply and the page show
+  the part beside the check. Use it when the words are about a moment or a stretch, not the whole run:
+
+  | The person's words | The check |
+  | --- | --- |
+  | after the press at 2 s the LED is on within 50 ms | `{ "pin": "led0", "measure": "first_high_ms", "fromMs": 2000, "op": "<=", "expect": 50 }` with the press in `inputs` at 2000 |
+  | for the first second nothing toggles | `{ "pin": "led0", "measure": "changes", "toMs": 1000, "expect": 0 }` |
+  | duty between 24 % and 26 % | `{ "pwm": "pwm_led0", "measure": "duty_percent", "min": 24, "max": 26 }` |
+  | period 20 ms, within 1 % | `{ "pwm": "pwm_led0", "measure": "period_ms", "expect": 20, "tolerancePercent": 1 }` |
+  | a servo pulse from 1.0 to 2.0 ms | `{ "pwm": "pwm_led0", "measure": "pulse_ms", "min": 1.0, "max": 2.0 }` |
+  | after the press at 2 s the fan runs at 75 % | `{ "pwm": "pwm_led0", "measure": "duty_percent", "fromMs": 2050, "expect": 75 }` (a part that begins once the answer is due: the setting the output still holds as the part begins counts in it) |
+  | a line "tick" every 1000 ms, within 5 % | `{ "line": "^tick", "measure": "interval_ms", "expect": 1000, "tolerancePercent": 5 }` |
+  | "done" within 100 ms of "start" | `{ "line": "^done", "afterLine": "^start", "measure": "delay_ms", "op": "<=", "expect": 100 }` |
+  | "pressed" within 20 ms of each press | `{ "line": "^pressed", "after": "sw0", "measure": "delay_ms", "op": "<=", "expect": 20 }` |
+  | above 30 °C the fan pin turns on within 100 ms | `{ "pin": "led1", "to": 1, "after": "ambient_temp0", "above": 30, "measure": "delay_ms", "op": "<=", "expect": 100 }` with the temperature in `inputs` (and the same with `"to": 0`, `"below": 30` for "below it the fan turns off") |
+  | typing "led on" turns the LED on and prints OK | `{ "pin": "led0", "to": 1, "after": "console", "measure": "delay_ms", "op": "<=", "expect": 50 }` and `{ "line": "OK", "after": "console", "measure": "delay_ms", "op": "<=", "expect": 50 }` with the line in `inputs`; `level` with `atMs` shows it stays on |
+  | three lines "retry" between 1 s and 4 s | `{ "line": "^retry", "measure": "count", "fromMs": 1000, "toMs": 4000, "expect": 3 }` |
+
+  A window that reaches past the end of the run, or whose `fromMs` is not before its `toMs`, is NOT JUDGED: that is
+  a fault of the check, and its requirement stays undecided. Fix the check (run for longer with `seconds`, or swap
+  the two), not the code.
 - Buttons and analogue inputs: `inputs: [{ "name": "sw0", "atMs": 1000, "active": true }, { "name": "sw0", "atMs":
-  1200, "active": false }]`, `{ "name": "ain0", "atMs": 0, "millivolts": 1650 }`. Run long enough to see each
-  behaviour more than once.
+  1200, "active": false }]`, `{ "name": "ain0", "atMs": 0, "millivolts": 1650 }` (with `rampMs`, the voltage is
+  reached in a straight line over that long). Run long enough to see each behaviour more than once.
+- Sensor readings, in the unit Zephyr's sensor API uses (°C, %, kPa, lux, m, m/s², rad/s, gauss): `{ "name":
+  "ambient_temp0", "atMs": 0, "value": 25 }`, `{ "name": "ambient_temp0", "atMs": 2000, "value": 31 }` (a step),
+  `{ "name": "ambient_temp0", "atMs": 4000, "value": 20, "rampMs": 2000 }` (a ramp). Give every sensor the program
+  reads its starting value at `atMs` 0: a channel given none reads 0. A name stands for one channel
+  (`ambient_temp0`: `ambient_temp`; `accel0`: `accel_x`); for another, add `"channel": "accel_z"` (Zephyr's name
+  without `SENSOR_CHAN_`). The reply says whether the program read each scripted channel. Cross each threshold the
+  requirement names in both directions where it says what happens on the way back.
+- Typed lines: `{ "name": "console", "atMs": 1000, "text": "led on" }`. Enter is added (a carriage return;
+  `"enter": "lf"`, `"crlf"` or `"none"` for another). The whole line arrives at that moment. What the program prints
+  back is in the printed lines; with the shell, the prompt and the echo share lines with the answer, so do not
+  anchor a `line` pattern to the start of the line. Type a wrong command too where the request says what happens
+  then.
 
 Read the reply:
 
@@ -175,13 +245,36 @@ as an attachment with your tool for sending files, and tell them how to put it o
 words (a drive to copy it onto, or the board's bootloader). Where the board is plugged into this machine, `flash`
 programs it instead; the person is asked to allow that every time. Then ask what they see, requirement by
 requirement, and record each answer with `requirement_witness` (`verdict` as they said it, `note` in their words);
-the person is asked to confirm each one. Show the page again.
+the person is asked to confirm each one. If they do not confirm, nothing is recorded: ask them again what they
+saw. Where the client cannot ask them, the reply says `SAID BY THE AGENT, NOT CONFIRMED BY THE PERSON`: it is kept
+and shown as what you reported, it does not count as their word, and the requirement stays not shown. Tell the
+person that plainly, and do not call the requirement checked. Show the page again.
 
 Captures from the real board: a logic analyser's VCD or CSV in the project folder is judged by `recording` with the
 same checks, up to 32 MB (`source: "real board"` only when the person says it came from the board). It counts as
 shown on hardware only when the person confirms that themselves; where the client cannot ask them, it is recorded as
-"said to be from the real board" and you tell them so. A serial console is read with `serial_capture` where the
-board is attached to this machine; the person is asked to allow each read.
+"said to be from the real board" and you tell them so. `recording` takes the same `fromMs` and `toMs` as verify.
+
+A serial console is read with `serial_capture` where the board is attached to this machine; the person is asked to
+allow each read. Give it `checks` to decide a requirement about printed lines (method `serial`) from what the board
+really sent, by rule and on hardware:
+
+```json
+{
+  "port": "/dev/ttyACM0", "seconds": 10,
+  "checks": [
+    { "requirement": "R2", "line": "^count \\d+$", "measure": "interval_ms", "expect": 1000, "tolerancePercent": 5 },
+    { "requirement": "R3", "line": "^done", "afterLine": "^start", "measure": "delay_ms", "op": "<=", "expect": 100 }
+  ]
+}
+```
+
+The line checks are the ones verify takes: `count`, `interval_ms`, `first_ms`, `delay_ms` with `afterLine`, each
+over the whole capture or a part of it (`fromMs`, `toMs`). The times are **host arrival times**: when each line
+reached this computer, counted from when the port was opened, with the USB link's own jitter of a few ms (at times
+tens). So give timing checks a tolerance that allows for it (5 % of a second is fine; 1 ms is not), do not use
+`first_ms` as time since the board started, and tell the person the timing was measured at this computer's serial
+port, not by the board's clock. A serial port shows no pin: pin and PWM checks belong to verify or `recording`.
 
 ## 7. Registers (when the chip is known)
 
@@ -196,8 +289,11 @@ searches the maker's own documentation: check errata before choosing a periphera
 ## When Deployable does not support something
 
 Deployable runs and checks Zephyr applications on Linux. On pretend pins it models LEDs and other outputs (led0 to
-led3), buttons (sw0, sw1), analogue inputs (ain0, ain1), PWM outputs (pwm_led0 to pwm_led3) and printed lines. It
-builds for any board Zephyr knows. Whatever it cannot do, a reply says in a line that starts with
+led3), buttons (sw0, sw1), analogue inputs (ain0, ain1), PWM outputs (pwm_led0 to pwm_led3), sensors read through
+Zephyr's sensor API (ambient_temp0, accel0 and the others of section 4, with the readings a run gives them), a
+console that prints and can be typed into, and printed lines. A pretend sensor shows what the program does with a
+reading; the sensor chip, its driver and its bus are not modelled, so say that the wiring and the chip are checked
+only on the board. It builds for any board Zephyr knows. Whatever it cannot do, a reply says in a line that starts with
 `NOT SUPPORTED BY DEPLOYABLE` (with `ON THIS MACHINE` when it is this computer that lacks something, and `YET` when
 a named step would fix that). Such a reply is not an error and nothing in your call needs fixing. Then:
 
@@ -211,16 +307,30 @@ a named step would fix that). Such a reply is not an error and nothing in your c
 **Another framework** (Arduino, ESP-IDF, PlatformIO, STM32Cube HAL, FreeRTOS, Mbed, Rust, MicroPython,
 CircuitPython, the Pico SDK, bare metal, Linux on a single-board computer): plan accepts the request and says once
 that it runs no simulation of it, and what it still does (section 1). Write the code in that framework. verify
-runs nothing there; build, flash, serial_capture, recording and requirement_witness are the way on.
+runs nothing there; build, flash, serial_capture, recording and requirement_witness are the way on. Where the
+person named no framework and the folder already holds another framework's project (a platformio.ini, a sketch, an
+ESP-IDF or Pico SDK CMakeLists.txt, a .ioc file, a Cargo.toml, Deployable's bare-metal starter), plan, build and
+verify see that from the files and say the same.
 
 **A board Zephyr does not have** (a custom board, an AVR Arduino, "bluepill" by that name): plan says so and
 suggests near names. Ask the person if theirs is one of those. If not, the simulated run still decides the
 requirements, no image is built, and the image for their board is theirs to build with their own board files.
 
-**A part the pretend board does not have**: an I2C or SPI sensor or device, a display, text typed on the console,
-CAN, USB, Bluetooth, Wi-Fi or a network, a motor's movement, memory kept across resets, sleep modes, a watchdog, an
-LED strip, an encoder. Its requirement gets `method: "manual"` when the person will check it at their board.
-Otherwise it gets `method: "unsupported"` with `why` naming the part (`"why": "BME280 over I2C"`). plan gives that
+**A board whose only LED is an addressable RGB LED** (a WS2812, as on Espressif's DevKitC boards): plan says so.
+A plain `led0` on that pin does not light it, and the simulated run does not model it. Ask the person which light
+they mean before writing an overlay.
+
+**A project with its own overlay for the simulated board** (`app.overlay`, or
+`boards/native_sim_native_64.overlay`): the run has only the pins that file declares, and verify says so at the top.
+Give no check for a pin it leaves out, or declare the pin there. Such a run has no pretend sensors and no typed
+console either: an input for one gets a `NOT SUPPORTED BY DEPLOYABLE (simulated run)` reply. Keep overlays for the
+person's board in `boards/<board>.overlay`, which leaves the simulated board as Deployable makes it.
+
+**A part the pretend board does not have**: an I2C or SPI device that is not a sensor read through the sensor API
+(an EEPROM, a port expander, raw bus transfers), a display, a second serial port, CAN, USB, Bluetooth, Wi-Fi or a
+network, a motor's movement, memory kept across resets, sleep modes, a watchdog, an LED strip, an encoder. Its
+requirement gets `method: "manual"` when the person will check it at their board.
+Otherwise it gets `method: "unsupported"` with `why` naming the part (`"why": "SSD1306 display over I2C"`). plan gives that
 method by rule to a `simulate` requirement that speaks only of such parts, and refuses it on a requirement that
 speaks only of parts the run does model. Words of the request that ask for something are never `context`, even when
 Deployable cannot check them. Write the code for the part all the same. Where it reaches the part by a devicetree
@@ -245,7 +355,7 @@ A time under 0.1 ms or over 600 s is outside what a simulated run measures: its 
   says it takes, and carry on with the simulation.
 - A simulated build stopped by a device the pretend board lacks says `NOT SUPPORTED BY DEPLOYABLE (simulated run)`
   and names the `#if DT_HAS_ALIAS(name)` guard to use. The code is not at fault: add the guard, do not remove the
-  part.
+  part. If the device is a sensor read through the sensor API, use a pretend sensor's name for it instead.
 - A folder that was verified on another computer shows its results as "recorded on another computer, not counted
   here": run verify again on this computer.
 - The page's Code tab is published with the page. It leaves out files named like secrets and shows the values of

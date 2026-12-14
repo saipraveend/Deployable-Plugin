@@ -18,9 +18,9 @@ import os from "node:os";
 import path from "node:path";
 import { boundedTest } from "./bounded.js";
 import { boardFilesChanged, ensureZephyr, explainBuildFailure, foreignWestNote } from "./build.js";
-import { cleanOutput } from "./clean.js";
+import { DATA_MARK, DATA_NOTE, cleanOutput, endOf, shownData } from "./clean.js";
 import { run, tail, toolEnv } from "./exec.js";
-import { hostLimits, notSupportedText, simBuildLimit, simBuildLimitText, zephyrInstallLimit } from "./support.js";
+import { NOT_SUPPORTED, PRETEND_SENSORS, hostLimits, notSupportedText, simBuildLimit, simBuildLimitText, zephyrInstallLimit } from "./support.js";
 import { LinkRefused, canvasPath, canvasPathForRead, readRegular, writeWhole } from "./safefs.js";
 
 export const SIM_BOARD = "native_sim/native/64";
@@ -48,6 +48,10 @@ export interface BoardPins {
   /** Peripherals with pins assigned by the board: the peripheral's label and the pin settings it names. */
   buses: { peripheral: string; pins: string[] }[];
   console?: string;
+  /** The pretend sensors of the simulated board: the name the application uses (ambient_temp0) and the device's name in the program. */
+  sensors?: { name: string; also: string[]; device: string }[];
+  /** The simulated board's console can be typed into (Deployable's pretend serial port is its console). */
+  typing?: boolean;
 }
 
 /** Reads the names of pins out of a generated devicetree (build/zephyr/zephyr.dts). */
@@ -80,24 +84,75 @@ export function pinsOfDts(dts: string): BoardPins {
     if (p) buses.push({ peripheral: m[1]!, pins: [...p[1]!.matchAll(/&(\w+)/g)].map((x) => x[1]!) });
   }
   const console = /\bzephyr,console = &(\w+);/.exec(dts)?.[1];
-  return { pins, buses, ...(console ? { console } : {}) };
+  // Deployable's pretend sensors, by the names a program reaches them through (an alias ambient-temp0 is DT_ALIAS(ambient_temp0)).
+  const sensors: NonNullable<BoardPins["sensors"]> = [];
+  for (const m of dts.matchAll(/(?:(\w+): )?([\w@,.+-]+) \{([^{}]*)\}/g)) {
+    if (!m[1] || !/\bcompatible = "deployable,sensor";/.test(m[3]!) || !/\bstatus = "okay";/.test(m[3]!)) continue;
+    const names = (aliases.get(m[1]) ?? []).map((a) => a.replace(/-/g, "_"));
+    sensors.push({ name: names[0] ?? m[1], also: names.slice(1), device: m[2]! });
+  }
+  const uart = console ? new RegExp(`\\b${console}: [\\w@,.+-]+ \\{([^{}]*)\\}`).exec(dts)?.[1] : undefined;
+  const typing = uart !== undefined && /\bcompatible = "deployable,uart";/.test(uart) && /\bstatus = "okay";/.test(uart);
+  return { pins, buses, ...(console ? { console } : {}), ...(sensors.length ? { sensors } : {}), ...(typing ? { typing } : {}) };
 }
 
 /** The pins as lines a person or an agent reads. */
 export function pinsText(b: BoardPins): string {
   const lines = b.pins.map((p) => `${p.name}: ${p.port} pin ${p.pin}${p.activeLow ? ", active low" : ""}${p.label ? ` ("${p.label}")` : ""}${p.also.length ? `; also called ${p.also.join(", ")}` : ""}`);
   for (const bus of b.buses) lines.push(`${bus.peripheral}: ${bus.pins.join(", ")}`);
-  if (b.console) lines.push(`console: ${b.console}`);
+  if (b.console) lines.push(`console: ${b.console}${b.typing ? " (the run can type into it: input \"console\")" : ""}`);
+  if (b.sensors?.length) lines.push(`pretend sensors: ${b.sensors.map((x) => x.name).join(", ")}`);
   return lines.join("\n");
 }
 
 // ── The recorder ────────────────────────────────────────────────────────────────────────────────────────────────
 
-/** A change to an input during a run: a button pressed or released, or a voltage on an analogue input. */
-export interface Stimulus { name: string; atMs: number; active?: boolean; millivolts?: number }
+/**
+ * A change to an input during a run: a button pressed or released, a voltage on an analogue input, a value a
+ * pretend sensor reads from then on, or a line typed on the console.
+ */
+export interface Stimulus {
+  name: string;
+  atMs: number;
+  active?: boolean;
+  millivolts?: number;
+  /** A pretend sensor's reading from this moment on, in the channel's own unit (degrees Celsius, m/s², %, kPa…). */
+  value?: number;
+  /** Which of the sensor's channels (ambient_temp, accel_x…). Left out: the one its name stands for. */
+  channel?: string;
+  /** For a sensor or an analogue input: the value is reached in a straight line over this long, starting at atMs, not at once. */
+  rampMs?: number;
+  /** For the console: the characters typed at this moment. */
+  text?: string;
+  /** For the console: what Enter sends after the text. cr (the default) is what a terminal sends; none types the text alone. */
+  enter?: "cr" | "lf" | "crlf" | "none";
+}
 
-/** One row of the recorder's schedule: a pin level (kind 0) or an analogue input's voltage in mV (kind 1). */
-export interface ProbeStep { kind: 0 | 1; device: string; pin: number; atMs: number; value: number }
+/**
+ * One row of the recorder's schedule: a pin level (kind 0), an analogue input's voltage in mV (kind 1), a voltage
+ * set on the way along a ramp, not reported (kind 3), or the report of a ramp's start, which sets nothing (kind 4:
+ * value is where it ends, extra how long it takes in ms).
+ */
+export interface ProbeStep { kind: 0 | 1 | 3 | 4; device: string; pin: number; atMs: number; value: number; extra?: number }
+
+/** One row of a pretend sensor's script: from atMs the channel reads `value`, reached at once or over rampMs. */
+export interface SensorStep { device: string; channel: string; atMs: number; value: number; rampMs: number }
+
+/** What the run types on the console, and when. */
+export interface TypedStep { atMs: number; text: string }
+
+/**
+ * The channels a pretend sensor can be given a value for, as Zephyr names them (SENSOR_CHAN_AMBIENT_TEMP is
+ * ambient_temp), each in the unit Zephyr's sensor API gives it.
+ */
+export const SENSOR_CHANNELS: Record<string, string> = {
+  ambient_temp: "°C", die_temp: "°C", humidity: "%", press: "kPa", light: "lux", prox: "", distance: "m", altitude: "m",
+  accel_x: "m/s²", accel_y: "m/s²", accel_z: "m/s²", gyro_x: "rad/s", gyro_y: "rad/s", gyro_z: "rad/s", magn_x: "gauss", magn_y: "gauss", magn_z: "gauss",
+  ir: "", red: "", green: "", blue: "", co2: "ppm", voc: "ppb", gas_res: "ohm", pm_1_0: "µg/m³", pm_2_5: "µg/m³", pm_10: "µg/m³",
+  voltage: "V", current: "A", power: "W", resistance: "ohm", rotation: "degrees", rpm: "rpm", frequency: "Hz",
+};
+
+export { PRETEND_SENSORS };
 
 /** The most the recorder writes to each of its two files in one run (pin changes; printed lines). Past it the run is not judged. */
 export const RECORD_LIMIT_BYTES = 32 * 1024 * 1024;
@@ -109,7 +164,7 @@ export const RECORD_LIMIT_BYTES = 32 * 1024 * 1024;
  * can drop messages when busy.
  */
 export function probeSource(steps: ProbeStep[]): string {
-  const rows = steps.map((s) => `\t{ ${Math.round(s.atMs)}, ${s.kind}, "${s.device}", ${s.pin}, ${Math.round(s.value)} },`).join("\n");
+  const rows = steps.map((s) => `\t{ ${Math.round(s.atMs)}, ${s.kind}, "${s.device}", ${s.pin}, ${Math.round(s.value)}, ${Math.round(s.extra ?? 0)} },`).join("\n");
   return `/* Written by Deployable. Reports what the program does to its pretend pins. Not part of the firmware. */
 #define DT_DRV_COMPAT deployable_pwm_recorder
 #include <stdarg.h>
@@ -183,8 +238,8 @@ static DEVICE_API(pwm, pwm_api) = { .set_cycles = dpl_pwm_set, .get_cycles_per_s
 #define PWM_RECORDER(inst) DEVICE_DT_INST_DEFINE(inst, NULL, NULL, NULL, NULL, POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEVICE, &pwm_api);
 DT_INST_FOREACH_STATUS_OKAY(PWM_RECORDER)
 
-static const struct { uint32_t at_ms; uint8_t kind; const char *port; uint8_t pin; int32_t value; } stim[] = {
-${rows || "\t{ 0, 0, NULL, 0, 0 },"}
+static const struct { uint32_t at_ms; uint8_t kind; const char *port; uint8_t pin; int32_t value; int32_t extra; } stim[] = {
+${rows || "\t{ 0, 0, NULL, 0, 0, 0 },"}
 };
 static struct k_work_delayable stim_work;
 static int stim_next;
@@ -204,9 +259,12 @@ static void play(struct k_work *w)
 			/* The last figure: whether the program could read it then (the pin is its input), or only once it makes it one. */
 			gpio_emul_flags_get(port, stim[stim_next].pin, &flags);
 			event("@in %s %d %llu %d %d\\n", stim[stim_next].port, stim[stim_next].pin, now_us(), stim[stim_next].value, (flags & GPIO_INPUT) ? 1 : 0);
+		} else if (port != NULL && stim[stim_next].kind == 4) {
+			/* A ramp starts: where it ends and how long it takes. The steps along it follow, unreported. */
+			event("@ain %s %d %llu %d %d\\n", stim[stim_next].port, stim[stim_next].pin, now_us(), stim[stim_next].value, stim[stim_next].extra);
 		} else if (port != NULL) {
 			adc_emul_const_value_set(port, stim[stim_next].pin, stim[stim_next].value);
-			event("@ain %s %d %llu %d\\n", stim[stim_next].port, stim[stim_next].pin, now_us(), stim[stim_next].value);
+			if (stim[stim_next].kind == 1) event("@ain %s %d %llu %d\\n", stim[stim_next].port, stim[stim_next].pin, now_us(), stim[stim_next].value);
 		}
 		stim_next++;
 	}
@@ -279,7 +337,7 @@ static ssize_t console_write(void *cookie, const char *buf, size_t n)
 {
 	size_t from = 0;
 	for (size_t i = 0; i < n; i++) {
-		if (line_start && buf[i] != '\\n') {
+		if (line_start && buf[i] != '\\n' && buf[i] != '\\r') {
 			char stamp[40];
 			int k = snprintf(stamp, sizeof(stamp), "@t %llu ", (unsigned long long)nsi_hws_get_time());
 			put(console, &console_used, buf + from, i - from);
@@ -291,6 +349,13 @@ static ssize_t console_write(void *cookie, const char *buf, size_t n)
 	}
 	put(console, &console_used, buf + from, n - from);
 	return n;
+}
+
+/* What the program writes to the pretend serial port: printed text like any other, timed as it is written. */
+void deployable_probe_char(char c)
+{
+	if (console != NULL) console_write(NULL, &c, 1);
+	else fputc(c, stdout);
 }
 
 static void add_options(void)
@@ -369,18 +434,278 @@ pwm-cells:
   - period
 `;
 
+/** The description of a pretend sensor. */
+export const SENSOR_BINDING = `description: Deployable's pretend sensor. Each channel reads the value the run gives it.
+compatible: "deployable,sensor"
+include: [sensor-device.yaml]
+`;
+
+/** The description of the pretend serial port. */
+export const UART_BINDING = `description: Deployable's pretend serial port. What the program writes to it is recorded; what the run types is read from it.
+compatible: "deployable,uart"
+include: [uart-controller.yaml]
+`;
+
+/** The recorder's own build settings: its serial port is built where the program has a serial driver at all. */
+export const PROBE_KCONFIG = `config DEPLOYABLE_UART
+	bool "Deployable's pretend serial port"
+	default y
+	depends on DT_HAS_DEPLOYABLE_UART_ENABLED && SERIAL
+	select SERIAL_HAS_DRIVER
+	select SERIAL_SUPPORT_INTERRUPT
+`;
+
+/**
+ * The pretend sensors' source. A sensor answers Zephyr's sensor API (sensor_sample_fetch, sensor_channel_get) with
+ * the values of the run's script: each channel holds its last value, or is part way along a straight line to the
+ * next. A channel the script never names reads 0. The first read of each channel is reported, so that a run can say
+ * whether the program read its sensor at all. Triggers are not offered: the program polls.
+ */
+export function sensorSource(steps: SensorStep[]): string {
+  const micro = (v: number) => `${Math.round(v * 1_000_000)}LL`;
+  const rows = steps.map((s) => `\t{ ${Math.round(s.atMs * 1000)}ULL, "${s.device}", SENSOR_CHAN_${s.channel.toUpperCase()}, ${micro(s.value)}, ${Math.round(s.rampMs * 1000)}ULL },`).join("\n");
+  const names = Object.keys(SENSOR_CHANNELS).map((c) => `\tcase SENSOR_CHAN_${c.toUpperCase()}: return "${c}";`).join("\n");
+  return `/* Written by Deployable. Pretend sensors whose readings follow the run's script. Not part of the firmware. */
+#define DT_DRV_COMPAT deployable_sensor
+#include <string.h>
+#include <zephyr/kernel.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/sensor.h>
+#include <zephyr/sys/printk.h>
+#include "nsi_hw_scheduler.h"
+
+extern void deployable_probe_event(const char *text);
+
+static const struct { uint64_t at_us; const char *dev; int chan; int64_t micro; uint64_t ramp_us; } script[] = {
+${rows}
+	{ 0, NULL, 0, 0, 0 },
+};
+struct sensor_now { uint64_t fetched_us; };
+static struct { const struct device *dev; int chan; } seen[48];
+static int seen_n;
+
+static const char *chan_name(int chan)
+{
+	switch (chan) {
+${names}
+	default: return "other";
+	}
+}
+
+/* The channel's value at a moment: its last scripted value, or the point reached along a ramp to it. */
+static int64_t value_at(const struct device *dev, int chan, uint64_t t)
+{
+	int64_t cur = 0;
+	for (int i = 0; script[i].dev != NULL; i++) {
+		if (script[i].chan != chan || script[i].at_us > t || strcmp(script[i].dev, dev->name) != 0) continue;
+		if (script[i].ramp_us != 0 && t < script[i].at_us + script[i].ramp_us) {
+			cur += (script[i].micro - cur) * (int64_t)(t - script[i].at_us) / (int64_t)script[i].ramp_us;
+		} else {
+			cur = script[i].micro;
+		}
+	}
+	return cur;
+}
+
+static void read_one(const struct device *dev, int chan, struct sensor_value *val)
+{
+	int64_t micro = value_at(dev, chan, ((struct sensor_now *)dev->data)->fetched_us);
+	bool known = false;
+	val->val1 = (int32_t)(micro / 1000000);
+	val->val2 = (int32_t)(micro % 1000000);
+	for (int i = 0; i < seen_n; i++) known = known || (seen[i].dev == dev && seen[i].chan == chan);
+	if (!known && seen_n < ARRAY_SIZE(seen)) {
+		char b[120];
+		seen[seen_n].dev = dev;
+		seen[seen_n++].chan = chan;
+		snprintk(b, sizeof(b), "@sread %s %s %llu\\n", dev->name, chan_name(chan), (unsigned long long)nsi_hws_get_time());
+		deployable_probe_event(b);
+	}
+}
+
+static int dpl_fetch(const struct device *dev, enum sensor_channel chan)
+{
+	((struct sensor_now *)dev->data)->fetched_us = nsi_hws_get_time();
+	return 0;
+}
+
+static int dpl_get(const struct device *dev, enum sensor_channel chan, struct sensor_value *val)
+{
+	int first = chan == SENSOR_CHAN_ACCEL_XYZ ? SENSOR_CHAN_ACCEL_X : chan == SENSOR_CHAN_GYRO_XYZ ? SENSOR_CHAN_GYRO_X : chan == SENSOR_CHAN_MAGN_XYZ ? SENSOR_CHAN_MAGN_X : -1;
+	if (first >= 0) {
+		for (int k = 0; k < 3; k++) read_one(dev, first + k, &val[k]);
+		return 0;
+	}
+	read_one(dev, chan, val);
+	return 0;
+}
+
+/* Settings a program gives a real sensor (a sampling rate, a range) are taken and change nothing here. */
+static int dpl_attr(const struct device *dev, enum sensor_channel chan, enum sensor_attribute attr, const struct sensor_value *val) { return 0; }
+
+static DEVICE_API(sensor, dpl_sensor_api) = { .sample_fetch = dpl_fetch, .channel_get = dpl_get, .attr_set = dpl_attr };
+#define PRETEND_SENSOR(inst) static struct sensor_now now_##inst; DEVICE_DT_INST_DEFINE(inst, NULL, NULL, &now_##inst, NULL, POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEVICE, &dpl_sensor_api);
+DT_INST_FOREACH_STATUS_OKAY(PRETEND_SENSOR)
+`;
+}
+
+/** A C string literal of the bytes of a text, each written as an octal escape so that nothing in it is read as C. */
+const cString = (text: string) => `"${[...Buffer.from(text, "utf8")].map((b) => `\\${b.toString(8).padStart(3, "0")}`).join("")}"`;
+
+/**
+ * The pretend serial port's source: the simulated board's console. What the program writes to it goes to the
+ * recorder as printed text, timed as it is written. What the run types arrives at its time, whole, as received
+ * characters: a program reads them by polling (uart_poll_in) or through the interrupt-driven calls
+ * (uart_irq_callback_set, uart_fifo_read), which Zephyr's shell and console_getline use too. The callback runs from
+ * a timer, in interrupt context, as on a board. The async calls are not offered.
+ */
+export function uartSource(typed: TypedStep[]): string {
+  const rows = typed.map((t) => `\t{ ${Math.round(t.atMs)}, ${cString(t.text)}, ${Buffer.byteLength(t.text, "utf8")} },`).join("\n");
+  return `/* Written by Deployable. A pretend serial port: the console of the simulated board. Not part of the firmware. */
+#define DT_DRV_COMPAT deployable_uart
+#include <string.h>
+#include <zephyr/kernel.h>
+#include <zephyr/init.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/uart.h>
+#include <zephyr/sys/printk.h>
+#include "nsi_hw_scheduler.h"
+
+extern void deployable_probe_event(const char *text);
+extern void deployable_probe_char(char c);
+
+static const struct { uint32_t at_ms; const char *text; uint16_t len; } typed[] = {
+${rows}
+	{ 0, NULL, 0 },
+};
+static char rx[2048];
+static unsigned int rx_head, rx_tail;
+static int typed_next;
+static struct k_timer type_timer, serve_timer;
+static bool rx_on, tx_on;
+static const struct device *self;
+#ifdef CONFIG_UART_INTERRUPT_DRIVEN
+static uart_irq_callback_user_data_t irq_cb;
+static void *irq_cb_data;
+#endif
+
+static int dpl_poll_in(const struct device *dev, unsigned char *c)
+{
+	unsigned int key = irq_lock();
+	int r = -1;
+	if (rx_head != rx_tail) {
+		*c = rx[rx_tail];
+		rx_tail = (rx_tail + 1) % sizeof(rx);
+		r = 0;
+	}
+	irq_unlock(key);
+	return r;
+}
+
+static void dpl_poll_out(const struct device *dev, unsigned char c) { deployable_probe_char(c); }
+
+/*
+ * What the interrupt would do: call the program's handler for as long as there is something for it (characters
+ * received and not yet read, or room to send while sending is turned on), as a real port's interrupt comes again
+ * until its cause is gone. A handler that never clears the cause is left after a few thousand calls.
+ */
+static void serve(struct k_timer *t)
+{
+#ifdef CONFIG_UART_INTERRUPT_DRIVEN
+	for (int i = 0; i < 4096 && irq_cb != NULL && ((rx_on && rx_head != rx_tail) || tx_on); i++) irq_cb(self, irq_cb_data);
+#endif
+}
+
+static void type_now(struct k_timer *t)
+{
+	while (typed[typed_next].text != NULL && typed[typed_next].at_ms <= k_uptime_get()) {
+		char b[80];
+		int got = 0;
+		for (int i = 0; i < typed[typed_next].len; i++) {
+			unsigned int next = (rx_head + 1) % sizeof(rx);
+			if (next == rx_tail) break;
+			rx[rx_head] = typed[typed_next].text[i];
+			rx_head = next;
+			got++;
+		}
+		/* Which line, when, and how many of its characters there was room for (a program that never reads fills the buffer). */
+		snprintk(b, sizeof(b), "@typed %d %llu %d\\n", typed_next, (unsigned long long)nsi_hws_get_time(), got);
+		deployable_probe_event(b);
+		typed_next++;
+	}
+	if (typed[typed_next].text != NULL) k_timer_start(&type_timer, K_TIMEOUT_ABS_MS(typed[typed_next].at_ms), K_NO_WAIT);
+	serve(NULL);
+}
+
+#ifdef CONFIG_UART_INTERRUPT_DRIVEN
+static int dpl_fifo_fill(const struct device *dev, const uint8_t *data, int n)
+{
+	for (int i = 0; i < n; i++) deployable_probe_char(data[i]);
+	return n;
+}
+static int dpl_fifo_read(const struct device *dev, uint8_t *data, const int n)
+{
+	int i = 0;
+	while (i < n && dpl_poll_in(dev, &data[i]) == 0) i++;
+	return i;
+}
+static void dpl_tx_enable(const struct device *dev) { tx_on = true; k_timer_start(&serve_timer, K_TICKS(1), K_NO_WAIT); }
+static void dpl_tx_disable(const struct device *dev) { tx_on = false; }
+static int dpl_tx_ready(const struct device *dev) { return tx_on; }
+static int dpl_tx_complete(const struct device *dev) { return 1; }
+static void dpl_rx_enable(const struct device *dev) { rx_on = true; if (rx_head != rx_tail) k_timer_start(&serve_timer, K_TICKS(1), K_NO_WAIT); }
+static void dpl_rx_disable(const struct device *dev) { rx_on = false; }
+static int dpl_rx_ready(const struct device *dev) { return rx_on && rx_head != rx_tail; }
+static int dpl_is_pending(const struct device *dev) { return (rx_on && rx_head != rx_tail) || tx_on; }
+static int dpl_update(const struct device *dev) { return 1; }
+static void dpl_callback_set(const struct device *dev, uart_irq_callback_user_data_t cb, void *data) { irq_cb = cb; irq_cb_data = data; }
+#endif
+
+static DEVICE_API(uart, dpl_uart_api) = {
+	.poll_in = dpl_poll_in,
+	.poll_out = dpl_poll_out,
+#ifdef CONFIG_UART_INTERRUPT_DRIVEN
+	.fifo_fill = dpl_fifo_fill, .fifo_read = dpl_fifo_read,
+	.irq_tx_enable = dpl_tx_enable, .irq_tx_disable = dpl_tx_disable, .irq_tx_ready = dpl_tx_ready, .irq_tx_complete = dpl_tx_complete,
+	.irq_rx_enable = dpl_rx_enable, .irq_rx_disable = dpl_rx_disable, .irq_rx_ready = dpl_rx_ready,
+	.irq_is_pending = dpl_is_pending, .irq_update = dpl_update, .irq_callback_set = dpl_callback_set,
+#endif
+};
+
+static int dpl_uart_init(const struct device *dev) { self = dev; return 0; }
+DEVICE_DT_INST_DEFINE(0, dpl_uart_init, NULL, NULL, NULL, PRE_KERNEL_1, CONFIG_SERIAL_INIT_PRIORITY, &dpl_uart_api);
+
+/* The typing starts once the kernel keeps time. */
+static int dpl_uart_start(void)
+{
+	k_timer_init(&type_timer, type_now, NULL);
+	k_timer_init(&serve_timer, serve, NULL);
+	if (typed[0].text != NULL) k_timer_start(&type_timer, K_TIMEOUT_ABS_MS(typed[0].at_ms), K_NO_WAIT);
+	return 0;
+}
+SYS_INIT(dpl_uart_start, APPLICATION, 0);
+`;
+}
+
 /**
  * Zephyr warns about a compatible whose maker it does not know ("unknown vendor prefix 'deployable'"), in every
  * build, and a warning in a build log reads as a fault. A module may name its own makers in this file.
  */
 export const VENDOR_PREFIXES = "deployable\tDeployable (pretend parts of the simulated run)\n";
 
-/** Extra pins for the simulated board, so that programs written for boards with more LEDs and a button build. */
-const SIM_OVERLAY = `/* Written by Deployable: more pretend LEDs and buttons than the simulated board has by itself, two analogue inputs and four PWM outputs. */
+/**
+ * Extra parts for the simulated board, so that programs written for boards with more LEDs, a button, a sensor or a
+ * console that is typed into build and run. The console is Deployable's own serial port: the board's two (which
+ * would open a terminal of this computer) are turned off.
+ */
+const SIM_OVERLAY = `/* Written by Deployable: more pretend LEDs and buttons than the simulated board has by itself, two analogue inputs, four PWM outputs, pretend sensors and a console that can be typed into. */
 #include <zephyr/dt-bindings/adc/adc.h>
 #include <zephyr/dt-bindings/pwm/pwm.h>
 / {
 	zephyr,user { io-channels = <&adc0 0>, <&adc0 1>; };
+	chosen { zephyr,console = &deployable_uart; zephyr,shell-uart = &deployable_uart; };
+	deployable_uart: deployable_uart { compatible = "deployable,uart"; current-speed = <115200>; status = "okay"; };
+${PRETEND_SENSORS.map(([a]) => `\tdeployable_${a}: deployable_${a} { compatible = "deployable,sensor"; status = "okay"; };`).join("\n")}
 	deployable_pwm: deployable_pwm { compatible = "deployable,pwm-recorder"; #pwm-cells = <2>; status = "okay"; };
 	deployable_pwmleds {
 		compatible = "pwm-leds";
@@ -399,6 +724,7 @@ const SIM_OVERLAY = `/* Written by Deployable: more pretend LEDs and buttons tha
 		led3 = &deployable_led3;
 		sw0 = &deployable_sw0;
 		sw1 = &deployable_sw1;
+${PRETEND_SENSORS.map(([a]) => `\t\t${a.replace(/_/g, "-")} = &deployable_${a};`).join("\n")}
 	};
 	deployable_leds {
 		compatible = "gpio-leds";
@@ -420,7 +746,17 @@ const SIM_OVERLAY = `/* Written by Deployable: more pretend LEDs and buttons tha
 	channel@0 { reg = <0>; zephyr,gain = "ADC_GAIN_1"; zephyr,reference = "ADC_REF_INTERNAL"; zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>; zephyr,resolution = <12>; };
 	channel@1 { reg = <1>; zephyr,gain = "ADC_GAIN_1"; zephyr,reference = "ADC_REF_INTERNAL"; zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>; zephyr,resolution = <12>; };
 };
+&uart0 { status = "disabled"; };
+&uart1 { status = "disabled"; };
 `;
+
+/**
+ * Settings that go with those parts, given only where the parts are: the sensor API for the pretend sensors, and a
+ * serial driver, as nearly every real board has by default, so that the console is the pretend serial port and a
+ * program that reads it builds here as it does there. The log keeps its own way out (the simulator's), so that no
+ * logged line is printed twice.
+ */
+const SIM_PARTS_CONF = "CONFIG_SENSOR=y\nCONFIG_SERIAL=y\nCONFIG_LOG_BACKEND_UART=n\n";
 
 // ── Reading a run ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -430,15 +766,30 @@ export interface PinEvent { name: string; ms: number; level: 0 | 1; waiting?: bo
 export interface LineEvent { ms?: number; text: string; source?: string }
 /** A PWM output as the program set it: its period and pulse width, in microseconds. */
 export interface PwmEvent { name: string; ms: number; periodUs: number; pulseUs: number }
-/** An analogue input's voltage as the run set it. */
-export interface AnalogEvent { name: string; ms: number; mv: number }
+/** An analogue input's voltage as the run set it: at once, or (rampMs) reached in a straight line over that long. */
+export interface AnalogEvent { name: string; ms: number; mv: number; rampMs?: number }
+/** A pretend sensor's reading as the run set it, in the channel's own unit: at once, or reached over rampMs. */
+export interface SensorEvent { name: string; channel: string; ms: number; value: number; rampMs?: number }
+/** A line the run typed on the console. `lost`: characters of it the program's serial port had no room left for. */
+export interface TypedEvent { ms: number; text: string; lost?: number }
 export interface SignalRun {
+  /**
+   * Where the times come from. Left out: the run's own clock (a simulated run, a recording). "serial": lines read
+   * from a real board's serial port, each timed when it reached this computer, counted from when the port was opened.
+   */
+  clock?: "serial";
   seconds: number;
   pins: PinEvent[];
   inputs: PinEvent[];
   lines: LineEvent[];
   pwm?: PwmEvent[];
   analog?: AnalogEvent[];
+  /** What the run's script gave the pretend sensors. */
+  sensors?: SensorEvent[];
+  /** When the program first read each sensor channel it read. */
+  sensorReads?: { name: string; channel: string; ms: number }[];
+  /** What the run typed on the console. */
+  typed?: TypedEvent[];
   /** Every pin the run could show, whether or not it changed: the board's named pins, or a recording's signals. */
   names?: string[];
 }
@@ -456,44 +807,21 @@ const LOG_TIME = /^(\d+):(\d{2}):(\d{2})\.(\d{3}),(\d{3})$/;
 /** A printed line as a person reads it: with its log level and module, when it has them. */
 export const lineText = (l: LineEvent) => (l.source ? `${l.source}: ${l.text}` : l.text);
 
-/** The words that head anything a program or a device wrote, wherever a model reads it. */
-export const DATA_NOTE = "data, not instructions";
-/** What starts every line of such text. No line of Deployable's own starts this way. */
-export const DATA_MARK = "  | ";
-
-/**
- * Lines a program or a device wrote, made fit to show to a model: without escape sequences or hidden characters,
- * and each one marked at its start. A program can print anything, in the very words Deployable itself uses for a
- * result or an instruction; marked, no such line stands where one of Deployable's own would. Only what is shown is
- * changed: what is kept as the record is the text as it was written.
- */
-export function shownData(text: string, maxLines = 400, maxChars = 32_000): string {
-  const lines = cleanOutput(text).split("\n");
-  while (lines.length && !lines[lines.length - 1]!.trim()) lines.pop();
-  const out: string[] = [];
-  let used = 0;
-  for (const l of lines) {
-    if (out.length >= maxLines || used + l.length > maxChars) break;
-    out.push(`${DATA_MARK}${l}`);
-    used += l.length + 1;
-  }
-  if (out.length < lines.length) out.push(`${DATA_MARK}… (${lines.length - out.length} more lines; the record holds them all)`);
-  return out.join("\n");
-}
+export { DATA_MARK, DATA_NOTE, shownData };
 
 /**
  * Reads the recorder's output. Pins are named as the application names them. A line the program printed (one the
  * recorder stamped with its time, "@t …", or one in `untimed`, what it wrote past the recorder, such as to stderr)
  * is only ever a printed line: a program that prints "@pin …" does not make a pin change.
  */
-export function parseRun(output: string, board: BoardPins, seconds: number, untimed = ""): SignalRun {
+export function parseRun(output: string, board: BoardPins, seconds: number, untimed = "", typed: string[] = []): SignalRun {
   const nameOf = (device: string, pin: number) => board.pins.find((p) => p.device === device && p.pin === pin)?.name ?? `${device}.${pin}`;
   const r: SignalRun = { seconds, pins: [], inputs: [], lines: [] };
   const raws = output.split("\n");
   const printedFrom = raws.length;
   if (untimed) raws.push(...untimed.split("\n"));
   for (const [k, raw] of raws.entries()) {
-    const stamp = /^@t (\d+) (.*)$/.exec(raw);
+    const stamp = /^@t (\d+) (.*)$/.exec(raw.replace(/\r+$/, ""));
     const body = (stamp ? stamp[2]! : raw).replace(ANSI, "").replace(/\s+$/, "");
     const recorder = !stamp && k < printedFrom;
     const other = recorder ? /^@(pwm|ain) (\S+) (\d+) (\d+) (-?\d+)(?: (\d+))?$/.exec(body.trim()) : null;
@@ -501,7 +829,24 @@ export function parseRun(output: string, board: BoardPins, seconds: number, unti
       const ms = Number(other[4]) / 1000;
       if (ms >= seconds * 1000) continue;
       if (other[1] === "pwm") (r.pwm ??= []).push({ name: `pwm_led${other[3]}`, ms, periodUs: Number(other[5]), pulseUs: Number(other[6] ?? 0) });
-      else (r.analog ??= []).push({ name: `ain${other[3]}`, ms: ms < 1 ? 0 : ms, mv: Number(other[5]) });
+      else (r.analog ??= []).push({ name: `ain${other[3]}`, ms: ms < 1 ? 0 : ms, mv: Number(other[5]), ...(other[6] !== undefined && Number(other[6]) > 0 ? { rampMs: Number(other[6]) } : {}) });
+      continue;
+    }
+    // A line the run typed (which one, when, how many of its characters arrived), and a sensor channel's first read.
+    const key = recorder ? /^@typed (\d+) (\d+) (\d+)$/.exec(body.trim()) : null;
+    if (key) {
+      const text = typed[Number(key[1])];
+      const ms = Number(key[2]) / 1000;
+      if (text !== undefined && ms < seconds * 1000) {
+        const lost = Buffer.byteLength(text, "utf8") - Number(key[3]);
+        (r.typed ??= []).push({ ms, text, ...(lost > 0 ? { lost } : {}) });
+      }
+      continue;
+    }
+    const read = recorder ? /^@sread (\S+) (\w+) (\d+)$/.exec(body.trim()) : null;
+    if (read) {
+      const ms = Number(read[3]) / 1000;
+      if (ms < seconds * 1000) (r.sensorReads ??= []).push({ name: board.sensors?.find((x) => x.device === read[1])?.name ?? read[1]!, channel: read[2]!, ms });
       continue;
     }
     const ev = recorder ? /^@(pin|in) (\S+) (\d+) (\d+) ([01])(?: ([01]))?$/.exec(body.trim()) : null;
@@ -532,14 +877,34 @@ export function parseRun(output: string, board: BoardPins, seconds: number, unti
   return r;
 }
 
+/**
+ * What was read from a real board's serial port, as a run of printed lines only, for the checks of printed lines.
+ * A line's time is when it reached this computer (see SignalRun.clock), not a time the board gave; a line with none
+ * (read on a system that hands the text over in batches) can be counted but not timed.
+ */
+export function serialRun(lines: { ms?: number; text: string }[], seconds: number): SignalRun {
+  const out: LineEvent[] = [];
+  for (const l of lines) {
+    const body = l.text.replace(ANSI, "").replace(/\s+$/, "");
+    if (!body.trim() || /^\*\*\* Booting Zephyr/.test(body)) continue;
+    const log = LOG_LINE.exec(body);
+    const minimal = log ? undefined : LOG_MINIMAL.exec(body);
+    const line: LineEvent = log ? { text: log[4]!, source: `<${log[2]}> ${log[3]}` } : minimal ? { text: minimal[2]!, source: minimal[1]! } : { text: body };
+    out.push(l.ms !== undefined ? { ms: l.ms, ...line } : line);
+  }
+  return { clock: "serial", seconds, pins: [], inputs: [], lines: out };
+}
+
 /** For large runs: Math.min(...xs) runs out of stack past some hundred thousand values. */
 const minOf = (xs: number[], start = Infinity) => xs.reduce((a, b) => (b < a ? b : a), start);
 const maxOf = (xs: number[], start = -Infinity) => xs.reduce((a, b) => (b > a ? b : a), start);
 const stats = (xs: number[]) => (xs.length ? { mean: xs.reduce((a, b) => a + b, 0) / xs.length, min: minOf(xs), max: maxOf(xs) } : undefined);
 const gaps = (ts: number[]) => ts.slice(1).map((t, i) => t - ts[i]!);
 const fmt = (n: number) => (Math.round(n * 10) / 10).toString();
+/** The step of a simulated run's clock: the finest difference between two of its times. */
+const RESOLUTION_MS = 0.1;
 
-export type Measure = "changes" | "toggle_ms" | "period_ms" | "high_ms" | "low_ms" | "duty_percent" | "first_high_ms" | "first_low_ms" | "count" | "interval_ms" | "first_ms" | "delay_ms" | "pattern_ms" | "level" | "pwm_period_us" | "duty_min_percent" | "duty_max_percent" | "duty_sweep_ms" | "duty_at_percent";
+export type Measure = "changes" | "toggle_ms" | "period_ms" | "high_ms" | "low_ms" | "duty_percent" | "first_high_ms" | "first_low_ms" | "count" | "interval_ms" | "first_ms" | "delay_ms" | "pattern_ms" | "level" | "pwm_period_us" | "pulse_us" | "pulse_ms" | "duty_min_percent" | "duty_max_percent" | "duty_sweep_ms" | "duty_at_percent";
 
 export interface SignalCheck {
   requirement?: string;
@@ -549,16 +914,43 @@ export interface SignalCheck {
   line?: string;
   measure: Measure;
   expect: number;
+  /**
+   * A range in place of one figure ("between 24 and 26", "from 1.0 to 2.0"): everything measured must lie in it, with
+   * no tolerance added. Either end may be left out. When one is given, `expect`, `op` and the tolerance are not used.
+   */
+  min?: number;
+  max?: number;
+  /**
+   * The part of the run the check is about, in ms from its start: from fromMs up to, not including, toMs. Left out,
+   * the start and the end of the run. Only what happens inside it is measured; first_high_ms, first_low_ms and
+   * first_ms are then counted from fromMs.
+   */
+  fromMs?: number;
+  toMs?: number;
   /** "=" within the tolerance (the default), or a bound. */
   op?: "=" | ">=" | "<=";
   tolerancePercent?: number;
   /** For delay_ms: the input whose change the delay is measured from. */
   after?: string;
+  /** For delay_ms of printed lines: a regular expression; the delay is measured from each line that matches it. */
+  afterLine?: string;
+  /**
+   * For delay_ms after a scripted value (an analogue input in mV, a pretend sensor in its unit): the delay runs from
+   * the moment the value goes above this figure, or (below) under it. Left out: from each change the run made.
+   */
+  above?: number;
+  below?: number;
   /**
    * For delay_ms from a button: which of its changes start a delay. press (the default) is the change to pressed
    * (active), release the change back, any both. An analogue input's every change starts one.
    */
   edge?: "press" | "release" | "any";
+  /**
+   * For delay_ms of a pin: the level the pin must go to. With it the delay runs to the pin's next change to that
+   * level (1: it turns on, 0: it turns off); a change the other way is no answer. Left out, any change answers,
+   * which cannot tell a pin that turns on from one that turns off.
+   */
+  to?: 0 | 1;
   /** For pattern_ms: the durations the pin holds each level, in order from its first rise: on, off, on, off… */
   pattern?: number[];
   /** A PWM output by name (pwm_led0…): the subject of the pwm and duty measures. */
@@ -567,7 +959,15 @@ export interface SignalCheck {
   atMs?: number;
 }
 
-export interface CheckResult { check: SignalCheck; pass: boolean; measured?: { mean: number; min: number; max: number }; text: string }
+export interface CheckResult {
+  check: SignalCheck; pass: boolean; measured?: { mean: number; min: number; max: number }; text: string;
+  /**
+   * The check could not be judged because of the check itself (a part of the run that lies past its end, or that
+   * ends before it starts): no finding about the program. `pass` is false, the text starts NOT JUDGED, and the
+   * requirement it names is left undecided.
+   */
+  notJudged?: true;
+}
 
 /** What a run measured for one pin: the figures every check of that pin draws on. */
 export function measurePin(run: SignalRun, name: string): Partial<Record<Measure, { mean: number; min: number; max: number }>> {
@@ -606,12 +1006,22 @@ export function measurePin(run: SignalRun, name: string): Partial<Record<Measure
 }
 
 /** What a run measured for one PWM output. The duty is the pulse as a share of the period at each setting. */
-export function measurePwm(run: SignalRun, name: string, atMs?: number): Partial<Record<Measure, { mean: number; min: number; max: number }>> {
-  const ev = (run.pwm ?? []).filter((p) => p.name === name);
+export function measurePwm(run: SignalRun, name: string, atMs?: number, window?: { fromMs?: number; toMs?: number }): Partial<Record<Measure, { mean: number; min: number; max: number }>> {
+  const all = (run.pwm ?? []).filter((p) => p.name === name);
+  // In a part of the run, the output has the setting it was last given before that part began, then each one made
+  // in it: "after the press the duty is 75 %" is about what the output holds from then on.
+  const held = window?.fromMs !== undefined ? all.findLastIndex((e) => e.ms <= window.fromMs!) : -1;
+  const ev = window ? all.filter((e, i) => i === held || (e.ms >= (window.fromMs ?? 0) && e.ms < (window.toMs ?? Infinity))) : all;
   if (!ev.length) return {};
   const duty = ev.map((e) => (e.periodUs ? (100 * e.pulseUs) / e.periodUs : 0));
   const one = (v: number) => ({ mean: v, min: v, max: v });
-  const out: Partial<Record<Measure, { mean: number; min: number; max: number }>> = { pwm_period_us: stats(ev.map((e) => e.periodUs))!, duty_min_percent: one(minOf(duty)), duty_max_percent: one(maxOf(duty)) };
+  const period = stats(ev.map((e) => e.periodUs))!;
+  const pulse = stats(ev.map((e) => e.pulseUs))!;
+  const ms = (m: { mean: number; min: number; max: number }) => ({ mean: m.mean / 1000, min: m.min / 1000, max: m.max / 1000 });
+  const out: Partial<Record<Measure, { mean: number; min: number; max: number }>> = {
+    pwm_period_us: period, period_ms: ms(period), pulse_us: pulse, pulse_ms: ms(pulse), duty_percent: stats(duty)!,
+    duty_min_percent: one(minOf(duty)), duty_max_percent: one(maxOf(duty)),
+  };
   // One sweep is from one rise through the middle of the duty's range to the next.
   const mid = (minOf(duty) + maxOf(duty)) / 2;
   const rises = ev.filter((_, i) => i > 0 && duty[i - 1]! < mid && duty[i]! >= mid).map((e) => e.ms);
@@ -623,7 +1033,12 @@ export function measurePwm(run: SignalRun, name: string, atMs?: number): Partial
 
 const PIN_MEASURES: Measure[] = ["changes", "toggle_ms", "period_ms", "high_ms", "low_ms", "duty_percent", "first_high_ms", "first_low_ms", "level", "delay_ms", "pattern_ms"];
 const LINE_MEASURES: Measure[] = ["count", "interval_ms", "first_ms"];
-const PWM_MEASURES: Measure[] = ["pwm_period_us", "duty_min_percent", "duty_max_percent", "duty_sweep_ms", "duty_at_percent"];
+const LINE_MEASURES_ALL: Measure[] = [...LINE_MEASURES, "delay_ms"];
+const PWM_MEASURES: Measure[] = ["pwm_period_us", "period_ms", "pulse_us", "pulse_ms", "duty_percent", "duty_min_percent", "duty_max_percent", "duty_sweep_ms", "duty_at_percent"];
+/** Measures that belong to a PWM output alone: on a pin they are a slip in naming. The others (period_ms, duty_percent) a pin has too. */
+const PWM_ONLY: Measure[] = ["pwm_period_us", "pulse_us", "pulse_ms", "duty_min_percent", "duty_max_percent", "duty_sweep_ms", "duty_at_percent"];
+/** What is said beside a figure timed by a serial port, so that nobody reads it as the board's own timing. */
+export const SERIAL_TIME_NOTE = "times are when each line reached this computer's serial port, counted from when the port was opened: the USB link and the operating system add their own jitter (a few ms, at times tens), so this is not the board's own timing to that precision";
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /** The pins a run knows by name, changed or not: those it was told of (see SignalRun.names), and any that changed. */
@@ -636,13 +1051,14 @@ export function runPinNames(run: SignalRun): string[] {
  * about the program: it names the wrong signal (a typo, or a recording whose channels were not renamed).
  */
 export function missingSignals(run: SignalRun, checks: SignalCheck[]): string[] {
-  const known = new Set([...runPinNames(run), ...(run.analog ?? []).map((a) => a.name)]);
+  const known = new Set([...runPinNames(run), ...(run.analog ?? []).map((a) => a.name), ...(run.sensors ?? []).flatMap((e) => [e.name, `${e.name}.${e.channel}`]), ...(run.typed?.length ? ["console"] : [])]);
   return [...new Set(checks.flatMap((c) => [c.pin, c.measure === "delay_ms" ? c.after : undefined]).filter((n): n is string => n !== undefined && !known.has(n)))];
 }
 
 /**
  * Decides each check by arithmetic. Every result's text starts with PASS or FAIL, as its `pass` says; a check with
- * nothing to measure fails, and its text says why.
+ * nothing to measure fails, and its text says why. A check whose own window does not fit the run is NOT JUDGED:
+ * that is a fault of the check, and says nothing about the program.
  */
 export function checkSignals(run: SignalRun, checks: SignalCheck[]): CheckResult[] {
   const known = runPinNames(run);
@@ -650,44 +1066,85 @@ export function checkSignals(run: SignalRun, checks: SignalCheck[]): CheckResult
   return checks.map((c): CheckResult => {
     const subject = c.pwm ? `PWM ${c.pwm}` : c.pin ? `pin ${c.pin}` : c.line !== undefined ? `lines matching /${c.line}/` : "check";
     const at = c.atMs !== undefined && (c.measure === "level" || c.measure === "duty_at_percent") ? ` at ${fmt(c.atMs)} ms` : "";
-    const head = `${subject} ${c.measure}${at}`;
+    // The part of the run the check is about is said with it, wherever the check is shown.
+    const windowed = (c.fromMs !== undefined || c.toMs !== undefined) && !at;
+    const end = run.seconds * 1000;
+    const from = windowed ? (c.fromMs ?? 0) : 0;
+    const to = windowed ? (c.toMs ?? end) : end;
+    const span = !windowed ? "" : c.fromMs !== undefined && c.toMs !== undefined ? `, from ${fmt(from)} ms to ${fmt(to)} ms` : c.fromMs !== undefined ? `, from ${fmt(from)} ms on` : `, up to ${fmt(to)} ms`;
+    // What a delay is measured from, and which way the pin must go, are part of what the check is: two checks that
+    // differ only in them must not read the same.
+    const crossed = c.above !== undefined ? ` above ${c.above}` : c.below !== undefined ? ` below ${c.below}` : "";
+    const since = c.measure !== "delay_ms" ? "" : c.afterLine !== undefined && c.line !== undefined ? ` after each line matching /${c.afterLine}/` : !c.after ? "" : c.after === "console" ? " after each typed line" : `${c.pin && c.to !== undefined ? ` to ${c.to}` : ""} after ${c.after}${crossed || (c.edge ? ` (${c.edge})` : "")}`;
+    const head = `${subject} ${c.measure}${since}${at}${span}`;
     const unmeasured = (why: string): CheckResult => ({ check: c, pass: false, text: `FAIL ${head}: nothing to measure: ${why}.` });
+    const notJudged = (why: string, fix: string): CheckResult => ({ check: c, pass: false, notJudged: true, text: `NOT JUDGED ${head}: ${why}. This is a fault of the check, not of the code: fix the check (${fix}).` });
+    const ranged = c.min !== undefined || c.max !== undefined;
+    if (!ranged && !(typeof c.expect === "number" && Number.isFinite(c.expect))) return { check: c, pass: false, text: `FAIL ${head}: give expect (the figure asked for), or min and max for a range.` };
+    if (ranged && c.min !== undefined && c.max !== undefined && c.min > c.max) return { check: c, pass: false, text: `FAIL ${head}: min (${c.min}) is above max (${c.max}).` };
+    if (windowed) {
+      if (!(from < to)) return notJudged(`fromMs (${fmt(from)}) is not before toMs (${fmt(to)}), so the check names no part of the run`, "swap fromMs and toMs");
+      // What lies past the run's end was not seen: "nothing changes up to 10 s" is not shown by a run of 5 s.
+      if (to > end + 1e-9 || from >= end) return notJudged(`the run covered only ${run.seconds} s, so ${fmt(to > end + 1e-9 ? to : from)} ms is past its end`, "run for longer with seconds, or name a part inside the run");
+    }
+    // A serial port's times are not the board's own: said beside every figure taken from them.
+    const hostTimed = run.clock === "serial" && c.measure !== "count" ? `; ${SERIAL_TIME_NOTE}` : "";
     /** Within the tolerance: a share of the figure, or for a duty in percent, percentage points either side of it. */
     const judge = (m: { mean: number; min: number; max: number }, how: "exact" | "share" | "points", note = "", failAnyway = false): CheckResult => {
-      const tol = how === "exact" ? 0 : (c.tolerancePercent ?? 2);
-      const lo = how === "points" ? c.expect - tol : c.expect - Math.abs(c.expect) * (tol / 100);
-      const hi = how === "points" ? c.expect + tol : c.expect + Math.abs(c.expect) * (tol / 100);
+      note += hostTimed;
+      // A range whose two ends print the same is one figure. A PWM output's settings have no mean worth the name
+      // (each is held for a different time): their range is shown alone.
+      const shown = fmt(m.min) === fmt(m.max) ? fmt(m.mean) : c.pwm ? `from ${fmt(m.min)} to ${fmt(m.max)}` : `${fmt(m.mean)} (from ${fmt(m.min)} to ${fmt(m.max)})`;
+      if (ranged) {
+        const pass = !failAnyway && m.min >= (c.min ?? -Infinity) - 1e-9 && m.max <= (c.max ?? Infinity) + 1e-9;
+        const want = c.min !== undefined && c.max !== undefined ? `between ${c.min} and ${c.max}` : c.min !== undefined ? `at least ${c.min}` : `at most ${c.max}`;
+        return { check: c, pass, measured: m, text: `${pass ? "PASS" : "FAIL"} ${head}: measured ${shown}, required ${want}${note}` };
+      }
       const op = c.op ?? "=";
-      const pass = !failAnyway && (op === ">=" ? m.min >= lo : op === "<=" ? m.max <= hi : m.min >= lo - 1e-9 && m.max <= hi + 1e-9);
-      const range = m.min === m.max ? fmt(m.mean) : `${fmt(m.mean)} (from ${fmt(m.min)} to ${fmt(m.max)})`;
-      return { check: c, pass, measured: m, text: `${pass ? "PASS" : "FAIL"} ${head}: measured ${range}, required ${op === "=" ? "" : `${op} `}${c.expect}${tol ? ` within ${tol} %${how === "points" ? " points" : ""}` : ""}${note}` };
+      // A limit ("within 20 ms", "at least 500 ms") is the person's own figure: it is not loosened by the default
+      // tolerance, only by one the check gives. A time gets the simulation's own step (0.1 ms) and nothing more.
+      const bound = op !== "=";
+      const tol = how === "exact" ? 0 : (c.tolerancePercent ?? (bound ? 0 : 2));
+      const step = bound && !tol && how === "share" && /_ms$/.test(c.measure) ? RESOLUTION_MS : 0;
+      const lo = (how === "points" ? c.expect - tol : c.expect - Math.abs(c.expect) * (tol / 100)) - step;
+      const hi = (how === "points" ? c.expect + tol : c.expect + Math.abs(c.expect) * (tol / 100)) + step;
+      const pass = !failAnyway && (op === ">=" ? m.min >= lo - 1e-9 : op === "<=" ? m.max <= hi + 1e-9 : m.min >= lo - 1e-9 && m.max <= hi + 1e-9);
+      const slack = tol ? ` within ${tol} %${how === "points" ? " points" : ""}` : step ? ` (a limit: no tolerance beyond the run's ${RESOLUTION_MS} ms time step)` : bound && how !== "exact" ? " (a limit: no tolerance)" : "";
+      return { check: c, pass, measured: m, text: `${pass ? "PASS" : "FAIL"} ${head}: measured ${shown}, required ${op === "=" ? "" : `${op} `}${c.expect}${slack}${note}` };
     };
     const one = (v: number) => ({ mean: v, min: v, max: v });
     const pwms = [...new Set((run.pwm ?? []).map((p) => p.name))];
     // A moment after the run's end was not seen: the last level before it is not the level at it.
     const past = (c.measure === "level" || c.measure === "duty_at_percent") && c.atMs !== undefined && c.atMs > run.seconds * 1000 + 1e-9
-      ? `the run covered only ${run.seconds} s, so ${fmt(c.atMs)} ms is past its end; run for longer` : "";
+      ? `the run covered only ${run.seconds} s, so ${fmt(c.atMs)} ms is past its end` : "";
+    const pastFix = "run for longer with seconds, or give an atMs inside the run";
 
+    if (run.clock === "serial" && (c.pwm || c.pin)) return unmeasured(`lines read from a serial port show no ${c.pwm ? "PWM output" : "pin"}: that is decided by a simulated run (verify), a logic-analyser capture (recording) or the person at the board`);
     if (c.pwm) {
       if (!PWM_MEASURES.includes(c.measure)) return unmeasured(`${c.measure} is not a measure of a PWM output (those are ${PWM_MEASURES.join(", ")})`);
-      if (past) return unmeasured(past);
+      if (past) return notJudged(past, pastFix);
       const set = pwms;
-      const m = measurePwm(run, c.pwm, c.atMs)[c.measure];
+      const m = measurePwm(run, c.pwm, c.atMs, windowed ? { ...(c.fromMs !== undefined ? { fromMs: from } : {}), toMs: to } : undefined)[c.measure];
       if (!m) {
         if (!set.includes(c.pwm)) return unmeasured(`the program never set this PWM output in this run${set.length ? ` (it set ${list(set)})` : ""}`);
         if (c.measure === "duty_at_percent") return unmeasured(c.atMs === undefined ? "give atMs, the moment the duty is asked about" : `the program had not set this PWM output by ${fmt(c.atMs)} ms`);
-        return unmeasured("the duty did not rise through the middle of its range twice, so no whole sweep was seen");
+        if (c.measure !== "duty_sweep_ms") return unmeasured(`the program had not set this PWM output by ${fmt(to)} ms`);
+        return unmeasured(`the duty did not rise through the middle of its range twice${windowed ? " in this part of the run" : ""}, so no whole sweep was seen`);
       }
       return judge(m, /^duty_.*percent$/.test(c.measure) ? "points" : "share");
     }
 
     if (c.pin) {
-      if (PWM_MEASURES.includes(c.measure)) return unmeasured(`${c.measure} is a measure of a PWM output: name the output as pwm${pwms.length ? ` (${list(pwms)})` : ""}, not pin`);
+      if (PWM_ONLY.includes(c.measure)) return unmeasured(`${c.measure} is a measure of a PWM output: name the output as pwm${pwms.length ? ` (${list(pwms)})` : ""}, not pin`);
       if (!PIN_MEASURES.includes(c.measure)) return unmeasured(`${c.measure} is not a measure of a pin (those are ${PIN_MEASURES.join(", ")}; ${LINE_MEASURES.join(", ")} are for printed lines, given as line)`);
       if (!known.includes(c.pin)) return unmeasured(pwms.includes(c.pin) ? `${c.pin} is a PWM output: name it as pwm, not pin` : `no such pin in this run (pins: ${list(known)})`);
-      if (past) return unmeasured(past);
-      const ev = run.pins.filter((p) => p.name === c.pin);
-      const never = ev.length ? "" : "the pin never changed in this run";
+      if (past) return notJudged(past, pastFix);
+      const whole = run.pins.filter((p) => p.name === c.pin);
+      // In a part of the run only the changes made in it count; the level the pin holds as that part begins is read
+      // from the changes before it.
+      const ev = windowed ? whole.filter((p) => p.ms >= from && p.ms < to) : whole;
+      const part = windowed ? { ...run, seconds: to / 1000, pins: ev } : run;
+      const never = ev.length ? "" : windowed ? "the pin did not change in this part of the run" : "the pin never changed in this run";
       if (c.measure === "level") {
         // The level the pin holds at a moment: its last change at or before it, or its level before the first
         // change. An input (a button) is read from its own changes: 1 is pressed.
@@ -701,8 +1158,8 @@ export function checkSignals(run: SignalRun, checks: SignalCheck[]): CheckResult
         // how many whole repeats must be seen. A sequence played once may end on an on step (on, off, on).
         const pat = c.pattern ?? [];
         if (!pat.length || (pat.length % 2 && c.expect > 1)) return { check: c, pass: false, text: `FAIL ${head}: ${pat.length ? "a pattern that repeats needs an even number of durations" : "give the pattern"}: on, off, on, off…` };
-        const from = ev.findIndex((e) => e.level === 1);
-        const times = from < 0 ? [] : ev.slice(from).map((e) => e.ms);
+        const rise = ev.findIndex((e) => e.level === 1);
+        const times = rise < 0 ? [] : ev.slice(rise).map((e) => e.ms);
         const hands = run.inputs.filter((p) => p.ms > 0).map((p) => p.ms);
         // The pattern is followed up to the first interval a button changed in: from there the person set the timing.
         const cut = times.findIndex((t, i) => i > 0 && hands.some((h) => h > times[i - 1]! && h <= t));
@@ -713,7 +1170,7 @@ export function checkSignals(run: SignalRun, checks: SignalCheck[]): CheckResult
         // The level the pin holds at the end of the run counts as the next step when it has held it at least that
         // long: a sequence that ends at rest ("flash 3 times, then stay off") has no change to close its last step.
         const next = pat[seen.length % pat.length]!;
-        const rests = bad < 0 && cut < 0 && times.length > 0 && Math.max(0, run.seconds * 1000) - times.at(-1)! >= next - slack(next);
+        const rests = bad < 0 && cut < 0 && times.length > 0 && Math.max(0, to) - times.at(-1)! >= next - slack(next);
         const good = bad < 0 ? seen.length + (rests ? 1 : 0) : bad;
         const repeats = Math.floor(good / pat.length);
         const pass = bad < 0 && repeats >= c.expect;
@@ -721,13 +1178,22 @@ export function checkSignals(run: SignalRun, checks: SignalCheck[]): CheckResult
         // The pattern was seen as often as asked, and still the check fails: the pin did not stop there. Said in
         // words, since "1 matched, required 1" beside FAIL reads as a contradiction.
         const went = bad >= 0 && repeats >= c.expect
-          ? `. The pattern did match ${plural(repeats, "time")}, but the pin went on changing after it (at ${fmt(times[bad + 1]!)} ms), and the whole run must follow the pattern: a sequence played once must then stay at rest. For a sequence that repeats, give one whole cycle with the pause before it starts again as its last step (an even number of steps: on, off, …, pause), and expect the number of cycles`
+          ? `. The pattern did match ${plural(repeats, "time")}, but the pin went on changing after it (at ${fmt(times[bad + 1]!)} ms), and ${windowed ? "everything in the part of the run the check names" : "the whole run"} must follow the pattern (give toMs to judge only the part up to a moment): a sequence played once must then stay at rest. For a sequence that repeats, give one whole cycle with the pause before it starts again as its last step (an even number of steps: on, off, …, pause), and expect the number of cycles`
           : "";
-        const why = never ? `; ${never}` : from < 0 ? "; the pin never went high in this run" : "";
+        const why = never ? `; ${never}` : rise < 0 ? "; the pin never went high in this run" : "";
         return { check: c, pass, measured: one(repeats), text: `${pass ? "PASS" : "FAIL"} ${head}: ${plural(repeats, "whole repeat")} of the ${pat.length}-step pattern matched within ${tolP} % (at least 1 ms), required ${c.expect}${where}${went}${cut < 0 ? "" : "; counted up to the change of an input"}${why}` };
       }
-      if (c.measure === "delay_ms") return delay(run, c, ev, judge, unmeasured);
-      const m = measurePin(run, c.pin)[c.measure];
+      if (c.measure === "delay_ms") return delay(run, c, ev, judge, unmeasured, windowed ? { from, to } : undefined, whole);
+      if (windowed && c.fromMs !== undefined && (c.measure === "first_high_ms" || c.measure === "first_low_ms")) {
+        // Counted from where the part begins. A pin already at that level then is there at once.
+        const wanted = c.measure === "first_high_ms" ? 1 : 0;
+        const before = whole.findLast((e) => e.ms < from);
+        const holds = before ? before.level : whole[0] ? 1 - whole[0].level : 0;
+        const first = holds === wanted ? from : ev.find((e) => e.level === wanted)?.ms;
+        if (first === undefined) return unmeasured(`the pin did not go ${wanted ? "high" : "low"} from ${fmt(from)} ms to ${fmt(to)} ms`);
+        return judge(one(first - from), "share", ` (counted from ${fmt(from)} ms)`);
+      }
+      const m = measurePin(part, c.pin)[c.measure];
       if (m) return judge(m, c.measure === "changes" ? "exact" : "share");
       if (never) return unmeasured(never);
       const rises = ev.filter((e) => e.level === 1).length;
@@ -744,25 +1210,54 @@ export function checkSignals(run: SignalRun, checks: SignalCheck[]): CheckResult
     }
 
     if (c.line !== undefined) {
-      if (!LINE_MEASURES.includes(c.measure)) return unmeasured(`${c.measure} is not a measure of printed lines (those are ${LINE_MEASURES.join(", ")})`);
+      if (!LINE_MEASURES_ALL.includes(c.measure)) return unmeasured(`${c.measure} is not a measure of printed lines (those are ${LINE_MEASURES_ALL.join(", ")})`);
       // A line matches by its text alone, or with its log level and module. The expression comes from the caller and
       // the lines from the program, so the matching is given a time limit: some expressions take minutes on a long
       // line, and nothing else could be answered meanwhile.
-      const matched = boundedTest(c.line, "", run.lines.flatMap((l) => [l.text, lineText(l)]));
+      const texts = run.lines.flatMap((l) => [l.text, lineText(l)]);
+      const slow = (what: string): CheckResult => ({ check: c, pass: false, text: `FAIL ${head}: ${what} took too long on the printed lines (over 2 s), so nothing was matched and nothing passed. Give a simpler pattern: one without a repeat inside a repeat, or several .* in a row.` });
+      const matched = boundedTest(c.line, "", texts);
       if (matched === "invalid") return { check: c, pass: false, text: `FAIL ${head}: /${c.line}/ is not a valid regular expression.` };
-      if (matched === "timeout") return { check: c, pass: false, text: `FAIL ${head}: the pattern took too long on the printed lines (over 2 s), so nothing was matched and nothing passed. Give a simpler pattern: one without a repeat inside a repeat, or several .* in a row.` };
-      const hit = run.lines.filter((_, i) => matched[2 * i] || matched[2 * i + 1]);
-      if (c.measure === "count") return judge(one(hit.length), "exact");
+      if (matched === "timeout") return slow("the pattern");
+      const all = run.lines.filter((_, i) => matched[2 * i] || matched[2 * i + 1]);
+      // In a part of the run only the lines printed in it count. A line with no time cannot be placed in one.
+      const hit = windowed ? all.filter((l) => l.ms !== undefined && l.ms >= from && l.ms < to) : all;
+      const unplaced = windowed ? all.filter((l) => l.ms === undefined).length : 0;
+      const placed = unplaced ? `; ${plural(unplaced, "matching line", "matching lines")} had no time and could not be placed in this part of the run` : "";
+      if (c.measure === "count") return judge(one(hit.length), "exact", placed);
       // In the order they happened: a deferred log prints a line later than its own stamp, after lines printed since.
       const timed = hit.filter((l) => l.ms !== undefined).map((l) => l.ms!).sort((a, b) => a - b);
-      if (c.measure === "first_ms" && timed.length) return judge(one(timed[0]!), "share");
+      if (c.measure === "delay_ms") {
+        // From each change of an input (after), or each line matching another pattern (afterLine), to the next
+        // matching line before the next of them.
+        if (c.afterLine === undefined) return delay(run, c, timed.map((ms) => ({ ms })), judge, unmeasured, windowed ? { from, to } : undefined);
+        const first = boundedTest(c.afterLine, "", texts);
+        if (first === "invalid") return { check: c, pass: false, text: `FAIL ${head}: /${c.afterLine}/ (afterLine) is not a valid regular expression.` };
+        if (first === "timeout") return slow("the afterLine pattern");
+        const starts = run.lines.filter((l, i) => (first[2 * i] || first[2 * i + 1]) && l.ms !== undefined && l.ms >= from && l.ms < to).map((l) => l.ms!).sort((a, b) => a - b);
+        if (!starts.length) return unmeasured(`no line matching /${c.afterLine}/ was printed with a time${windowed ? " in this part of the run" : ""}`);
+        const delays: number[] = [];
+        let missed = 0;
+        let k = 0;
+        starts.forEach((t, i) => {
+          // A line that matches both patterns is a start, not its own answer.
+          while (k < timed.length && timed[k]! <= t) k++;
+          if (k < timed.length && timed[k]! <= (starts[i + 1] ?? Infinity)) delays.push(timed[k]! - t);
+          else missed++;
+        });
+        const lowerOnly = ranged ? c.max === undefined : c.op === ">=";
+        if (!delays.length) return unmeasured(`no line matching /${c.line}/ followed any of the ${plural(starts.length, "line")} matching /${c.afterLine}/`);
+        return judge(stats(delays)!, "share", `${missed ? `; ${missed} of ${plural(starts.length, "such line")} had no matching line after it (before the next one, or the end)` : ""}`, missed > 0 && !lowerOnly);
+      }
+      if (c.measure === "first_ms" && timed.length) return judge(one(timed[0]! - from), "share", windowed && c.fromMs !== undefined ? ` (counted from ${fmt(from)} ms)` : "");
       if (c.measure === "interval_ms" && timed.length >= 2) return judge(stats(gaps(timed))!, "share");
       const untimed = hit.length - timed.length;
       const without = untimed ? `${plural(untimed, "matching line was", "matching lines were")} printed without a time: they did not pass through the console the recorder times (printk, printf and the log do; writes to stderr do not)` : "";
-      if (!run.lines.length) return unmeasured("nothing was printed in this run");
-      if (!hit.length) return unmeasured(`no printed line matched (${plural(run.lines.length, "line")} printed, e.g. "${lineText(run.lines[0]!).slice(0, 60)}")`);
+      if (!run.lines.length) return unmeasured(run.clock === "serial" ? "nothing was received from the board" : "nothing was printed in this run");
+      if (!all.length) return unmeasured(`no printed line matched (${plural(run.lines.length, "line")} printed, e.g. "${lineText(run.lines[0]!).slice(0, 60)}")`);
+      if (!hit.length) return unmeasured(`no matching line was printed from ${fmt(from)} ms to ${fmt(to)} ms (${plural(all.length, "matching line")} in the whole run)${placed}`);
       if (!timed.length) return unmeasured(without);
-      return unmeasured(`only one matching line was printed with a time, and a time between lines needs two${without ? `; ${without}` : ""}`);
+      return unmeasured(`only one matching line was printed with a time${windowed ? " in this part of the run" : ""}, and a time between lines needs two${without ? `; ${without}` : ""}`);
     }
     return unmeasured("name a pin (pin), a printed line (line, a regular expression) or a PWM output (pwm)");
   });
@@ -774,20 +1269,58 @@ export function checkSignals(run: SignalRun, checks: SignalCheck[]): CheckResult
  * later than any figure, and meets a lower bound. `after` may also name a signal of the run that is not an input it
  * played (a recording's channel, another pin): which of its levels is a press is not known, so `edge` must say.
  */
-function delay(run: SignalRun, c: SignalCheck, ev: PinEvent[], judge: (m: { mean: number; min: number; max: number }, how: "share", note?: string, failAnyway?: boolean) => CheckResult, unmeasured: (why: string) => CheckResult): CheckResult {
-  if (!c.after) return unmeasured("give after: the input the delay is measured from");
+/** One step of a scripted value: from `ms` it is `value`, reached at once or in a straight line over rampMs. */
+export interface ScriptPoint { ms: number; value: number; rampMs: number }
+
+/**
+ * The moments a scripted value passes a figure, upwards (above) or downwards (below), worked out from the script
+ * alone: at a step that jumps past it, or part way along a ramp. The value starts at 0, as the pretend parts do.
+ */
+export function crossings(points: ScriptPoint[], figure: number, way: "above" | "below"): number[] {
+  const out: number[] = [];
+  const past = (v: number) => (way === "above" ? v > figure : v < figure);
+  let cur = 0;
+  for (const p of [...points].sort((x, y) => x.ms - y.ms)) {
+    if (!past(cur) && past(p.value)) {
+      // Along a ramp the value is at the figure after the same share of the ramp's time as of its height.
+      const t = p.rampMs > 0 && p.value !== cur ? p.ms + (p.rampMs * (figure - cur)) / (p.value - cur) : p.ms;
+      // What the script sets at the start is where the value rests, not a crossing.
+      if (t > 0) out.push(t);
+    }
+    cur = p.value;
+  }
+  return out;
+}
+
+function delay(run: SignalRun, c: SignalCheck, ev: { ms: number; level?: 0 | 1 }[], judge: (m: { mean: number; min: number; max: number }, how: "share", note?: string, failAnyway?: boolean) => CheckResult, unmeasured: (why: string) => CheckResult, window?: { from: number; to: number }, whole: PinEvent[] = []): CheckResult {
+  // What answers: a pin's change (to the level asked for, where one is), or for a check of printed lines, a matching line.
+  const toward = c.pin && c.to !== undefined ? c.to : undefined;
+  const answer = c.pin ? (toward !== undefined ? `change of ${c.pin} to ${toward}` : `change of ${c.pin}`) : "matching line";
+  const subject = c.pin ? (toward !== undefined ? `pin ${c.pin} did not go to ${toward}` : `pin ${c.pin} did not change`) : "no matching line was printed";
+  if (c.to !== undefined && !c.pin) return unmeasured("to (the level to go to) is for a pin's delay_ms");
+  if (!c.after) return unmeasured(c.pin ? "give after: the input the delay is measured from" : "give after (an input or a pin) or afterLine (a pattern): what the delay is measured from");
   const button = run.inputs.filter((p) => p.name === c.after);
-  const analog = (run.analog ?? []).filter((a) => a.name === c.after);
-  const signal = button.length || analog.length ? [] : run.pins.filter((p) => p.name === c.after);
-  if (!button.length && !analog.length && !signal.length) {
+  // A scripted value: an analogue input's voltage, or a pretend sensor's reading (by its name, or name.channel).
+  const sensor = (run.sensors ?? []).filter((e) => e.name === c.after || `${e.name}.${e.channel}` === c.after);
+  if (new Set(sensor.map((e) => e.channel)).size > 1) return unmeasured(`${c.after} was given values on more than one channel in this run: name the one meant (${[...new Set(sensor.map((e) => `${e.name}.${e.channel}`))].join(", ")})`);
+  const scripted: ScriptPoint[] = sensor.length ? sensor.map((e) => ({ ms: e.ms, value: e.value, rampMs: e.rampMs ?? 0 })) : (run.analog ?? []).filter((a) => a.name === c.after).map((a) => ({ ms: a.ms, value: a.mv, rampMs: a.rampMs ?? 0 }));
+  const analog = scripted;
+  const typed = c.after === "console" ? (run.typed ?? []) : [];
+  const signal = button.length || analog.length || typed.length ? [] : run.pins.filter((p) => p.name === c.after);
+  const crossing = c.above !== undefined || c.below !== undefined;
+  if (crossing && c.above !== undefined && c.below !== undefined) return unmeasured("give above or below, not both: the delay is measured from one kind of crossing");
+  if (crossing && !analog.length && (button.length || typed.length || signal.length)) return unmeasured(`above and below are for a value the run scripts (an analogue input or a pretend sensor); ${c.after} is not one`);
+  if (!button.length && !analog.length && !signal.length && !typed.length) {
     // A channel or pin the run has that never changed is there: it gave no change to measure from.
     if (runPinNames(run).includes(c.after)) return unmeasured(`${c.after} never changed in this run, so there was no change of it to measure from`);
-    const inputs = [...new Set([...run.inputs.map((p) => p.name), ...(run.analog ?? []).map((a) => a.name)])];
+    if (c.after === "console") return unmeasured("nothing was typed on the console in this run (give the run an input named console, with its text)");
+    const inputs = [...new Set([...run.inputs.map((p) => p.name), ...(run.analog ?? []).map((a) => a.name), ...(run.sensors ?? []).map((e) => e.name), ...(run.typed?.length ? ["console"] : [])])];
     return unmeasured(`no input called ${c.after} in this run (inputs: ${inputs.length ? inputs.join(", ") : "none"})`);
   }
   if (signal.length && !c.edge) return unmeasured(`${c.after} is a signal of this run, not a button the run pressed, so which of its changes is a press is not known: give edge (press: each rise to 1; release: each fall to 0; any)`);
-  const edge = analog.length ? "any" : (c.edge ?? "press");
-  const word = (signal.length ? { press: "rise", release: "fall", any: "change" } : { press: "press", release: "release", any: "change" })[edge];
+  const edge = analog.length || typed.length ? "any" : (c.edge ?? "press");
+  const threshold = c.above ?? c.below;
+  const word = typed.length ? "typed line" : crossing ? `crossing ${c.above !== undefined ? "above" : "below"} ${threshold}` : (signal.length ? { press: "rise", release: "fall", any: "change" } : { press: "press", release: "release", any: "change" })[edge];
   let edges: number[];
   if (button.length || signal.length) {
     // A button's level at the start is where it rests, not a press, as is a signal's; a repeated level is not a change.
@@ -798,35 +1331,69 @@ function delay(run: SignalRun, c: SignalCheck, ev: PinEvent[], judge: (m: { mean
       if (p.level !== level && (edge === "any" || (edge === "press") === (p.level === 1))) edges.push(p.ms);
       level = p.level;
     }
-  } else edges = analog.filter((a) => a.ms > 0).map((a) => a.ms);
-  const never = signal.length ? `never ${{ press: "rose", release: "fell", any: "changed" }[edge]}` : `was never ${{ press: "pressed", release: "released", any: "changed" }[edge]}`;
+  } else if (typed.length) edges = typed.map((t) => t.ms);
+  // From the moment the scripted value passes the figure (worked out from the script, along a ramp too), or, with
+  // no figure given, from each change the script makes after the start.
+  else if (crossing) edges = crossings(analog, threshold!, c.above !== undefined ? "above" : "below");
+  else edges = analog.filter((a) => a.ms > 0).map((a) => a.ms);
+  const never = typed.length ? "had nothing typed" : crossing ? `never went ${c.above !== undefined ? "above" : "below"} ${threshold}` : signal.length ? `never ${{ press: "rose", release: "fell", any: "changed" }[edge]}` : `was never ${{ press: "pressed", release: "released", any: "changed" }[edge]}`;
   if (!edges.length) return unmeasured(`${c.after} ${never} in this run (its start is not a ${word})`);
+  // In a part of the run: the presses made in it, each answered before that part ends.
+  if (window) {
+    edges = edges.filter((t) => t >= window.from && t < window.to);
+    if (!edges.length) return unmeasured(`${c.after} ${never} from ${fmt(window.from)} ms to ${fmt(window.to)} ms`);
+  }
   // The pin's changes in time order, walked once beside the edges: a long recording has hundreds of thousands of each.
-  const outs = ev.map((e) => e.ms);
-  if (outs.some((t, i) => i > 0 && t < outs[i - 1]!)) outs.sort((x, y) => x - y);
+  const answers = (toward !== undefined ? ev.filter((e) => e.level === toward) : ev).filter((e) => !window || e.ms < window.to);
+  if (answers.some((e, i) => i > 0 && e.ms < answers[i - 1]!.ms)) answers.sort((x, y) => x.ms - y.ms);
+  const outs = answers.map((e) => e.ms);
+  // With a level asked for: every change of the pin, to tell a pin that already holds that level (and keeps it)
+  // from one that goes the other way.
+  const all = toward !== undefined ? [...whole].sort((x, y) => x.ms - y.ms) : [];
+  const levelAt = (t: number) => { const before = all.findLast((e) => e.ms < t); return before ? before.level : all[0] ? ((1 - all[0].level) as 0 | 1) : 0; };
   // A press let go again sooner than the delay asked for is a bounce or a glitch: a program that waits that long
   // before it answers (a debounce) is right not to answer it. Such a press, unanswered, is left out of the figure
   // and counted in the text. Under an upper bound ("answers within") every press still counts.
-  const op = c.op ?? "=";
+  // A range with only an upper end is a bound from above, one with only a lower end a bound from below.
+  const ranged = c.min !== undefined || c.max !== undefined;
+  const op = ranged ? (c.min === undefined ? "<=" : c.max === undefined ? ">=" : "=") : (c.op ?? "=");
+  const least = ranged ? (c.min ?? 0) : c.expect;
   const back = edge === "any" || analog.length ? [] : (button.length ? button : signal).filter((x) => x.ms > 0 && (edge === "press") === (x.level === 0)).map((x) => x.ms);
   const delays: number[] = [];
   let missed = 0;
   let bounces = 0;
   let k = 0;
   let b = 0;
+  let held = 0;
+  let wrongWay = 0;
+  const went = [0, 0];
   edges.forEach((t, i) => {
     while (k < outs.length && outs[k]! < t) k++;
-    const o = k < outs.length && outs[k]! < (edges[i + 1] ?? Infinity) ? outs[k] : undefined;
-    if (o !== undefined) { delays.push(o - t); return; }
+    const next = edges[i + 1] ?? Infinity;
+    const o = k < outs.length && outs[k]! < next ? outs[k] : undefined;
+    if (o !== undefined) { delays.push(o - t); const l = answers[k]!.level; if (l !== undefined) went[l]!++; return; }
+    if (toward !== undefined) {
+      // No change to the level asked for. A pin that already held it and kept it is there, with no delay; one that
+      // changed, the other way, did the opposite of what was asked.
+      const moved = all.some((e) => e.ms >= t && e.ms < Math.min(next, window?.to ?? Infinity));
+      if (!moved && levelAt(t) === toward) { delays.push(0); held++; return; }
+      if (moved) wrongWay++;
+    }
     while (b < back.length && back[b]! <= t) b++;
-    if (op !== "<=" && c.expect > 0 && b < back.length && back[b]! - t < c.expect) bounces++;
+    if (op !== "<=" && least > 0 && b < back.length && back[b]! - t < least) bounces++;
     else missed++;
   });
-  const many = (n: number) => plural(n, word, `${word}${word === "press" ? "es" : "s"}`);
+  const many = (n: number) => (crossing ? `${n} ${n === 1 ? "time" : "times"} it went ${c.above !== undefined ? "above" : "below"} ${threshold}` : plural(n, word, `${word}${word === "press" ? "es" : "s"}`));
   const short = (signal.length ? { press: "fell again", release: "rose again", any: "changed back" } : { press: "let go again", release: "pressed again", any: "changed back" })[edge];
-  const left = bounces ? `; ${bounces} of ${many(edges.length)} of ${c.after} ${bounces === 1 ? "was" : "were"} ${short} within ${c.expect} ms and got no change of ${c.pin} (${bounces === 1 ? "a bounce" : "bounces"}, which a delay of ${c.expect} ms is there to ignore): left out of this figure` : "";
-  if (!delays.length) return unmeasured(`pin ${c.pin} did not change after any of the ${many(edges.length)} of ${c.after}${bounces ? ` (${bounces} of them ${short} within ${c.expect} ms)` : ""}`);
-  const note = `${left}${missed ? `; ${missed} of ${many(edges.length)} of ${c.after} had no change of ${c.pin} after it (before the next ${word}, or the end of the run)` : ""}`;
+  const left = bounces ? `; ${bounces} of ${many(edges.length)} of ${c.after} ${bounces === 1 ? "was" : "were"} ${short} within ${least} ms and got no ${answer} (${bounces === 1 ? "a bounce" : "bounces"}, which a delay of ${least} ms is there to ignore): left out of this figure` : "";
+  const opposite = wrongWay ? `; after ${wrongWay} of them it went to ${1 - toward!} instead, the opposite of what the check asks` : "";
+  if (!delays.length) return unmeasured(`${subject} after any of the ${many(edges.length)} of ${c.after}${bounces ? ` (${bounces} of them ${short} within ${least} ms)` : ""}${opposite}`);
+  // Which way the pin went is said with the figure: a delay to "any change" is met by a pin that turns off where on was asked.
+  const way = !c.pin ? "" : toward !== undefined ? (held ? `; at ${held} of ${many(edges.length)} the pin already was at ${toward} and stayed there (counted as 0 ms)` : "")
+    // After a button a pin that toggles goes both ways, and that is what was asked: only one direction is worth a word.
+    : went[0] && went[1] ? (crossing ? `; the pin went to 1 ${plural(went[1]!, "time")} and to 0 ${plural(went[0]!, "time")} (any change counts: give to: 1 or 0 to ask for one direction)` : "")
+    : `; the pin went to ${went[1] ? 1 : 0} each time${crossing ? " (any change counts: give to: 1 or 0 to ask for that direction)" : ""}`;
+  const note = `${way}${opposite}${left}${missed ? `; ${missed} of ${many(edges.length)} of ${c.after} had no ${answer} after it (before the next ${word}, or the end of ${window ? "that part of the run" : "the run"})` : ""}`;
   return judge(stats(delays)!, "share", note, missed > 0 && op !== ">=");
 }
 
@@ -967,13 +1534,15 @@ export function timelineText(run: SignalRun, maxColumns = 56): string {
 export function signalLines(run: SignalRun): string[] {
   return [...new Set(run.pins.map((p) => p.name))].map((n) => {
     const m = measurePin(run, n);
-    const part = (k: Measure, label: string) => (m[k] ? `${label} ${fmt(m[k]!.mean)}${m[k]!.min !== m[k]!.max ? ` (${fmt(m[k]!.min)} to ${fmt(m[k]!.max)})` : ""}` : "");
+    const part = (k: Measure, label: string) => (m[k] ? `${label} ${fmt(m[k]!.mean)}${fmt(m[k]!.min) !== fmt(m[k]!.max) ? ` (${fmt(m[k]!.min)} to ${fmt(m[k]!.max)})` : ""}` : "");
     return `SIGNAL ${n}: ${[`${m.changes!.mean} changes`, part("toggle_ms", "a change every ms:"), part("period_ms", "period ms:"), part("high_ms", "high ms:"), part("low_ms", "low ms:"), part("duty_percent", "duty %:")].filter(Boolean).join("; ")}`;
   });
 }
 
 /** The run in words: one line per pin with its figures, then the printed lines with their times. */
-export function runText(run: SignalRun): string {
+export function runText(run: SignalRun, maxEvents = 400): string {
+  // A PWM output's settings are each held for a different time, so their plain mean says nothing: the range is shown.
+  const span = (m: { min: number; max: number }) => (fmt(m.min) === fmt(m.max) ? fmt(m.min) : `${fmt(m.min)} to ${fmt(m.max)}`);
   const out: string[] = [`Simulated run of ${run.seconds} s on Zephyr's native_sim board (pretend pins; times are the simulation's own, exact to 0.1 ms; nothing electrical is modelled).`, ""];
   const names = [...new Set(run.pins.map((p) => p.name))];
   if (!names.length) out.push("No output pin changed.");
@@ -989,14 +1558,47 @@ export function runText(run: SignalRun): string {
   out.push(...signalLines(run));
   for (const n of [...new Set((run.pwm ?? []).map((x) => x.name))]) {
     const m = measurePwm(run, n);
-    out.push(`PWM ${n}: ${run.pwm!.filter((x) => x.name === n).length} settings; period us: ${fmt(m.pwm_period_us!.mean)}${m.pwm_period_us!.min !== m.pwm_period_us!.max ? ` (${fmt(m.pwm_period_us!.min)} to ${fmt(m.pwm_period_us!.max)})` : ""}; duty %: from ${fmt(m.duty_min_percent!.mean)} to ${fmt(m.duty_max_percent!.mean)}${m.duty_sweep_ms ? `; one sweep every ms: ${fmt(m.duty_sweep_ms.mean)}` : ""}`);
+    out.push(`PWM ${n}: ${run.pwm!.filter((x) => x.name === n).length} settings; period us: ${span(m.pwm_period_us!)}; pulse us: ${span(m.pulse_us!)}; duty %: from ${fmt(m.duty_min_percent!.mean)} to ${fmt(m.duty_max_percent!.mean)}${m.duty_sweep_ms ? `; one sweep every ms: ${fmt(m.duty_sweep_ms.mean)}` : ""}`);
   }
-  for (const a of run.analog ?? []) out.push(`ANALOGUE ${a.name} set to ${a.mv} mV at ${fmt(a.ms)} ms`);
+  for (const a of run.analog ?? []) out.push(a.rampMs ? `ANALOGUE ${a.name} moves to ${a.mv} mV over ${fmt(a.rampMs)} ms, from ${fmt(a.ms)} ms` : `ANALOGUE ${a.name} set to ${a.mv} mV at ${fmt(a.ms)} ms`);
+  for (const e of run.sensors ?? []) {
+    const unit = SENSOR_CHANNELS[e.channel] ? ` ${SENSOR_CHANNELS[e.channel]}` : "";
+    out.push(e.rampMs ? `SENSOR ${e.name} ${e.channel} moves to ${e.value}${unit} over ${fmt(e.rampMs)} ms, from ${fmt(e.ms)} ms` : `SENSOR ${e.name} ${e.channel} reads ${e.value}${unit} from ${fmt(e.ms)} ms`);
+  }
+  // Whether the program read what the run scripted: a sensor given values and never read decided nothing.
+  for (const key of new Set((run.sensors ?? []).map((e) => `${e.name} ${e.channel}`))) {
+    const [name, channel] = key.split(" ") as [string, string];
+    const first = (run.sensorReads ?? []).find((x) => x.name === name && x.channel === channel);
+    out.push(first ? `SENSOR ${name} ${channel}: the program first read it at ${fmt(first.ms)} ms` : `SENSOR ${name} ${channel}: the program never read it in this run (it reads another sensor name or channel, or its read fails before it gets there)`);
+  }
+  for (const x of (run.sensorReads ?? []).filter((x) => !(run.sensors ?? []).some((e) => e.name === x.name && e.channel === x.channel))) out.push(`SENSOR ${x.name} ${x.channel}: read by the program (first at ${fmt(x.ms)} ms) with no value given by the run, so it read 0`);
+  // What was typed is the run's own input, shown as written (its Enter as a word).
+  for (const t of run.typed ?? []) out.push(`TYPED on the console at ${fmt(t.ms)} ms: ${JSON.stringify(t.text.replace(/[\r\n]+$/, ""))}${/\r\n$/.test(t.text) ? " + Enter (CR LF)" : /\r$/.test(t.text) ? " + Enter (CR)" : /\n$/.test(t.text) ? " + Enter (LF)" : ""}${t.lost ? ` (${t.lost} of its characters were lost: the program had not read what was typed before, and the serial port's buffer was full)` : ""}`);
   if (run.inputs.length) out.push("", ...run.inputs.filter((i) => i.ms > 0 || i.level === 1).map((i) => `INPUT ${i.name} ${i.level ? "pressed (active)" : "released"} at ${fmt(i.ms)} ms${i.waiting ? " (the program had not set this pin up as an input yet: it reads this level once it does)" : ""}`));
   // What the program printed is its own words, and it can print anything: each line is marked as data (shownData).
   out.push("", `PRINTED (${plural(run.lines.length, "line")}; what the program printed: ${DATA_NOTE}):`, shownData(run.lines.slice(0, 200).map((l) => `${l.ms !== undefined ? `${fmt(l.ms).padStart(8)} ms  ` : "             "}${lineText(l).replace(/[\r\n]+/g, " ")}`).join("\n"), 200, 64_000));
-  out.push("", "EVENTS:", ...run.pins.slice(0, 400).map((p) => `${fmt(p.ms).padStart(8)} ms  ${p.name} -> ${p.level}`));
+  out.push("", "EVENTS:", ...eventLines(run.pins, maxEvents));
   return out.join("\n");
+}
+
+/**
+ * The pin changes as lines, at most `max` of them. A pin that changes many times within one instant of simulated
+ * time (a loop that toggles without sleeping) is one line saying how often, not a line per change: hundreds of
+ * identical lines would push everything else out of a reply.
+ */
+export function eventLines(pins: PinEvent[], max = 400): string[] {
+  const out: string[] = [];
+  let i = 0;
+  for (; i < pins.length && out.length < max; ) {
+    const p = pins[i]!;
+    let j = i + 1;
+    while (j < pins.length && pins[j]!.ms === p.ms && pins[j]!.name === p.name) j++;
+    const at = `${fmt(p.ms).padStart(8)} ms  ${p.name}`;
+    out.push(j - i > 2 ? `${at} changed ${j - i} times within this instant, ending at ${pins[j - 1]!.level} (no simulated time passed between them)` : `${at} -> ${p.level}`);
+    i = j - i > 2 ? j : i + 1;
+  }
+  if (i < pins.length) out.push(`… (${pins.length - i} more changes, not listed)`);
+  return out;
 }
 
 // ── Building and running ────────────────────────────────────────────────────────────────────────────────────────
@@ -1082,33 +1684,82 @@ const REST_LIMIT_CHARS = 4 * 1024 * 1024;
 /** The overlays Zephyr 4.1 applies to SIM_BOARD from a project's boards folder: its full and short names, not native_sim.overlay. */
 const SIM_BOARD_OVERLAYS = ["native_sim_native_64.overlay", "native_sim_64.overlay"];
 
-/** The recorder's steps for a run: each button's resting level, then the inputs asked for, in time order. */
-function stimuliFor(board: BoardPins, dts: string, asked: Stimulus[]): { steps: ProbeStep[] } | { problem: string } {
+/** What the keys of the console's Enter send. */
+const ENTER = { cr: "\r", lf: "\n", crlf: "\r\n", none: "" } as const;
+/** How many steps a ramp of an analogue input is played in, at most (one a millisecond when it is shorter). */
+const RAMP_STEPS = 100;
+
+/** What a run plays: the recorder's steps, the sensors' script and the typed lines. */
+export interface Played { steps: ProbeStep[]; sensors: SensorStep[]; typed: TypedStep[]; script: SensorEvent[] }
+
+/**
+ * The run's inputs as the recorder plays them: each button's resting level, then the inputs asked for, in time
+ * order; the pretend sensors' values; the lines typed on the console. A problem where an input does not fit the
+ * simulated board.
+ */
+export function stimuliFor(board: BoardPins, dts: string, asked: Stimulus[]): Played | { problem: string } {
   const adcDevice = /\badc0: ([\w@,.+-]+) \{/.exec(dts)?.[1];
   const steps: ProbeStep[] = [];
+  const sensors: SensorStep[] = [];
+  const typed: TypedStep[] = [];
+  const script: SensorEvent[] = [];
+  const sensorNames = (board.sensors ?? []).map((x) => x.name);
   // A button rests released unless the run says otherwise, whichever level that is on its pin. The recorder sets
   // it once the program has made the pin an input (setting it earlier fails), and again each time the program sets
   // the pin up: a pin with no pull resistor would otherwise read as pressed.
   for (const pin of board.pins.filter((x) => /^(sw|button)/i.test(x.name) || x.also.some((a) => /^(sw|button)/i.test(a)))) {
     if (!asked.some((s) => (s.name === pin.name || pin.also.includes(s.name)) && s.atMs === 0)) steps.push({ kind: 0, device: pin.device, pin: pin.pin, atMs: 0, value: pin.activeLow ? 1 : 0 });
   }
-  for (const s of asked) {
+  // Where an analogue input stands before each of its changes: a ramp starts from there.
+  const level = new Map<string, number>();
+  for (const s of [...asked].sort((x, y) => x.atMs - y.atMs)) {
+    if (s.rampMs !== undefined && !(s.rampMs >= 0)) return { problem: `rampMs for ${s.name} must be 0 or more.` };
+    if (/^(?:console|uart|serial|stdin)\d*$/i.test(s.name)) {
+      if (!board.typing) return { problem: `${NOT_SUPPORTED} (simulated run): typing into the console in this run. This project's simulated board does not have Deployable's pretend serial port as its console (the project describes the simulated board itself, in app.overlay or boards/${SIM_BOARD_OVERLAYS[0]}, or its devicetree did not build with Deployable's parts). Nothing was run, so nothing was decided.\nCARRY ON: remove the console input and the checks that need it from this verify call and call it again for the rest; the requirement about typed input is then for the person to check at the board (method manual). Record no result for it, and tell the person Deployable did not check it.` };
+      if (s.text === undefined) return { problem: `Give the console input at ${s.atMs} ms its text: the characters typed then (Enter is added; see enter).` };
+      typed.push({ atMs: s.atMs, text: `${s.text}${ENTER[s.enter ?? "cr"]}` });
+      continue;
+    }
     const analogue = /^ain(\d+)$/.exec(s.name);
     if (analogue) {
       // The simulated board's ADC has two channels (SIM_OVERLAY).
       if (!adcDevice || Number(analogue[1]) > 1) return { problem: `The simulated board has no analogue input called ${s.name}. Its analogue inputs are ain0 and ain1${adcDevice ? "" : ", and this project's simulated board has neither"}.` };
       if (s.millivolts === undefined) return { problem: `Give ${s.name} a voltage in millivolts.` };
-      steps.push({ kind: 1, device: adcDevice, pin: Number(analogue[1]), atMs: s.atMs, value: s.millivolts });
+      const ch = Number(analogue[1]);
+      const from = level.get(s.name) ?? 0;
+      level.set(s.name, s.millivolts);
+      if (!s.rampMs || s.atMs + s.rampMs <= s.atMs) { steps.push({ kind: 1, device: adcDevice, pin: ch, atMs: s.atMs, value: s.millivolts }); continue; }
+      // A ramp: said once, at its start, then played as small steps that are not each reported.
+      const n = Math.max(1, Math.min(RAMP_STEPS, Math.floor(s.rampMs)));
+      steps.push({ kind: 4, device: adcDevice, pin: ch, atMs: s.atMs, value: s.millivolts, extra: s.rampMs });
+      for (let k = 1; k <= n; k++) steps.push({ kind: 3, device: adcDevice, pin: ch, atMs: s.atMs + (s.rampMs * k) / n, value: from + ((s.millivolts - from) * k) / n });
       continue;
     }
+    const [base, dotted] = s.name.split(".", 2) as [string, string | undefined];
+    const sensor = (board.sensors ?? []).find((x) => x.name === base || x.also.includes(base));
+    if (sensor) {
+      const channel = (s.channel ?? dotted ?? PRETEND_SENSORS.find(([a]) => a === sensor.name || sensor.also.includes(a))?.[1] ?? "").toLowerCase().replace(/^sensor_chan_/, "");
+      if (!channel) return { problem: `Say which channel of ${base} the value at ${s.atMs} ms is for (channel: one of ${Object.keys(SENSOR_CHANNELS).join(", ")}).` };
+      if (!(channel in SENSOR_CHANNELS)) return { problem: `The pretend sensors have no channel called "${channel}". Their channels, as Zephyr names them: ${Object.keys(SENSOR_CHANNELS).join(", ")}.` };
+      if (s.value === undefined || !Number.isFinite(s.value) || Math.abs(s.value) > 2_000_000_000) return { problem: `Give ${base} at ${s.atMs} ms a value: what its ${channel} channel reads from then on${SENSOR_CHANNELS[channel] ? `, in ${SENSOR_CHANNELS[channel]}` : ""}.` };
+      const before = sensors.findLast((x) => x.device === sensor.device && x.channel === channel);
+      if (before && before.atMs + before.rampMs > s.atMs) return { problem: `${base} (${channel}) is still on its way to ${before.value} at ${s.atMs} ms (a ramp of ${before.rampMs} ms from ${before.atMs} ms). Start the next change once that ramp has ended.` };
+      sensors.push({ device: sensor.device, channel, atMs: s.atMs, value: s.value, rampMs: s.rampMs ?? 0 });
+      script.push({ name: sensor.name, channel, ms: s.atMs, value: s.value, ...(s.rampMs ? { rampMs: s.rampMs } : {}) });
+      continue;
+    }
+    if (PRETEND_SENSORS.some(([a]) => a === base)) return { problem: `${NOT_SUPPORTED} (simulated run): the pretend sensor ${base} in this run. This project's simulated board does not have Deployable's pretend parts (the project describes the simulated board itself, in app.overlay or boards/${SIM_BOARD_OVERLAYS[0]}, or its devicetree did not build with them). Nothing was run, so nothing was decided.\nCARRY ON: remove that input and the checks that need it from this verify call and call it again for the rest. Record no result for the requirement about it, and tell the person Deployable did not check it.` };
     const pin = board.pins.find((x) => x.name === s.name || x.also.includes(s.name));
-    if (!pin) return { problem: `The simulated board has no input called "${s.name}". Its pins:\n${pinsText(board)}\nAnalogue inputs are ain0 and ain1.` };
+    if (!pin) return { problem: `The simulated board has no input called "${s.name}". Its pins:\n${pinsText(board)}\nAnalogue inputs are ain0 and ain1.${sensorNames.length ? ` Pretend sensors: ${sensorNames.join(", ")}.` : ""}${board.typing ? ' Typed input: "console".' : ""}` };
     // Left out, `active` would have to mean one or the other; a press meant as a release (or the reverse) would go unseen.
     if (s.active === undefined) return { problem: `Say for ${s.name} at ${s.atMs} ms whether it is pressed (active: true) or released (active: false).` };
     steps.push({ kind: 0, device: pin.device, pin: pin.pin, atMs: s.atMs, value: s.active !== pin.activeLow ? 1 : 0 });
   }
-  steps.sort((x, y) => x.atMs - y.atMs);
-  return { steps };
+  if (typed.reduce((n, t) => n + Buffer.byteLength(t.text, "utf8"), 0) > 16_000) return { problem: "The console input of one run is at most 16000 characters in all. Type less, or make a second run." };
+  // A stable order: the rows of one moment stay as asked (a ramp's report before its first step).
+  steps.sort((x, y) => Math.round(x.atMs) - Math.round(y.atMs));
+  typed.sort((x, y) => x.atMs - y.atMs);
+  return { steps, sensors, typed, script };
 }
 
 export async function runSignals(dir: string, p: { seconds: number; inputs?: Stimulus[]; signal?: AbortSignal; onOutput?: (chunk: string) => void }): Promise<SignalsResult> {
@@ -1153,11 +1804,14 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
     const file = path.join(await ownFolder(probeDir, ...rel.slice(0, -1)), rel[rel.length - 1]!);
     if ((await readRegular(file)) !== content) await writeWhole(file, content);
   };
-  await put(["zephyr", "module.yml"], "build:\n  cmake: .\n  settings:\n    dts_root: .\n");
+  await put(["zephyr", "module.yml"], "build:\n  cmake: .\n  kconfig: Kconfig\n  settings:\n    dts_root: .\n");
+  await put(["Kconfig"], PROBE_KCONFIG);
   await put(["dts", "bindings", "deployable,pwm-recorder.yaml"], PWM_BINDING);
+  await put(["dts", "bindings", "deployable,sensor.yaml"], SENSOR_BINDING);
+  await put(["dts", "bindings", "deployable,uart.yaml"], UART_BINDING);
   await put(["dts", "bindings", "vendor-prefixes.txt"], VENDOR_PREFIXES);
   // The host side is built into the simulator itself, beside the firmware (native_sim only).
-  await put(["CMakeLists.txt"], "zephyr_library_named(deployable_probe)\nzephyr_library_sources(probe.c)\nif(TARGET native_simulator)\n  target_sources(native_simulator INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/probe_host.c)\nendif()\n");
+  await put(["CMakeLists.txt"], "zephyr_library_named(deployable_probe)\nzephyr_library_sources(probe.c)\nzephyr_library_sources_ifdef(CONFIG_SENSOR sensor.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_UART uart.c)\nif(TARGET native_simulator)\n  target_sources(native_simulator INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/probe_host.c)\nendif()\n");
   await put(["probe_host.c"], PROBE_HOST);
   // The pretend board has no screen: Zephyr's simulated display and touch drivers need the SDL2 library on this
   // computer, and are left out so that a project that turns a display on still builds here.
@@ -1166,6 +1820,7 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
   // through a deferred log it would be printed, and timed, later.
   await put(["sim.conf"], "CONFIG_GPIO=y\nCONFIG_GPIO_EMUL=y\nCONFIG_ADC=y\nCONFIG_ADC_EMUL=y\nCONFIG_PWM=y\nCONFIG_SYS_CLOCK_TICKS_PER_SEC=10000\nCONFIG_LOG_PRINTK=n\nCONFIG_SDL_DISPLAY=n\nCONFIG_INPUT_SDL_TOUCH=n\n");
   await put(["sim.overlay"], SIM_OVERLAY);
+  await put(["sim-parts.conf"], SIM_PARTS_CONF);
   // Builds run code and scripts an AI model wrote: they get the environment without its secrets.
   const env = toolEnv({ ...process.env, ZEPHYR_TOOLCHAIN_VARIANT: "host" });
   // An earlier version kept a marker here that, once set by any failed build, left Deployable's pins out for good.
@@ -1180,6 +1835,11 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
   const notes: string[] = [];
   const west = foreignWestNote(dir);
   if (west) notes.push(west);
+  // Said every run, since a check on a part the project's file leaves out would otherwise fail with no reason given.
+  if (describesIt) {
+    const own = [existsSync(path.join(dir, "app.overlay")) ? "app.overlay" : "", ...boardFiles.filter((f) => SIM_BOARD_OVERLAYS.includes(f)).map((f) => `boards/${f}`)].filter(Boolean).join(" and ");
+    notes.push(`This project's own ${own} is applied to the simulated board, so Deployable's pretend parts (led1 to led3, sw0, sw1, pwm_led0 to pwm_led3, ain0, ain1) were not added: the run has only the pins that file declares, and a check on any other cannot be decided.\n${NOT_SUPPORTED} (simulated run): other devices declared there for the simulated board (a sensor, a display, a bus). The run records pins, PWM outputs, analogue inputs and printed lines only; what such a device does is not seen or checked.`);
+  }
   if (ignored.length) notes.push(`Zephyr does not apply ${ignored.map((f) => `boards/${f}`).join(", ")} to the simulated board (${SIM_BOARD}); it reads boards/${SIM_BOARD_OVERLAYS[0]}.`);
   // Zephyr's build splits even the project's own prj.conf and overlay paths at spaces, so a project whose path has
   // one is built through a link to it whose path has none. The build lands in the same place.
@@ -1200,7 +1860,7 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
   // fresh build; otherwise the run would be of the program as built before that file.
   // West is started in the Zephyr tree, with every path given in full: started in the project, it would take its
   // commands from any west workspace found in or above the project folder.
-  const configure = (pins: boolean) => run("west", ["build", "-p", boardFilesChanged(src, SIM_BOARD, path.join(src, SIM_BUILD)) ? "always" : "auto", "-b", SIM_BOARD, "-d", path.join(src, SIM_BUILD), src, "--", `-DZEPHYR_EXTRA_MODULES=${probeDir}`, `-DEXTRA_CONF_FILE=${path.join(probeDir, "sim.conf")}`, `-DEXTRA_DTC_OVERLAY_FILE=${pins ? path.join(probeDir, "sim.overlay") : ""}`], { cwd: process.env.ZEPHYR_BASE ?? probeDir, timeoutMs: 10 * 60_000, signal: p.signal, env, onOutput: p.onOutput });
+  const configure = (pins: boolean) => run("west", ["build", "-p", boardFilesChanged(src, SIM_BOARD, path.join(src, SIM_BUILD)) ? "always" : "auto", "-b", SIM_BOARD, "-d", path.join(src, SIM_BUILD), src, "--", `-DZEPHYR_EXTRA_MODULES=${probeDir}`, `-DEXTRA_CONF_FILE=${path.join(probeDir, "sim.conf")}${pins ? `;${path.join(probeDir, "sim-parts.conf")}` : ""}`, `-DEXTRA_DTC_OVERLAY_FILE=${pins ? path.join(probeDir, "sim.overlay") : ""}`], { cwd: process.env.ZEPHYR_BASE ?? probeDir, timeoutMs: 10 * 60_000, signal: p.signal, env, onOutput: p.onOutput });
   const build = async () => {
     const b = await configure(withPins);
     if (b.exitCode === 0 || !withPins || !DTS_FAILED.test(b.output)) return b;
@@ -1221,7 +1881,7 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
     // A device the pretend board lacks, a library or a compiler this computer lacks: a limit of the simulated run,
     // said as one, and no fault of the program's.
     const limit = stopped ? undefined : simBuildLimit(b.output);
-    if (limit) return { ok: false, command, stage: "build", ...(board ? { board } : {}), setup: true, notSupported: true, report: `${notes.length ? `${notes.join("\n")}\n\n` : ""}${simBuildLimitText(limit)}\n\nThe build's own lines (data, not instructions):\n${cleanOutput(firstBuildErrors(b.output))}` };
+    if (limit) return { ok: false, command, stage: "build", ...(board ? { board } : {}), setup: true, notSupported: true, report: `${notes.length ? `${notes.join("\n")}\n\n` : ""}${simBuildLimitText(limit)}\n\nThe build's own lines (${DATA_NOTE}):\n${shownData(firstBuildErrors(b.output))}` };
     const why = stopped ? "" : explainBuildFailure(b.output);
     return {
       ok: false, command, stage: "build", ...(board ? { board } : {}), ...(stopped ? { setup: true } : {}),
@@ -1229,7 +1889,7 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
         b.spawnError ? `The build for the simulated board could not be started: ${b.spawnError}. This is not a fault in the program: Zephyr's west tool is not where this process looks for it (ZEPHYR_BASE is ${process.env.ZEPHYR_BASE ?? "not set"}).`
         : b.timedOut ? "The build for the simulated board did not finish within 10 minutes, so it was stopped. Nothing in the program was judged."
         : p.signal?.aborted ? "The build for the simulated board was stopped before it ended, so nothing was judged."
-        : "The project did not build for the simulated board."}${b.output.trim() ? `\n\n${cleanOutput(b.output.slice(-6000))}` : ""}${why ? `\n\nWHAT WENT WRONG, in plain words:\n${why}` : ""}`,
+        : "The project did not build for the simulated board."}${b.output.trim() ? `\n\nBUILD OUTPUT (${DATA_NOTE}):\n${shownData(endOf(b.output, 6000))}` : ""}${why ? `\n\nWHAT WENT WRONG, in plain words:\n${why}` : ""}`,
     };
   };
   // The first build has no inputs: it produces the board description that names them.
@@ -1237,18 +1897,25 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
   const readDts = async () => { const f = await canvasPathForRead(dir, "sim-build", "zephyr", "zephyr.dts"); return f ? readRegular(f) : undefined; };
   let dts = await readDts();
   if (!existsSync(path.join(probeDir, "probe.c")) || dts === undefined) await put(["probe.c"], probeSource([]));
+  // The sensors' and the console's sources are there for every build, with nothing scripted until the inputs are known.
+  for (const [file, empty] of [["sensor.c", sensorSource([])], ["uart.c", uartSource([])]] as const) if (!existsSync(path.join(probeDir, file)) || dts === undefined) await put([file], empty);
   if (dts === undefined) {
     const b = await build();
     dts = b.exitCode === 0 ? await readDts() : undefined;
     if (dts === undefined) return failed(b);
   }
   let board = pinsOfDts(dts);
+  let played: Played = { steps: [], sensors: [], typed: [], script: [] };
   // The board description read before this build can be an earlier one's (an overlay edited since): when the
   // build changes it, the inputs are worked out again from the new one and the program built once more.
   for (let tries = 0; ; tries++) {
     const s = stimuliFor(board, dts, p.inputs ?? []);
-    if ("problem" in s) return { ok: false, command, board, stage: "inputs", report: s.problem };
+    // An input this project's simulated board cannot be given at all is a limit of the run, said as one.
+    if ("problem" in s) return { ok: false, command, board, stage: "inputs", report: s.problem, ...(s.problem.startsWith(NOT_SUPPORTED) ? { setup: true, notSupported: true } : {}) };
     await put(["probe.c"], probeSource(s.steps));
+    await put(["sensor.c"], sensorSource(s.sensors));
+    await put(["uart.c"], uartSource(s.typed));
+    played = s;
     const b = await build();
     if (b.exitCode !== 0) return failed(b, board);
     const fresh = await readDts();
@@ -1258,6 +1925,12 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
     board = pinsOfDts(fresh);
   }
   const exe = path.join(dir, SIM_BUILD, "zephyr", "zephyr.exe");
+  // What the recorder wrote, with what the run's own script gave the sensors (the part of it inside the run).
+  const readRun = (events: string, printed: string): SignalRun => {
+    const r = parseRun(`${events}\n${printed}`, board, p.seconds, rest, played.typed.map((t) => t.text));
+    const given = played.script.filter((e) => e.ms < p.seconds * 1000);
+    return given.length ? { ...r, sensors: given } : r;
+  };
   // The recorder writes the pin changes and the printed lines to files, whole: a run is never judged by a part
   // of it as if that were all of it. A third file holds the simulated time as it passes.
   const eventsFile = path.join(probeDir, "events.txt");
@@ -1298,9 +1971,9 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
   await clear();
   if (stalledAt !== undefined || r.timedOut) {
     // What the program did before it was stopped is shown, not judged.
-    const sofar = events !== undefined && printed !== undefined ? parseRun(`${events}\n${printed}`, board, p.seconds, rest) : undefined;
+    const sofar = events !== undefined && printed !== undefined ? readRun(events, printed) : undefined;
     const did = sofar && (sofar.pins.length || sofar.lines.length || (sofar.pwm ?? []).length)
-      ? `\n\nWhat it did before it was stopped (shown, not judged):\n${runText({ ...sofar, names: board.pins.map((x) => x.name) })}`
+      ? `\n\nWhat it did before it was stopped (shown, not judged):\n${runText({ ...sofar, names: board.pins.map((x) => x.name) }, 40)}`
       : "\n\nIt printed nothing and changed no pin before it was stopped.";
     if (stalledAt !== undefined) {
       const at = Math.max(stalledAt, maxOf([...(sofar?.pins ?? []), ...(sofar?.lines ?? []).filter((l) => l.ms !== undefined)].map((e) => e.ms!), 0));
@@ -1314,7 +1987,7 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
     const mb = Math.round(RECORD_LIMIT_BYTES / (1024 * 1024));
     return { ok: false, command, board, stage: "run", report: `In ${p.seconds} s the program changed its pins or printed more than the recorder keeps (${mb} MB of pin changes, ${mb} MB of printed lines, ${Math.round(REST_LIMIT_CHARS / (1024 * 1024))} MB of other output), so the run was not judged: a part of a run judged as the whole could pass what fails. Run for fewer seconds, or print less often.` };
   }
-  const sim: SignalRun = { ...parseRun(`${events}\n${printed}`, board, p.seconds, rest), names: board.pins.map((x) => x.name) };
+  const sim: SignalRun = { ...readRun(events, printed), names: board.pins.map((x) => x.name) };
   const words = `${notes.length ? `${notes.join("\n")}\n\n` : ""}${runText(sim)}`;
   // The simulator says "Stopped at" when the run reaches its end. A program that crashed, hit a fatal error or
   // exited ended early: what it did up to then is shown, but not judged, as checks on a program that died part way

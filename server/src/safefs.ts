@@ -83,10 +83,13 @@ export async function canvasPath(dir: string, ...parts: string[]): Promise<strin
   const folders = [CANVAS, ...parts.slice(0, -1)];
   for (const [i, part] of folders.entries()) {
     cur = path.join(cur, part);
-    let fresh = false;
-    try { await mkdir(cur); fresh = true; } catch (e) { if (code(e) !== "EEXIST") throw e; }
+    try { await mkdir(cur); } catch (e) { if (code(e) !== "EEXIST") throw e; }
     if (!(await lstat(cur)).isDirectory()) throw new LinkRefused(`${path.join(...folders.slice(0, i + 1))} in this project is a link or a file, not a folder, so Deployable does not write there. Remove it (it did not come from Deployable) and try again.`);
-    if (i === 0 && fresh) await writeFile(path.join(cur, ".gitignore"), CANVAS_GITIGNORE, { flag: "wx" }).catch(() => undefined);
+    // The ignore file is written whenever it is missing, not only into a new folder: a folder left by an earlier
+    // version, or cloned with its records, would otherwise never get one, and the build tree in it (which repeats
+    // every setting, passwords included) would be picked up by `git add`. "wx" never overwrites a person's own
+    // file and never writes through a link put in its place.
+    if (i === 0) await writeFile(path.join(cur, ".gitignore"), CANVAS_GITIGNORE, { flag: "wx" }).catch(() => undefined);
   }
   return parts.length ? path.join(cur, parts[parts.length - 1]!) : cur;
 }

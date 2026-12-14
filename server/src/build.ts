@@ -2,10 +2,10 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { cleanOutput } from "./clean.js";
+import { DATA_NOTE, cleanOutput, shownData } from "./clean.js";
 import { run, tail, type RunResult } from "./exec.js";
 
-export const BUILD_SYSTEMS = ["platformio", "zephyr", "espidf", "cmake", "make", "cargo"] as const;
+export const BUILD_SYSTEMS = ["platformio", "zephyr", "espidf", "cmake", "make", "cargo", "arduino-cli"] as const;
 export type BuildSystem = (typeof BUILD_SYSTEMS)[number];
 export type BuildAction = "build" | "test" | "clean";
 
@@ -35,10 +35,99 @@ export function detectBuildSystem(dir: string): BuildSystem | undefined {
   if (has("Cargo.toml")) return "cargo";
   if (has("prj.conf", "west.yml")) return "zephyr";
   if (has("sdkconfig", "sdkconfig.defaults", "main/CMakeLists.txt")) return "espidf";
+  // An Arduino sketch: a folder with its .ino file in it (one with a platformio.ini is PlatformIO's, above).
+  if (sketchFile(dir)) return "arduino-cli";
   if (has("CMakeLists.txt")) return "cmake";
   if (has("Makefile", "makefile", "GNUmakefile")) return "make";
   return undefined;
 }
+
+/** The sketch file of a folder that is an Arduino sketch: the one named after the folder where there is one, else its first .ino. */
+export function sketchFile(dir: string): string | undefined {
+  let names: string[];
+  try { names = readdirSync(dir).filter((n) => /\.ino$/i.test(n)).sort(); } catch { return undefined; }
+  return names.find((n) => n.toLowerCase() === `${path.basename(path.resolve(dir)).toLowerCase()}.ino`) ?? names[0];
+}
+
+/* ───── Arduino: boards by the names people use ───── */
+
+export interface ArduinoBoard {
+  /** What arduino-cli calls the board: maker:family:board (arduino:avr:uno). */
+  fqbn: string;
+  /** The core that holds it, which must be installed once: maker:family. */
+  core: string;
+  /** For a core that Arduino's own index does not list: the index that does. */
+  url?: string;
+}
+
+const ESP32_URL = "https://espressif.github.io/arduino-esp32/package_esp32_index.json";
+const ESP8266_URL = "https://arduino.esp8266.com/stable/package_esp8266com_index.json";
+const PICO_URL = "https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json";
+const TEENSY_URL = "https://www.pjrc.com/teensy/package_teensy_index.json";
+const STM32_URL = "https://github.com/stm32duino/BoardManagerFiles/raw/main/package_stmicroelectronics_index.json";
+const CORE_URLS: Record<string, string> = { "esp32:esp32": ESP32_URL, "esp8266:esp8266": ESP8266_URL, "rp2040:rp2040": PICO_URL, "teensy:avr": TEENSY_URL, "STMicroelectronics:stm32": STM32_URL };
+
+/**
+ * Common boards by name, each name with its spaces, dashes and underscores taken out and in lower case ("Arduino
+ * Uno R3" is looked up as "unor3"). The longer names come first where one begins like another.
+ */
+const ARDUINO_BOARDS: [name: RegExp, fqbn: string][] = [
+  [/^unor4wifi$/, "arduino:renesas_uno:unor4wifi"], [/^unor4(?:minima)?$/, "arduino:renesas_uno:minima"], [/^unowifi(?:rev2)?$/, "arduino:megaavr:uno2018"],
+  [/^uno(?:r3|rev3|smd)?$/, "arduino:avr:uno"], [/^nanoevery$/, "arduino:megaavr:nona4809"], [/^nano33ble(?:sense)?(?:rev2)?$/, "arduino:mbed_nano:nano33ble"],
+  [/^nano33iot$/, "arduino:samd:nano_33_iot"], [/^nanorp2040(?:connect)?$/, "arduino:mbed_nano:nanorp2040connect"], [/^nanoesp32$/, "arduino:esp32:nano_nora"],
+  [/^nano$/, "arduino:avr:nano"], [/^mega(?:2560)?(?:r3|rev3)?$/, "arduino:avr:mega"], [/^leonardo$/, "arduino:avr:leonardo"], [/^micro$/, "arduino:avr:micro"],
+  [/^promini$/, "arduino:avr:pro"], [/^due$/, "arduino:sam:arduino_due_x_dbg"], [/^zero$/, "arduino:samd:arduino_zero_edbg"], [/^mkr1000$/, "arduino:samd:mkr1000"],
+  [/^mkrwifi1010$/, "arduino:samd:mkrwifi1010"], [/^mkrzero$/, "arduino:samd:mkrzero"], [/^gigar1(?:wifi)?$|^giga$/, "arduino:mbed_giga:giga"], [/^portentah7$/, "arduino:mbed_portenta:envie_m7"],
+  [/^esp32s3(?:devkit\w*|dev|devmodule)?$/, "esp32:esp32:esp32s3"], [/^esp32c3(?:devkit\w*|dev|devmodule)?$/, "esp32:esp32:esp32c3"], [/^esp32s2(?:devkit\w*|dev|devmodule)?$/, "esp32:esp32:esp32s2"],
+  [/^esp32c6(?:devkit\w*|dev|devmodule)?$/, "esp32:esp32:esp32c6"], [/^esp32(?:devkit\w*|dev|devmodule|wroom\w*|doit\w*)?$/, "esp32:esp32:esp32"],
+  [/^(?:esp8266|nodemcu(?:v2|v3|1\.0)?)$/, "esp8266:esp8266:nodemcuv2"], [/^(?:wemos)?d1mini$/, "esp8266:esp8266:d1_mini"],
+  [/^(?:raspberrypi|rpi)?pico2w$/, "rp2040:rp2040:rpipico2w"], [/^(?:raspberrypi|rpi)?pico2$/, "rp2040:rp2040:rpipico2"], [/^(?:raspberrypi|rpi)?picow$/, "rp2040:rp2040:rpipicow"], [/^(?:raspberrypi|rpi)?pico$/, "rp2040:rp2040:rpipico"],
+  [/^teensy4\.?1$/, "teensy:avr:teensy41"], [/^teensy4(?:\.?0)?$/, "teensy:avr:teensy40"], [/^bluepill(?:f103c8)?$/, "STMicroelectronics:stm32:GenF1"],
+];
+
+/** A board as arduino-cli names it, from the name a person gave, or from an FQBN given as it is. Undefined when the name is not known. */
+export function arduinoBoard(name: string | undefined): ArduinoBoard | undefined {
+  const given = (name ?? "").trim();
+  if (!given) return undefined;
+  const board = (fqbn: string): ArduinoBoard => {
+    const core = fqbn.split(":").slice(0, 2).join(":");
+    return { fqbn, core, ...(CORE_URLS[core] ? { url: CORE_URLS[core] } : {}) };
+  };
+  if (/^[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+){2}(?::[A-Za-z0-9_.=,-]+)?$/.test(given)) return board(given);
+  const key = given.toLowerCase().replace(/^arduino[\s_-]*/, "").replace(/[\s_-]+/g, "");
+  const hit = ARDUINO_BOARDS.find(([re]) => re.test(key));
+  return hit ? board(hit[1]) : undefined;
+}
+
+/** Said when an Arduino build or upload has no board it can name to arduino-cli. */
+export const arduinoNeedsBoard = (given?: string): string =>
+  `${given ? `"${given}" is not a board name Deployable can turn into arduino-cli's name for it` : "An Arduino sketch is built for one board, and none was named"}. Pass board: a common name (uno, nano, mega, leonardo, nano every, uno r4 wifi, nano 33 ble, esp32, esp32s3, esp32c3, esp8266, pico, pico w, teensy 4.1, bluepill) or the board's full name as arduino-cli lists it (arduino-cli board listall), such as arduino:avr:uno.`;
+
+/** The commands that install arduino-cli and a board's core, as a person would type them. */
+export function arduinoInstallCommands(b: ArduinoBoard | undefined, tool: boolean): string[] {
+  const url = b?.url ? ` --additional-urls ${b.url}` : "";
+  return [
+    ...(tool ? ["curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=$HOME/.local/bin sh", 'export PATH="$HOME/.local/bin:$PATH"'] : []),
+    `arduino-cli core update-index${url}`,
+    `arduino-cli core install ${b?.core ?? "arduino:avr"}${url}`,
+  ];
+}
+
+/**
+ * What is said when arduino-cli, or the core of the board, is not on this computer: nothing was built, nothing is
+ * recorded, and these are the commands that put it right. Deployable does not run them: they download programs.
+ */
+export function arduinoMissing(missing: "tool" | "core", b: ArduinoBoard | undefined, doing: "building" | "uploading" = "building"): string {
+  const commands = arduinoInstallCommands(b, missing === "tool").map((c) => `  ${c}`).join("\n");
+  const why = missing === "tool" ? "it needs arduino-cli, which is not installed on this computer or not on its PATH" : `the core ${b?.core} for ${b?.fqbn} is not installed in arduino-cli here`;
+  return `NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET: ${doing} this Arduino sketch with arduino-cli (${why}).\nNothing was ${doing === "building" ? "built" : "uploaded"} or recorded, and the sketch is not at fault. Deployable does not install it for you. These commands do (${missing === "tool" ? "the first downloads arduino-cli's installer from raw.githubusercontent.com; the others download" : "they download"} from downloads.arduino.cc${b?.url ? " and the core's own site" : ""}):\n${commands}\nCARRY ON: write the sketch as planned. Ask the person before running those commands on this computer; once they have run, call ${doing === "building" ? "build" : "flash"} again. Or the person builds and uploads it with their own Arduino IDE. Until it has run on their board nothing is decided: record no result for it, and tell the person Deployable did not build it.`;
+}
+
+/** Whether arduino-cli's own output says the board's core is not installed. */
+export const saysCoreMissing = (output: string): boolean => /platform not installed|Platform '[^'\n]+' not found|Error resolving FQBN|platform [\w:.-]+ is not installed|Unknown FQBN/i.test(output);
+
+/** Whether a core is among the ones `arduino-cli core list` printed. */
+export const coreListed = (list: string, core: string): boolean => list.split("\n").some((l) => l.trim().split(/\s+/)[0] === core);
 
 /** Values end up as argv entries; refuse anything that could be read as an option or a path trick. */
 export function safeArg(name: string, value: string | undefined): string | undefined {
@@ -175,17 +264,23 @@ export function installsRunning(): string[] {
   return [...jobs.keys()].map((k) => k.split(" ").slice(1).join(" ") || path.basename(k.split(" ")[0]!));
 }
 
+/** The hosts Deployable's installers download from: Zephyr and its SDK, Python packages, Renode. */
+const INSTALL_HOSTS = /^(?:(?:[a-z0-9-]+\.)*github\.com|(?:[a-z0-9-]+\.)*githubusercontent\.com|(?:[a-z0-9-]+\.)*pypi\.org|files\.pythonhosted\.org|(?:[a-z0-9-]+\.)*renode\.io|(?:[a-z0-9-]+\.)*antmicro\.com|(?:[a-z0-9-]+\.)*zephyrproject\.org)$/;
+
 /**
- * Why an install failed, in one line. An installer's output ends in whatever its last tool printed: a Python
+ * Why an install failed, in one line. `requested` is the host the install was downloading from, where that is known:
+ * it is named when the output names none of the installers' own hosts. An installer's output ends in whatever its last tool printed: a Python
  * traceback, or the body of a web reply, which on a managed network is a proxy's own page and may hold words
  * addressed to whoever reads it. Neither is passed on: only the refusal and the host, or the installer's own last
  * message, cut before any reply body.
  */
-export function installFailure(output: string): string {
+export function installFailure(output: string, requested?: string): string {
   const lines = cleanOutput(output).split("\n").map((l) => l.trimEnd()).filter((l) => l.trim());
   if (!lines.length) return "the installer stopped without saying why";
   const text = lines.join("\n");
-  const host = (near: string) => [...near.matchAll(/https?:\/\/([A-Za-z0-9.-]+)/g)].at(-1)?.[1];
+  // Only a host the installers really download from is named. Any other address in the output is from the body
+  // of a reply (a proxy's own page links to its maker's site), and naming it would blame a host nothing was asked of.
+  const host = (near: string) => [...near.matchAll(/https?:\/\/([A-Za-z0-9.-]+)/g)].map((m) => m[1]!.toLowerCase()).filter((h) => INSTALL_HOSTS.test(h)).at(-1) ?? requested;
   // A download that was answered with a refusal: the status and the host say all there is to say.
   const status = /(?:Failed to fetch:?|The requested URL returned error:?|HTTP Error|HTTP error|HTTP status(?: code)?|status code|returned HTTP)\s*:?\s*(\d{3})\b/i.exec(text) ?? /\bcurl: \(\d+\)[^\n]*?\b(\d{3})\b/.exec(text);
   if (status) {
@@ -239,7 +334,7 @@ export async function ensureRenode(signal?: AbortSignal, waitMs?: number): Promi
   if (!script) return "the emulator (Renode) is not installed on this machine";
   const r = await installOnce(script, [], 10 * 60_000, undefined, signal, waitMs);
   if ("waiting" in r) return stillInstalling("The emulator (Renode)", r.waiting);
-  if (r.exitCode !== 0 || !existsSync(path.join(own, ".installed"))) return `the emulator (Renode) could not be installed: ${installFailure(r.output)}.${notRetried(r)}`;
+  if (r.exitCode !== 0 || !existsSync(path.join(own, ".installed"))) return `the emulator (Renode) could not be installed: ${installFailure(r.output, "builds.renode.io or github.com (Renode's releases)")}.${notRetried(r)}`;
   onPath(own);
   return undefined;
 }
@@ -565,7 +660,7 @@ export async function ensureToolchain(board: string, onOutput?: (chunk: string) 
   const r = await installOnce(script, ["--sdk", b.toolchain], 30 * 60_000, onOutput, signal, waitMs);
   if ("waiting" in r) return stillInstalling(`The compiler for ${board} (${b.toolchain})`, r.waiting);
   const left = toolchainProblem(board);
-  return left ? `${left}\n\nInstalling it now did not work: ${installFailure(r.output)}.${notRetried(r)}` : undefined;
+  return left ? `${left}\n\nInstalling it now did not work: ${installFailure(r.output, "github.com (the Zephyr SDK's releases)")}.${notRetried(r)}` : undefined;
 }
 
 /* ───── Zephyr itself, and the modules a board needs ───── */
@@ -746,7 +841,8 @@ export function hostTestProblem(p: Pick<BuildParams, "system" | "environment">, 
  * Zephyr build names it and its build folder in full, since west is started elsewhere (see Step).
  */
 export function planBuild(action: BuildAction, p: BuildParams, dir: string = process.cwd()): Step[] {
-  const board = safeArg("board", p.board);
+  // An Arduino board is named in people's words ("Uno R4 WiFi") and turned into arduino-cli's own name by a table.
+  const board = p.system === "arduino-cli" ? undefined : safeArg("board", p.board);
   const env = safeArg("environment", p.environment);
   switch (p.system) {
     case "platformio": {
@@ -799,6 +895,19 @@ export function planBuild(action: BuildAction, p: BuildParams, dir: string = pro
       if (action === "build") return [{ cmd: "make", args: ["clean"], optional: true }, { cmd: "make", args: ["-j4"] }];
       if (action === "test") return [{ cmd: "make", args: ["test"] }];
       return [{ cmd: "make", args: ["clean"] }];
+    case "arduino-cli": {
+      if (action === "clean") return [{ removeDir: "build" }];
+      if (action === "test") throw new Error("NOT SUPPORTED BY DEPLOYABLE: running tests of an Arduino sketch. arduino-cli builds and uploads a sketch; it has no tests to run on this computer. Nothing was run or recorded.\nCARRY ON: the sketch's requirements are decided on the board: by what it prints (serial_capture), by a capture (recording) or by what the person sees (requirement_witness).");
+      const b = arduinoBoard(p.board);
+      if (!b) throw new Error(arduinoNeedsBoard(p.board));
+      // arduino-cli takes a sketch as a folder that holds a .ino file of the folder's own name, and nothing else.
+      const ino = sketchFile(dir);
+      const wanted = `${path.basename(path.resolve(dir))}.ino`;
+      if (!ino) throw new Error(`There is no sketch in ${path.resolve(dir)} yet. Write it as ${wanted} there (arduino-cli builds a folder that holds a .ino file with the folder's own name), then build again.`);
+      if (ino !== wanted) throw new Error(`The sketch file is ${ino}, and its folder is ${path.basename(path.resolve(dir))}: arduino-cli builds a folder only when its main .ino file has the folder's own name. Rename the file to ${wanted} (or the folder to ${ino.replace(/\.ino$/i, "")}), then build again.`);
+      // The firmware files are put in the sketch's own build folder (build/<maker.family.board>/), where upload finds them.
+      return [{ cmd: "arduino-cli", args: ["compile", "--fqbn", b.fqbn, "--export-binaries", ...(b.url ? ["--additional-urls", b.url] : []), path.resolve(dir)] }];
+    }
     case "cargo":
       if (action === "build") return [{ cmd: "cargo", args: ["build", "--release"] }];
       if (action === "test") {
@@ -829,6 +938,12 @@ export function planFlash(p: BuildParams, dir: string = process.cwd()): Step[] {
       return [{ cmd: "cmake", args: ["--build", "build", "--target", "flash"] }];
     case "make":
       return [{ cmd: "make", args: ["flash"] }];
+    case "arduino-cli": {
+      const b = arduinoBoard(p.board);
+      if (!b) throw new Error(arduinoNeedsBoard(p.board));
+      const built = path.join(path.resolve(dir), "build", b.fqbn.split(":").slice(0, 3).join("."));
+      return [{ cmd: "arduino-cli", args: ["upload", "--fqbn", b.fqbn, ...(port ? ["-p", port] : []), "--input-dir", built, ...(b.url ? ["--additional-urls", b.url] : []), path.resolve(dir)] }];
+    }
     case "cargo":
       return [{ cmd: "cargo", args: ["flash", "--release"] }];
   }
@@ -838,7 +953,7 @@ export interface StepsResult {
   ok: boolean;
   /** Complete output, kept as evidence. */
   report: string;
-  /** What a model needs to act on: on success the end of the output, on failure the diagnostics. */
+  /** What a model needs to act on: on success the end of the output, on failure the diagnostics, each line marked as data. */
   brief: string;
 }
 
@@ -869,6 +984,9 @@ export function summarize(output: string, ok: boolean): string {
   return tail(out.join("\n"), 5000);
 }
 
+/** What heads the output of a build or flash command wherever a model reads it. */
+export const BUILD_OUTPUT = `BUILD OUTPUT (${DATA_NOTE}):`;
+
 export async function runSteps(steps: Step[], cwd: string, signal?: AbortSignal, timeoutMs?: number, onOutput?: (chunk: string) => void): Promise<StepsResult> {
   const lines: string[] = [];
   const brief: string[] = [];
@@ -884,7 +1002,7 @@ export async function runSteps(steps: Step[], cwd: string, signal?: AbortSignal,
     // run() takes the secrets out of whatever environment it is given.
     const r: RunResult = await run(step.cmd, step.args, { cwd: step.cwd ?? cwd, signal, timeoutMs, onOutput, ...(step.env ? { env: { ...process.env, ...step.env } } : {}) });
     if (r.spawnError) {
-      const missing = `$ ${r.command}\nCould not start "${step.cmd}": ${r.spawnError}\nIs it installed and on PATH for the bridge process?`;
+      const missing = `$ ${r.command}\nCould not start "${step.cmd}": ${r.spawnError}\nThat program is not installed on this computer, or is not on its PATH.`;
       lines.push(missing);
       brief.push(missing);
       return done(false);
@@ -892,7 +1010,9 @@ export async function runSteps(steps: Step[], cwd: string, signal?: AbortSignal,
     const status = r.timedOut ? "TIMED OUT" : `exit code ${r.exitCode}`;
     const head = `$ ${r.command}\n[${status}, ${(r.durationMs / 1000).toFixed(1)} s]\n`;
     lines.push(head + tail(r.output.trim(), 64_000));
-    brief.push(head + summarize(r.output, r.exitCode === 0));
+    // What a build prints is the project's own (its scripts can print anything): every line of it is marked as data.
+    const said = summarize(r.output, r.exitCode === 0);
+    brief.push(`${head}${said.trim() ? `${BUILD_OUTPUT}\n${shownData(said)}` : "(no output)"}`);
     if (r.exitCode !== 0 && !step.optional) return done(false);
   }
   return done(true);
@@ -900,6 +1020,7 @@ export async function runSteps(steps: Step[], cwd: string, signal?: AbortSignal,
 
 const PROBES: { name: string; cmd: string; args: string[] }[] = [
   { name: "PlatformIO", cmd: "pio", args: ["--version"] },
+  { name: "Arduino CLI", cmd: "arduino-cli", args: ["version"] },
   { name: "Zephyr west", cmd: "west", args: ["--version"] },
   { name: "ESP-IDF", cmd: "idf.py", args: ["--version"] },
   { name: "CMake", cmd: "cmake", args: ["--version"] },
@@ -943,7 +1064,7 @@ export function buildFailureKind(report: string): BuildFailureKind {
 }
 
 /** The parts the simulated board has for a program to name, beside its own led0. */
-export const SIM_PARTS = "led0 to led3, sw0 and sw1, pwm_led0 to pwm_led3, and two analogue inputs (io-channels 0 and 1 under zephyr,user)";
+export const SIM_PARTS = "led0 to led3, sw0 and sw1, pwm_led0 to pwm_led3, two analogue inputs (io-channels 0 and 1 under zephyr,user), and pretend sensors for Zephyr's sensor API (ambient_temp0, die_temp0, humidity0, pressure0, light0, distance0, accel0, gyro0, magn0, sensor0, sensor1)";
 
 /**
  * A failed Zephyr build's cause in plain words, where its output shows one of the causes that the compiler's own

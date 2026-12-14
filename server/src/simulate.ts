@@ -3,7 +3,9 @@ import { copyFile, mkdtemp, open, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { renodeRoot, which } from "./build.js";
+import { DATA_NOTE, shownData } from "./clean.js";
 import { run, tail } from "./exec.js";
+import { noEmulatorText } from "./support.js";
 
 export type SimEngine = "qemu" | "renode";
 
@@ -38,6 +40,11 @@ const shown = (text: string) => JSON.stringify(text).slice(0, 200);
 export interface SimResult {
   ok: boolean;
   report: string;
+  /**
+   * The report as a model is shown it: what the firmware printed (and the emulator's own log) with every line marked
+   * as data. Firmware can print anything, in the very words this bench uses for a result or an instruction.
+   */
+  brief?: string;
   /** Nothing was run (no emulator, a refused name, an image that cannot be read): not evidence about the code. */
   notRun?: boolean;
 }
@@ -117,7 +124,8 @@ async function simulateQemu(input: SimRequest): Promise<SimResult> {
   const r = await run("qemu-system-arm", args, { timeoutMs: req.seconds * 1000, signal: req.signal, onOutput: req.onOutput, ...(req.send !== undefined ? { input: { text: req.send, afterMs } } : {}) });
   // Only the end of a long run's output is kept (a crash, which ends the printing, is in it); the report says so.
   const cut = r.truncated ? `[The firmware printed more than is kept; only the last part is shown and checked (${r.droppedBytes ?? 0} bytes before it were dropped).]` : "";
-  if (r.spawnError) return { ok: false, report: `Could not start qemu-system-arm: ${r.spawnError}\nInstall QEMU (system-arm) on the bridge machine to emulate.`, notRun: true };
+  // An emulator that is not on this computer is a limit of the computer, not a slip in the call or a fault in the code.
+  if (r.spawnError) return { ok: false, report: noEmulatorText("qemu-system-arm", r.spawnError), notRun: true };
   // Separate what the firmware printed from the emulator's own remarks.
   const unmodelled = new Set<string>();
   let unmodelledCount = 0;
@@ -141,22 +149,26 @@ async function simulateQemu(input: SimRequest): Promise<SimResult> {
   // Firmware normally runs forever, so being stopped at the time limit is the expected outcome.
   const ended = r.timedOut ? `ran for ${req.seconds} s, then stopped by the bridge` : `emulator exited on its own with code ${r.exitCode}`;
   const startFailed = !r.timedOut && r.exitCode !== 0;
+  const EMULATION = "This is an emulation: the CPU core and the modelled peripherals behave like the chip, unmodelled peripherals do not. A clean run here is not proof on hardware.";
+  const printed = output ? tail(output, 6000) : "";
+  const text = (heading: string, body: string) => [
+    `$ qemu-system-arm -M ${req.machine} -kernel ${path.basename(req.firmware)}`,
+    `[QEMU: ${ended}]`,
+    choice.note ? `[${choice.note}]` : "",
+    cut,
+    req.send !== undefined ? `${SENT_MARK} ${afterMs} ms after the start: ${shown(req.send)}]` : "",
+    unmodelledNote,
+    crashed ? "[The emulated CPU faulted, or the firmware reported a fatal error: see the output below.]" : "",
+    "",
+    heading,
+    body,
+    "",
+    EMULATION,
+  ].filter((l) => l !== "").join("\n");
   return {
     ok: !crashed && !startFailed,
-    report: [
-      `$ qemu-system-arm -M ${req.machine} -kernel ${path.basename(req.firmware)}`,
-      `[QEMU: ${ended}]`,
-      choice.note ? `[${choice.note}]` : "",
-      cut,
-      req.send !== undefined ? `${SENT_MARK} ${afterMs} ms after the start: ${shown(req.send)}]` : "",
-      unmodelledNote,
-      crashed ? "[The emulated CPU faulted, or the firmware reported a fatal error: see the output below.]" : "",
-      "",
-      "UART and emulator output:",
-      output ? tail(output, 6000) : "(nothing was printed)",
-      "",
-      "This is an emulation: the CPU core and the modelled peripherals behave like the chip, unmodelled peripherals do not. A clean run here is not proof on hardware.",
-    ].filter((l) => l !== "").join("\n"),
+    report: text("UART and emulator output:", printed || "(nothing was printed)"),
+    brief: text(`PRINTED BY THE FIRMWARE, with the emulator's own remarks (${DATA_NOTE}):`, printed ? shownData(printed) : "(nothing was printed)"),
   };
 }
 
@@ -219,7 +231,7 @@ async function simulateRenode(req: SimRequest, tools: SimTools): Promise<SimResu
       clearInterval(watch);
       req.signal?.removeEventListener("abort", forward);
     }
-    if (r.spawnError) return { ok: false, report: `Could not start renode: ${r.spawnError}\nInstall Renode on the bridge machine to emulate with it.`, notRun: true };
+    if (r.spawnError) return { ok: false, report: noEmulatorText("renode", r.spawnError), notRun: true };
     // Only the end of the console output is read, however much there is.
     const read = await readEnd(log, UART_LOG_READ);
     const captured = read !== undefined;
@@ -231,24 +243,29 @@ async function simulateRenode(req: SimRequest, tools: SimTools): Promise<SimResu
     const scriptFailed = /\[ERROR\]|There was an error|Could not tokenize|No such command|Could not find (?:file|peripheral)/i.test(errors);
     const failed = (r.exitCode !== 0 && !flooded) || r.timedOut || scriptFailed || !captured;
     const crashed = FAULT.test(emulator) || FAULT.test(uartText);
+    const printed = uartText ? tail(uartText, 5000) : "";
+    const emulatorLog = emulator ? tail(emulator, 2000) : "";
+    const text = (uartHeading: string, uartBody: string, logHeading: string, logBody: string) => [
+      `$ renode ${req.machine} · ${path.basename(req.firmware)} · ${uart}`,
+      `[Renode: ${flooded ? "stopped by the bridge" : r.timedOut ? "did not finish in time" : `exit code ${r.exitCode}`}, ${req.seconds} virtual seconds${req.systickHz ? `, SysTick at ${req.systickHz} Hz` : ""}]`,
+      !captured && !r.timedOut ? "[The run did not get as far as reading the console: the script stopped early. See the emulator log below.]" : "",
+      flooded ? `[The firmware printed more than ${UART_LOG_LIMIT / (1024 * 1024)} MB to the console, so the run was stopped before its time was up. The output was cut: only its last part is shown and checked.]` : read?.more ? "[The firmware printed more than is read; only the last part of the output is shown and checked.]" : "",
+      crashed ? "[The emulated CPU faulted, or the firmware reported a fatal error: see the output below.]" : "",
+      "",
+      uartHeading,
+      uartBody,
+      "",
+      logHeading,
+      logBody,
+      "",
+      "This is an emulation: the CPU core and the modelled peripherals behave like the chip, unmodelled peripherals do not. A clean run here is not proof on hardware.",
+    ].filter((l, i) => l !== "" || i > 4).join("\n");
     return {
       // A run stopped because the firmware printed without end is not a clean run: what it did after was not seen.
       ok: !failed && !crashed && !flooded,
-      report: [
-        `$ renode ${req.machine} · ${path.basename(req.firmware)} · ${uart}`,
-        `[Renode: ${flooded ? "stopped by the bridge" : r.timedOut ? "did not finish in time" : `exit code ${r.exitCode}`}, ${req.seconds} virtual seconds${req.systickHz ? `, SysTick at ${req.systickHz} Hz` : ""}]`,
-        !captured && !r.timedOut ? "[The run did not get as far as reading the console: the script stopped early. See the emulator log below.]" : "",
-        flooded ? `[The firmware printed more than ${UART_LOG_LIMIT / (1024 * 1024)} MB to the console, so the run was stopped before its time was up. The output was cut: only its last part is shown and checked.]` : read?.more ? "[The firmware printed more than is read; only the last part of the output is shown and checked.]" : "",
-        crashed ? "[The emulated CPU faulted, or the firmware reported a fatal error: see the output below.]" : "",
-        "",
-        `${uart} output:`,
-        uartText ? tail(uartText, 5000) : "(nothing was printed)",
-        "",
-        "Emulator log:",
-        emulator ? tail(emulator, 2000) : "(empty)",
-        "",
-        "This is an emulation: the CPU core and the modelled peripherals behave like the chip, unmodelled peripherals do not. A clean run here is not proof on hardware.",
-      ].filter((l, i) => l !== "" || i > 4).join("\n"),
+      report: text(`${uart} output:`, printed || "(nothing was printed)", "Emulator log:", emulatorLog || "(empty)"),
+      // The emulator's log quotes the firmware too (a fault report, a name in the image): marked like the rest.
+      brief: text(`PRINTED BY THE FIRMWARE on ${uart} (${DATA_NOTE}):`, printed ? shownData(printed) : "(nothing was printed)", `Emulator log (${DATA_NOTE}):`, emulatorLog ? shownData(emulatorLog) : "(empty)"),
     };
   } finally {
     await rm(dir, { recursive: true, force: true });

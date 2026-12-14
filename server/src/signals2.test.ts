@@ -82,12 +82,12 @@ describe("a delay from a button", () => {
   };
   it("is measured from presses by default, so a toggle on each press passes", () => {
     const [r] = checkSignals(run, [{ pin: "led0", measure: "delay_ms", after: "sw0", expect: 10, op: "<=" }]);
-    expect(r!.text).toBe("PASS pin led0 delay_ms: measured 0, required <= 10 within 2 %");
+    expect(r!.text).toBe("PASS pin led0 delay_ms after sw0: measured 0, required <= 10 (a limit: no tolerance beyond the run's 0.1 ms time step)");
   });
   it("from releases or any change when asked, counting the changes the pin did not answer", () => {
     const [release, any] = checkSignals(run, [{ pin: "led0", measure: "delay_ms", after: "sw0", edge: "release", expect: 10, op: "<=" }, { pin: "led0", measure: "delay_ms", after: "sw0", edge: "any", expect: 10, op: "<=" }]);
     // The firmware answers presses only: the change after each release is the next press's.
-    expect(release!.text).toBe("FAIL pin led0 delay_ms: measured 800, required <= 10 within 2 %; 1 of 3 releases of sw0 had no change of led0 after it (before the next release, or the end of the run)");
+    expect(release!.text).toBe("FAIL pin led0 delay_ms after sw0 (release): measured 800, required <= 10 (a limit: no tolerance beyond the run's 0.1 ms time step); 1 of 3 releases of sw0 had no change of led0 after it (before the next release, or the end of the run)");
     expect(any!.pass).toBe(false);
     expect(any!.text).toMatch(/^FAIL .*measured 0, .*; 3 of 6 changes of sw0 had no change of led0 after it/);
   });
@@ -400,6 +400,12 @@ int main(void)
       expect(after.ok).toBe(true);
       const run = after.run!;
       expect(run.lines.map((l) => l.text)).toContain("assert 1 user 42");
+      // With the project's own overlay for the simulated board, Deployable's pretend parts are left out: said, with
+      // what the run does not see of that file, so a check on led1 does not fail with no reason given.
+      expect(before.report).not.toContain("is applied to the simulated board");
+      expect(after.report).toMatch(/^This project's own boards\/native_sim_native_64\.overlay is applied to the simulated board, so Deployable's pretend parts \(led1 to led3, sw0, sw1, pwm_led0 to pwm_led3, ain0, ain1\) were not added/);
+      expect(after.report).toContain("\nNOT SUPPORTED BY DEPLOYABLE (simulated run): other devices declared there for the simulated board");
+      expect(after.board!.pins.map((x) => x.name)).toEqual(["led0"]);
       expect(run.lines).toContainEqual({ ms: 0, text: "@pin gpio_emul 0 7000 1" });
       expect(run.lines).toContainEqual({ text: "@pin gpio_emul 0 5000 1" });
       expect(run.pins.map((p) => Number(p.ms.toFixed(1)))).toEqual([0, 100.1, 200.2, 300.3, 400.4]);
@@ -416,11 +422,11 @@ describe("review: inputs, unanswered presses, PWM names, levels past the end, li
     // The recorder sets resting levels at 0 only; an input asked for at 1 ms is played at 1 ms.
     const run = parseRun("@in gpio_emul 8 0 1 1\n@in gpio_emul 8 1000 0 1\n@pin gpio_emul 0 1500 1\n", board, 1);
     expect(run.inputs).toEqual([{ name: "sw0", ms: 0, level: 0 }, { name: "sw0", ms: 1, level: 1 }]);
-    expect(checkSignals(run, [{ pin: "led0", measure: "delay_ms", after: "sw0", expect: 0.5, op: "<=" }])[0]!.text).toBe("PASS pin led0 delay_ms: measured 0.5, required <= 0.5 within 2 %");
+    expect(checkSignals(run, [{ pin: "led0", measure: "delay_ms", after: "sw0", expect: 0.5, op: "<=" }])[0]!.text).toBe("PASS pin led0 delay_ms after sw0: measured 0.5, required <= 0.5 (a limit: no tolerance beyond the run's 0.1 ms time step); the pin went to 1 each time");
   });
   it("says a press the pin did not answer may have been cut off by the end of the run", () => {
     const run: SignalRun = { seconds: 3, pins: [{ name: "led0", ms: 600, level: 1 }], inputs: [{ name: "sw0", ms: 0, level: 0 }, { name: "sw0", ms: 500, level: 1 }, { name: "sw0", ms: 700, level: 0 }, { name: "sw0", ms: 2950, level: 1 }], lines: [] };
-    expect(checkSignals(run, [{ pin: "led0", measure: "delay_ms", after: "sw0", expect: 150, op: "<=" }])[0]!.text).toBe("FAIL pin led0 delay_ms: measured 100, required <= 150 within 2 %; 1 of 2 presses of sw0 had no change of led0 after it (before the next press, or the end of the run)");
+    expect(checkSignals(run, [{ pin: "led0", measure: "delay_ms", after: "sw0", expect: 150, op: "<=" }])[0]!.text).toBe("FAIL pin led0 delay_ms after sw0: measured 100, required <= 150 (a limit: no tolerance beyond the run's 0.1 ms time step); the pin went to 1 each time; 1 of 2 presses of sw0 had no change of led0 after it (before the next press, or the end of the run)");
   });
   it("points a pin check that names a PWM output, or a PWM measure given to a pin, at pwm", () => {
     const run: SignalRun = { seconds: 1, names: ["led0"], pins: [], inputs: [], lines: [], pwm: [{ name: "pwm_led0", ms: 0, periodUs: 20000, pulseUs: 1000 }] };
@@ -432,7 +438,7 @@ describe("review: inputs, unanswered presses, PWM names, levels past the end, li
     const run: SignalRun = { seconds: 1, names: ["led0"], pins: [{ name: "led0", ms: 10, level: 1 }], inputs: [], lines: [], pwm: [{ name: "pwm_led0", ms: 0, periodUs: 20000, pulseUs: 10000 }] };
     const [past, end, duty] = checkSignals(run, [{ pin: "led0", measure: "level", atMs: 5000, expect: 1 }, { pin: "led0", measure: "level", atMs: 1000, expect: 1 }, { pwm: "pwm_led0", measure: "duty_at_percent", atMs: 3000, expect: 50 }]);
     expect(past!.pass).toBe(false);
-    expect(past!.text).toBe("FAIL pin led0 level at 5000 ms: nothing to measure: the run covered only 1 s, so 5000 ms is past its end; run for longer.");
+    expect(past!.text).toBe("NOT JUDGED pin led0 level at 5000 ms: the run covered only 1 s, so 5000 ms is past its end. This is a fault of the check, not of the code: fix the check (run for longer with seconds, or give an atMs inside the run).");
     expect(end!.pass).toBe(true);
     expect(duty!.pass).toBe(false);
     expect(duty!.text).toContain("the run covered only 1 s, so 3000 ms is past its end");

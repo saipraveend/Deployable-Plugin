@@ -42,13 +42,17 @@ describe("a board Zephyr does not know", () => {
 });
 
 describe("what a failed build for the pretend board failed on", () => {
-  it("a sensor alias the pretend board lacks", () => {
-    const l = simBuildLimit("/w/src/main.c:9:35: error: '__device_dts_ord_DT_N_ALIAS_ambient_temp0_ORD' undeclared here (not in a function)");
-    expect(l).toEqual({ kind: "device", name: "ambient_temp0", as: "DT_ALIAS(ambient_temp0)" });
+  it("a device alias the pretend board lacks, with the pretend sensors' names to use where it is a sensor", () => {
+    const l = simBuildLimit("/w/src/main.c:9:35: error: '__device_dts_ord_DT_N_ALIAS_bme280_ORD' undeclared here (not in a function)");
+    expect(l).toEqual({ kind: "device", name: "bme280", as: "DT_ALIAS(bme280)" });
     const t = simBuildLimitText(l!);
-    expect(t).toMatch(/^NOT SUPPORTED BY DEPLOYABLE \(simulated run\): the device ambient_temp0 \(DT_ALIAS\(ambient_temp0\)\)\./);
-    expect(t).toContain("#if DT_HAS_ALIAS(ambient_temp0)");
-    expect(t).toMatch(/\nCARRY ON: /);
+    expect(t).toMatch(/^NOT SUPPORTED BY DEPLOYABLE \(simulated run\): the device bme280 \(DT_ALIAS\(bme280\)\)\./);
+    expect(t).toContain("#if DT_HAS_ALIAS(bme280)");
+    expect(t).toMatch(/\nCARRY ON: if bme280 is a sensor .*ambient_temp0, .*accel0/);
+  });
+  it("a pretend sensor's own name is a part of the board, not a limit", () => {
+    expect(simBuildLimit("error: '__device_dts_ord_DT_N_ALIAS_ambient_temp0_ORD' undeclared here")).toBeUndefined();
+    expect(unmodelledNames("DEVICE_DT_GET(DT_ALIAS(ambient_temp0)); DEVICE_DT_GET(DT_ALIAS(accel0)); DEVICE_DT_GET(DT_CHOSEN(zephyr_console));")).toEqual([]);
   });
   it("a chosen display", () => {
     const l = simBuildLimit("error: '__device_dts_ord_DT_N_CHOSEN_zephyr_display_ORD' undeclared");
@@ -64,7 +68,7 @@ describe("what a failed build for the pretend board failed on", () => {
   it("console input that does not link", () => {
     const l = simBuildLimit("/usr/bin/ld: app/libapp.a(main.c.obj): in function `main':\nmain.c:(.text+0x1c): undefined reference to `__device_dts_ord_18'");
     expect(l).toEqual({ kind: "console", name: "__device_dts_ord_18" });
-    expect(simBuildLimitText(l!)).toMatch(/^NOT SUPPORTED BY DEPLOYABLE \(simulated run\): .*cannot type into the console/s);
+    expect(simBuildLimitText(l!)).toMatch(/^NOT SUPPORTED BY DEPLOYABLE \(simulated run\): a device the pretend board describes but has no driver for .*a console that prints and can be typed into/s);
   });
   it("a display driver that needs SDL2 on this computer", () => {
     const l = simBuildLimit("CMake Error at /usr/share/cmake/Modules/FindPkgConfig.cmake:645 (message):\n  None of the required 'sdl2' found");
@@ -115,14 +119,24 @@ describe("the kinds of part a simulated run sees", () => {
     expect(reachOf("Blink led0 every 500 ms").modelled).toEqual(["a light or LED"]);
     expect(requirementReach("Print the ADC voltage every second when the button is pressed").verdict).toBe("modelled");
   });
-  it("a sensor on a bus is the bus device, not an analogue input", () => {
+  it("a sensor on a bus is the sensor, which a pretend one stands in for; the bus is no second part", () => {
     const r = requirementReach("Read the temperature from the BME280 over I2C every second");
+    expect(r.verdict).toBe("modelled");
+    expect(r.reach).toEqual({ modelled: ["an analogue input or sensor"], unmodelled: [] });
+    expect(requirementReach("Turn the fan on when the accelerometer reads more than 2 g").verdict).toBe("modelled");
+  });
+  it("a bus with no sensor on it, or with a display's chip, is not modelled", () => {
+    const r = requirementReach("Write the count to the EEPROM over I2C every minute");
     expect(r.verdict).toBe("unsupported");
-    expect(r.why).toMatch(/a sensor or device on an I2C or SPI bus/);
+    expect(r.why).toMatch(/a device on an I2C or SPI bus/);
+    expect(reachOf("Read the BME280 and show it on the SSD1306 over I2C").unmodelled).toContain("a device on an I2C or SPI bus");
+  });
+  it("typed commands are read by the pretend console, so they are modelled", () => {
+    expect(requirementReach("Typing 'led on' on the console turns the LED on and prints OK").verdict).toBe("modelled");
+    expect(reachOf("Echo each typed character back on the console").unmodelled).toEqual([]);
   });
   it.each([
     ["Show the count on the OLED display", "a display"],
-    ["Echo each typed character back on the console", "typed console input"],
     ["Send a CAN frame with id 0x123 every 100 ms", "a CAN bus"],
     ["Enumerate as a USB HID keyboard", "USB"],
     ["Advertise over Bluetooth", "a radio or network link"],
@@ -134,7 +148,7 @@ describe("the kinds of part a simulated run sees", () => {
     ["Spin the stepper motor one turn", "a motor"],
   ])("%s: not modelled (%s)", (words, kind) => expect(reachOf(words).unmodelled).toContain(kind));
   it("a requirement that speaks of both is mixed: the agent decides, by the rule's note", () => {
-    expect(requirementReach("Read the BME280 over I2C and print the temperature every second").verdict).toBe("mixed");
+    expect(requirementReach("Read the BME280 over I2C and show the temperature on the OLED display").verdict).toBe("mixed");
   });
   it("a time outside what a run measures cannot be decided by one", () => {
     expect(milliseconds("3600", "s")).toBe(3_600_000);
@@ -154,9 +168,16 @@ describe("the kinds of part a simulated run sees", () => {
 });
 
 describe("what a run is given and what it never sees", () => {
-  it("only buttons and analogue inputs can be driven", () => {
-    expect(unmodelledInputs(["sw0", "ain1", "uart0"])).toEqual(["uart0"]);
-    expect(unmodelledInputsText(["uart0"])).toMatch(/^NOT SUPPORTED BY DEPLOYABLE \(simulated run\): the input "uart0" \(typed console input\)\./);
+  it("buttons, analogue inputs, the pretend sensors and the console can be driven, and nothing else", () => {
+    expect(unmodelledInputs(["sw0", "ain1", "console", "ambient_temp0", "accel0.accel_z", "sensor1", "uart0", "can0"])).toEqual(["uart0", "can0"]);
+    const t = unmodelledInputsText(["uart0"]);
+    expect(t).toMatch(/^NOT SUPPORTED BY DEPLOYABLE \(simulated run\): the input "uart0"\./);
+    expect(t).toContain("typed input goes to the console only: name it console");
+    expect(t).toMatch(/\nCARRY ON: /);
+  });
+  it("a sensor and a console read are no longer settings whose effects go unseen; the async serial calls are", () => {
+    expect(unseenSettings("CONFIG_SENSOR=y\nCONFIG_SHELL=y\nCONFIG_UART_INTERRUPT_DRIVEN=y\nCONFIG_CONSOLE_GETLINE=y\n")).toEqual([]);
+    expect(unseenSettings("CONFIG_UART_ASYNC_API=y\n")[0]).toMatchObject({ setting: "CONFIG_UART_ASYNC_API" });
   });
   it("settings whose effects are never seen are named once each", () => {
     const found = unseenSettings("CONFIG_GPIO=y\nCONFIG_BT=y\nCONFIG_BT_PERIPHERAL=y\nCONFIG_I2C=y\n# CONFIG_CAN=y\nCONFIG_DISPLAY=n\n");
@@ -165,7 +186,7 @@ describe("what a run is given and what it never sees", () => {
     expect(unseenSettingsText([])).toBe("");
   });
   it("devicetree names the pretend board lacks are found in the source, outside comments", () => {
-    expect(unmodelledNames("#define LED DT_ALIAS(led0)\n// DT_ALIAS(old_thing)\nconst struct device *t = DEVICE_DT_GET(DT_ALIAS(ambient_temp0));\nDT_CHOSEN(zephyr_display)")).toEqual(["ambient_temp0", "zephyr_display"]);
+    expect(unmodelledNames("#define LED DT_ALIAS(led0)\n// DT_ALIAS(old_thing)\nconst struct device *t = DEVICE_DT_GET(DT_ALIAS(bme280));\nDT_CHOSEN(zephyr_display)")).toEqual(["bme280", "zephyr_display"]);
   });
   it("a result for a requirement Deployable cannot decide is refused in the same form", () => {
     expect(noResultFor("R2", "Temperature", "BME280 over I2C")).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: a result for R2 \(Temperature: BME280 over I2C\)\.\n.*\nCARRY ON: .*requirement_witness/);
@@ -184,5 +205,45 @@ describe("a register trace or a serial port that is not to be had", () => {
     const t = noSerialPortText("/dev/ttyACM0", "ENOENT: no such file or directory, open '/dev/ttyACM0'");
     expect(t).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE: reading the board's serial port \(\/dev\/ttyACM0 could not be opened/);
     expect(t).toMatch(/\nCARRY ON: .*requirement_witness/);
+  });
+});
+
+describe("an emulated run that cannot be made", () => {
+  it("says an emulator that is not on this computer as a limit of the computer", async () => {
+    const { noEmulatorText, noEmulatedRunText } = await import("./support.js");
+    const q = noEmulatorText("qemu-system-arm", "spawn qemu-system-arm ENOENT");
+    expect(q).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE: emulated runs on QEMU \(qemu-system-arm could not be started here: spawn qemu-system-arm ENOENT\)\./);
+    expect(q).toContain("apt install qemu-system-arm");
+    expect(q).toContain("Nothing was run or recorded.");
+    expect(q).toMatch(/\nCARRY ON: .*ask before installing anything/);
+    expect(noEmulatorText("renode", "spawn renode ENOENT.")).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE: emulated runs on Renode \(renode could not be started here: spawn renode ENOENT\)\./);
+    const none = noEmulatedRunText("STM32G431 (NUCLEO-G431RB)", "stm32g431-nucleo-baremetal");
+    expect(none).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: an emulated run of the STM32G431 \(NUCLEO-G431RB\) \(no emulator Deployable uses models this chip; this folder holds the starter stm32g431-nucleo-baremetal\)\./);
+    expect(none).toContain("The program runs on the board only. Nothing was run or recorded.");
+    expect(none).toMatch(/\nCARRY ON: .*serial_capture.*requirement_witness/);
+  });
+});
+
+describe("what a simulated run needs of this computer", () => {
+  it("names the programs that are missing, before any code is written", async () => {
+    const { missingToolsLimit, RUN_TOOLS } = await import("./support.js");
+    expect(RUN_TOOLS).toEqual(["gcc", "cmake", "ninja", "python3", "git"]);
+    expect(missingToolsLimit([])).toBeUndefined();
+    const t = notSupportedText(missingToolsLimit(["gcc", "ninja"])!);
+    expect(t).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET: simulated runs \(gcc, ninja are not installed on this computer, and a simulated run needs them\)\./);
+    expect(t).toMatch(/\nCARRY ON: .*ask before installing anything; call verify once they are there/);
+    expect(notSupportedText(missingToolsLimit(["git"])!)).toContain("git is not installed on this computer, and a simulated run needs it");
+  });
+
+  it("takes a Zephyr of 3.7 or later, and says an older tree or a folder that is none", async () => {
+    const { zephyrTreeLimit } = await import("./support.js");
+    expect(zephyrTreeLimit("4.1.0", "/z")).toBeUndefined();
+    expect(zephyrTreeLimit("3.7.0", "/z")).toBeUndefined();
+    expect(zephyrTreeLimit("10.0.0", "/z")).toBeUndefined();
+    const old = notSupportedText(zephyrTreeLimit("3.5.0", "/opt/zephyr")!);
+    expect(old).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE: simulated runs with Zephyr 3\.5\.0 \(ZEPHYR_BASE is \/opt\/zephyr; the simulated board Deployable uses needs Zephyr 3\.7 or later\)\./);
+    expect(old).toContain("without ZEPHYR_BASE set and Deployable uses its own Zephyr");
+    expect(old).toContain("Nothing was run, decided or recorded.");
+    expect(notSupportedText(zephyrTreeLimit(undefined, "/tmp/x")!)).toMatch(/simulated runs with this Zephyr tree \(ZEPHYR_BASE is \/tmp\/x, which has no VERSION file/);
   });
 });

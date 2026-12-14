@@ -1,7 +1,13 @@
-# Deployable for Claude Code
+# Deployable for Claude Code (beta)
 
-You say what a device should do. Claude writes the firmware. Deployable holds it to what you asked, builds it,
-runs it on pretend pins, and tells you which requirements were shown to work, by what, and which were not.
+Deployable is a plugin for Claude Code that holds firmware to what you asked for. You say what a device should do;
+Claude writes the code; Deployable keeps a requirement list in your own words, builds the code, runs Zephyr
+applications on pretend pins, and measures each timing and count from the run. It then tells you which requirements
+were shown to work, by what (a rule over the run, your word at the board, or a judgement, marked as such), and which
+were not checked at all.
+
+This is a beta, version 0.3.0. [What is supported](#what-is-supported) and [Known limits](#known-limits) say
+plainly what has been tried and what has not.
 
 ## Install
 
@@ -10,26 +16,102 @@ claude plugin marketplace add saipraveend/deployable-plugin
 claude plugin install deployable@deployable
 ```
 
-Then, in any folder:
+It needs Node.js 20 or newer on the PATH (`node`). Then, in any folder, start Claude Code and ask:
 
 > Zephyr, no board yet. Blink the LED twice a second and print a counter once a second.
 
-The first Zephyr request sets Zephyr up on the machine (about 500 MB from github.com and pypi.org, once, into
-`~/.deployable/zephyr`). Simulated runs need Linux, or Windows with WSL.
+## The first run
 
-## What it does, and what it does not
+- The first Zephyr request sets Zephyr 4.1.0 up on this computer: **about 500 MB from github.com and pypi.org,
+  once, into `~/.deployable/zephyr`, a few minutes** on a fast line. It needs `python3`, `git`, `cmake`, `ninja`
+  and a C compiler (`gcc`) already installed; no administrator rights. If the download is cut short, the next
+  request carries on where it stopped.
+- The first build for a real board also downloads that board's compiler from the Zephyr SDK (100 to 200 MB) and
+  the chip maker's Zephyr module.
+- The first register trace downloads Renode (about 85 MB) into `~/.deployable/renode`.
+- Later runs need no download. Most of a run's time is the build.
+- **Deployable runs the project's build scripts and the built program on your computer, with your rights and
+  without a sandbox.** Use it on projects you trust. See [What runs on your computer](#what-runs-on-your-computer).
 
-- **Zephyr applications** are planned, run on pretend pins, checked, and built for your board.
-- **Other frameworks** (Arduino, ESP-IDF, PlatformIO, STM32Cube HAL, FreeRTOS, Mbed, Rust, MicroPython, the Pico SDK,
-  bare metal, Linux on a single-board computer) are planned and held to your words in the same way, but **not
-  simulated**. For those, Deployable builds the project where its build tool knows the build system (make, CMake,
-  PlatformIO, ESP-IDF, cargo), programs a board plugged into this computer when you allow it, reads the board's
-  serial port, judges a logic-analyser capture, and records what you see at the board. Claude writes the code in the
-  framework you asked for.
-- **Bare-metal starter code** for a few Arm chips is included; it runs in QEMU or Renode, where only what the
-  program prints is read (no pins).
-- When Deployable cannot do a part of a request, its reply says `NOT SUPPORTED BY DEPLOYABLE`, says what it still
-  does, and Claude carries on without claiming a result for that part.
+## What is supported
+
+"Tested" means the authors ran it, on Linux x86-64. "Not tested" means the code is there and has automated tests
+with stand-ins, but the authors have not run it against the real thing.
+
+| What | What Deployable does | State |
+|---|---|---|
+| **Zephyr on pretend pins** (`native_sim`, no board) | Builds the application as a program of this computer and runs it with pretend parts: LEDs `led0` to `led3`, buttons `sw0` and `sw1` (pressed and released at times Claude chooses), PWM outputs `pwm_led0` to `pwm_led3`, analogue inputs `ain0` and `ain1` (a voltage, 0 to 3.3 V, set at once or as a ramp), pretend sensors read through Zephyr's sensor API (`ambient_temp0`, `humidity0`, `pressure0`, `light0`, `distance0`, `accel0`, `gyro0`, `magn0` and others, each reading the values Claude scripts for it: steps and ramps), a console that prints and can be typed into (lines typed at times Claude chooses; Zephyr's shell works on it), and printed lines. Each timing and count is measured in simulated time, in steps of 0.1 ms, for up to 600 s, and decided by arithmetic, over the whole run or a part of it ("within 50 ms of the press at 2 s", "nothing toggles in the first second", "the fan pin turns on within 100 ms of the temperature passing 30 °C", "typing led on turns the LED on and prints OK"). A PWM output's period, pulse width and duty are read as the program set them; printed lines are timed (one every 1000 ms, one within 20 ms of another). A program that loops without ever sleeping is stopped after a few seconds and reported as that. | Tested. Linux only (Windows: inside WSL). |
+| **Zephyr build for your board** | Builds the image for any board Zephyr 4.1.0 knows (`nucleo_g431rb`, `nrf52840dk/nrf52840`, `rpi_pico`, …), installs the compiler it needs, and gives you the firmware file with how to put it on the board. | Tested for Arm boards (STM32, nRF52, RP2040). A board whose compiler cannot be installed is said so, and the rest of the result stands. |
+| **Register trace** (Renode) | Runs the board image on a bare processor core and lists the registers it writes, by name, and the interrupts it enables: a check that the image sets up the parts your request needs. Nothing the hardware would do in answer is modelled, and it is not a run on the board. | Tested. Chips with an Arm Cortex-M0, M0+, M3, M4, M7, M23 or M33 core that have a description (SVD) in an Arm CMSIS pack. Linux x86-64 only. |
+| **Flash** | Programs a board plugged into this computer, with the project's own tool: `west flash` (Zephyr; the board's programmer, such as OpenOCD, pyOCD or J-Link, must be installed), `pio run -t upload`, `idf.py flash`, `make flash`, `cmake --build build --target flash`, `cargo flash`. Asks you first, every time. | Not tested on a real board. |
+| **Serial** | Reads a board's serial port for up to 60 s, can send text to it, and decides a printed-line requirement by what the board really printed: a matching line, how many, the time between them, or one line within so many ms of another. Those times are when each line reached this computer, with the USB link's own jitter of a few ms, not the board's clock. Asks you first, every time. | Tested against a pretend port only, not a real board. |
+| **Logic-analyser recordings** | Judges a VCD file (sigrok, PulseView, Wokwi) or a logic analyser's CSV, up to 32 MB and 64 signals, with the same checks as a simulated run. It counts as hardware only when you confirm it was captured on your board. | Tested with files made by hand and by simulators, not with a capture from a real analyser. |
+| **What you see at the board** | Records your own words ("the LED blinks about twice a second") against a requirement, as your word. Asks you first, every time. | Tested. |
+| **Bare-metal starter code** | Start-up code for six Arm chips (STM32G431, STM32F405, STM32F205, STM32F100, nRF51822, LM3S6965), built with `make` and run in QEMU or Renode, where only what the program prints is read. No pins, no pin timing. | Tested in QEMU. |
+| **Other frameworks**: Arduino, ESP-IDF, PlatformIO, STM32Cube HAL, FreeRTOS, Mbed, Rust, MicroPython, CircuitPython, the Pico SDK, Linux on a single-board computer | **Does:** holds the requirements to your words; builds the project where its build system is one of `make`, CMake, PlatformIO (`pio run`), ESP-IDF (`idf.py`), `cargo` or, for an Arduino sketch, `arduino-cli compile` for the board you name (uno, nano, esp32, pico and other common names, or arduino-cli's own), and that tool is installed; flash (`arduino-cli upload`, `pio run -t upload`, `idf.py flash`); serial; judges recordings; records your word. Claude writes the code in the framework you asked for. **Does not:** run it simulated. No requirement is decided until the code has run on your board. It does not install these tools: where `arduino-cli`, a board's core or `pio` is missing it says so, lists the exact commands that install it, and carries on. A MicroPython program has nothing to build. | Planning: tested. Builds and uploads with arduino-cli, PlatformIO, ESP-IDF and cargo: not tested by the authors with the real tools or a real board (the arduino-cli and pio commands are tested against stand-ins that record what they are asked). |
+| **Linux** | Everything above. | Tested (x86-64). |
+| **macOS** | No simulated run and no register trace. Deployable still plans, builds for the board, writes the page, flashes, reads serial, and records your word. | Not tested by the authors. |
+| **Windows** | Inside WSL it is Linux. Outside WSL, `verify` installs and runs nothing and says so. | Not tested by the authors. |
+| **Claude Code on the web** | A cloud session has no board: flash and serial are not possible there. Claude sends you the firmware file and records what you see. | Tested. |
+
+When Deployable cannot do a part of a request, its reply has a line starting `NOT SUPPORTED BY DEPLOYABLE`, says
+what it still does, and Claude carries on without claiming a result for that part.
+
+## Try these
+
+Each works today with no board, on Linux. They use only the pretend board's parts.
+
+1. > Zephyr, no board yet. Blink the LED twice a second and print a counter once a second.
+2. > Zephyr, no board yet. When I press the button the LED toggles. Ignore bounces shorter than 20 ms.
+3. > Zephyr, no board. Fade an LED in and out every 2 seconds with PWM.
+4. > Zephyr, no board. Read the potentiometer on the ADC; when it is above half scale turn the LED on, otherwise off. Print the millivolts every 500 ms.
+5. > Zephyr, no board. Morse code SOS on the LED, dot 200 ms, repeating.
+6. > Zephyr for a Raspberry Pi Pico I do not have with me. Blink the on-board LED 4 times a second, and give me the firmware file.
+7. > Zephyr, no board. Read the temperature sensor every 50 ms; when it goes above 30 °C turn the fan pin on within 100 ms, and off again below 30 °C.
+8. > Zephyr, no board. Typing "led on" on the console turns the LED on and prints OK; "led off" turns it off; anything else prints ERR.
+
+Claude may first ask about what a request leaves open (which LED, what counts as a blink). To see a failure
+reported, ask Claude afterwards to change a period in the code without changing the requirement, and run it again.
+To see what happens outside Zephyr, try "Arduino Uno sketch: blink the built-in LED once a second": the
+requirements are recorded, the sketch is written as a sketch, and nothing is reported as checked.
+
+## Known limits
+
+- **A simulated pass is not a pass on hardware.** The pretend board has no electrical behaviour: no voltages on
+  pins, no switch bounce unless Claude presses the button that way, no clock error, no load.
+- The simulated run sees only the pretend parts named above. A pretend sensor shows what the program does with a
+  reading: the sensor chip, its driver and its I2C or SPI bus are not modelled, sensor triggers are not offered, and
+  on your board the sensor's name (an alias such as `ambient-temp0`) must point at the real part. Other I2C or SPI
+  devices, a display, a second serial port, the UART async API, CAN, USB, Bluetooth, Wi-Fi, a motor's movement,
+  settings kept across a reset, sleep modes and a watchdog are not modelled. A requirement about one of them is listed as "not supported", its code is still written, and
+  it is left for you to check at the board.
+- Times shorter than 0.1 ms or longer than 600 s are not measured by a simulated run.
+- Only Zephyr is simulated. For every other framework nothing is decided before the code runs on your board.
+- The register trace shows what the image writes to the chip, not what the chip does. An interrupt an input would
+  raise does not fire, and no timing is modelled.
+- An emulated run of the bare-metal starter code returns printed text only.
+- Boards are the ones in Zephyr 4.1.0. A board Zephyr does not have is said so and not built for.
+- **Not tested by the authors:** a real board (flashing, a real serial port, a real analyser capture); macOS;
+  Windows; builds with PlatformIO, ESP-IDF, cargo or for Arduino. Reports from these are what the beta is for.
+- The requirement rules read your words by fixed rules, not by a model. They can ask for a correction that looks
+  pedantic (a figure whose unit changed, a statement no requirement covers); Claude fixes the list and calls again.
+- Records are signed with a key on this computer. A `.deployable/` folder copied from another computer shows as
+  "recorded on another computer, not counted here" until `verify` runs again.
+- The workbench page loads its fonts from Google Fonts when it is opened.
+- Nothing here has been certified. Do not rely on it alone for a device that can hurt someone.
+
+## Reporting a problem
+
+Open an issue at <https://github.com/saipraveend/deployable-plugin/issues/new/choose>. There are two forms:
+
+- **Something went wrong**: a request handled badly, a wrong result, a tool that failed. It asks for your request
+  as you typed it, what happened, the board and framework, and where Claude Code was running.
+- **Deployable said "not supported"**: something you wanted checked that it could not check. Paste the
+  `NOT SUPPORTED BY DEPLOYABLE` line; these decide what is built next.
+
+The last lines of `.deployable/evidence.jsonl` in the project folder usually show the cause. They hold your code's
+output and your request: leave out anything private. Security problems go through the repository's **Security**
+tab, not a public issue ([SECURITY.md](SECURITY.md)).
 
 ## What runs on your computer
 
@@ -98,11 +180,12 @@ npm run check
 ```
 
 `npm run bundle` rebuilds `plugin/deployable-connector.cjs` from `server/src`; the plugin is installed straight
-from this repository, so that file is what people run. **A pull request does not edit the bundle**: change
-`server/src`, and a maintainer rebuilds it with `npm run bundle` after review (a change to the bundle in a pull
-request is not reviewable and is not merged). `.claude/skills/firmware/SKILL.md` is a copy of the plugin's skill,
-kept in step by `npm run skill`, so that a session opened on this repository has the skill too. Opening this
-repository in Claude Code asks before starting its own copy of the server (`.mcp.json`).
+from this repository, so that file is what people run. A change to `server/src` is committed together with the
+rebuilt bundle, and CI builds the bundle again from the source and fails if the committed file differs, so the
+bundle can never hold anything the source does not. [CONTRIBUTING.md](CONTRIBUTING.md) has the short version.
+`.claude/skills/firmware/SKILL.md` is a copy of the plugin's skill, kept in step by `npm run skill`, so that a
+session opened on this repository has the skill too. Opening this repository in Claude Code asks before starting
+its own copy of the server (`.mcp.json`).
 
 The self-hosted bridge mode (the same file without `--stdio`) takes its token from `DEPLOYABLE_BRIDGE_TOKEN`, or
 makes one in `~/.deployable/bridge-token`; it is not accepted on the command line, and is printed only to a

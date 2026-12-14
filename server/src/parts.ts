@@ -295,6 +295,8 @@ export function personsWords(record: { request: string; answers: { question: str
 /** Common words of the languages read here, beside the words for parts and the units of time: enough to tell them. */
 const COMMON = new Set(fold([
   "the a an and to of every each when while is it on in with per then once twice times second seconds",
+  "no not for my at from this that these want need please make should must be have has own into after before if or but so by up off out",
+  "board project code print prints blink blinks toggle toggles turn turns repeating repeat press pressed button light",
   "el la los las y de cada por con cuando un una veces segundo segundos",
   "le les et chaque par avec quand une fois seconde secondes toutes",
   "der die das und jede jeden jedes mit wenn ein eine pro mal sekunde sekunden",
@@ -311,6 +313,15 @@ const COMMON = new Set(fold([
  * words. A request in another language (Polish, Turkish, Arabic, Thai, …) is not, and then nothing is concluded from
  * which parts it names: the reply says so, and the agent checks that itself.
  */
+/** Units and the names of frameworks, tools and chip families: written the same in every language, so they say nothing about which one a request is in. */
+const NEUTRAL = new Set((
+  "ms us ns s hz khz mhz v mv ma ua mm cm kb mb baud rpm " +
+  "zephyr arduino qemu cortex makefile cmake kconfig devicetree platformio espidf esp idf freertos rtos hal mbed rust embassy micropython circuitpython pico sdk linux " +
+  "stm nucleo discovery bluepill nrf nordic rpi raspberry pi uno nano mega teensy feather avr atmega attiny msp pic risc riscv arm thumb " +
+  "verilog systemverilog vhdl fpga ice icestick lattice xilinx yosys nextpnr " +
+  "gpio pwm adc dac uart usart spi can usb i2c i2s ble wifi led leds rgb oled lcd mcu cpu ram rom irq isr dma rtc nvs ota sos ok morse c cpp ino ioc elf hex bin uf"
+).split(/\s+/));
+
 export function partsReadable(text: string): boolean {
   const letters = [...text.normalize("NFKC").matchAll(/\p{L}/gu)].map((m) => m[0]);
   if (!letters.length) return true;
@@ -318,7 +329,13 @@ export function partsReadable(text: string): boolean {
   // Letters of scripts these words are not in (Arabic, Thai, Greek, …) beside a few Latin ones ("LED"): not read.
   if (share(/[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Devanagari}]/u) < 0.7) return false;
   if (share(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Devanagari}]/u) >= 0.3) return true;
-  const words = wordsIn(text).filter((w) => /\p{L}/u.test(w) && !UNSPACED.test(w));
+  // What says nothing about the language is left out of the count: text the person quotes for the device to print,
+  // identifiers and anything with a digit (qemu_cortex_m3, PC13, 500), acronyms (LED, HAL), units, and the names
+  // of boards, chips and frameworks. A short technical request in English is mostly such words.
+  const spoken = text.normalize("NFKC").replace(/"[^"\n]{0,80}"|(?<![\p{L}\p{N}])'[^'\n]{1,80}'(?![\p{L}\p{N}])/gu, " ");
+  const tokens = spoken.match(/[\p{L}\p{M}\p{N}_]+(?:-[\p{L}\p{N}_]+)*/gu) ?? [];
+  const neutral = (t: string) => /[\p{N}_]/u.test(t) || (t.length >= 2 && t === t.toUpperCase() && /^[A-Z-]+$/.test(t)) || fold(t).split("-").every((w) => NEUTRAL.has(w));
+  const words = tokens.filter((t) => !neutral(t)).flatMap((t) => wordsIn(t)).filter((w) => /\p{L}/u.test(w) && !UNSPACED.test(w));
   if (words.length < 4) return true;
   const known = words.filter((w) => COMMON.has(w) || kindsSaid(w).length > 0).length;
   return known / words.length >= 0.25;

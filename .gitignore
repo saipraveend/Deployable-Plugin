@@ -6,3 +6,4 @@ dist
 # Only the top-level folder: the plugin's own skill lives in plugin/skills/firmware/ and must be committed.
 /firmware/
 .deployable/
+*.orig

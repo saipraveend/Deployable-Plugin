@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { canvasState, linkEvidence, readRequirements, recordEvidence, writeReport } from "./canvas.js";
 import { writeResultPage } from "./page.js";
@@ -23,7 +24,9 @@ async function bench() {
   const server = buildMcp(base(root, dir));
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(a);
-  const client = new Client({ name: "test", version: "1" });
+  // The person can be asked, and says yes to what is put to them.
+  const client = new Client({ name: "test", version: "1" }, { capabilities: { elicitation: {} } });
+  client.setRequestHandler(ElicitRequestSchema, async () => ({ action: "accept", content: { confirm: true } }));
   await client.connect(b);
   const call = async (name: string, args: Record<string, unknown>) => {
     const r = (await client.callTool({ name, arguments: args })) as { content: { type: string; text: string }[]; isError?: boolean };
@@ -32,31 +35,31 @@ async function bench() {
   return { dir, root, call };
 }
 
-const REQUEST = "Zephyr, no board: blink the LED every second, and read temperature from a BME280 over I2C every second and print it.";
-const STATED = ['S1 | "Zephyr, no board" | context', 'S2 | "blink the LED every second" | 1 s', 'S3 | "read temperature from a BME280 over I2C every second and print it." | 1 s'];
+const REQUEST = "Zephyr, no board: blink the LED every second, and send the uptime in a CAN frame every second.";
+const STATED = ['S1 | "Zephyr, no board" | context', 'S2 | "blink the LED every second" | 1 s', 'S3 | "send the uptime in a CAN frame every second." | 1 s'];
 const VALUES = [{ name: "BLINK_S", value: "1", unit: "s", from: "S2" }, { name: "READ_S", value: "1", unit: "s", from: "S3" }];
 const BLINK = { title: "Blink", statement: "led0 changes level every BLINK_S.", from: "S2", method: "simulate" };
-const TEMP = { title: "Temperature", statement: "Every READ_S the temperature is read from the BME280 over I2C and printed.", from: "S3" };
-const sensorPlan = { request: REQUEST, stated: STATED, values: VALUES, requirements: [BLINK, { ...TEMP, method: "unsupported", why: "BME280 over I2C" }] };
+const TEMP = { title: "CAN frame", statement: "Every READ_S a CAN frame with the uptime is sent.", from: "S3" };
+const sensorPlan = { request: REQUEST, stated: STATED, values: VALUES, requirements: [BLINK, { ...TEMP, method: "unsupported", why: "a CAN bus" }] };
 
 describe("a requirement about a part the simulated run does not model", () => {
   it("is planned with the method unsupported, shown apart, and in no count", async () => {
     const { dir, call } = await bench();
     const p = await call("plan", sensorPlan);
     expect(p.isError, p.text).toBe(false);
-    expect(p.text).toContain("Not checked by Deployable: R2 (BME280 over I2C)");
+    expect(p.text).toContain("Not checked by Deployable: R2 (a CAN bus)");
     expect(p.text).toContain("#if DT_HAS_ALIAS(name)");
     const state = await canvasState(dir);
     expect(state.requirements.map((r) => r.status)).toEqual(["open", "not-supported"]);
     expect(state.counts).toMatchObject({ open: 1, verified: 0, failing: 0, "not-supported": 1 });
-    expect((await readRequirements(dir))[1]).toMatchObject({ method: "unsupported", why: "BME280 over I2C", by: "agent" });
+    expect((await readRequirements(dir))[1]).toMatchObject({ method: "unsupported", why: "a CAN bus", by: "agent" });
     const page = await writeResultPage(dir, "fw", true);
     const html = await readFile(page.path, "utf8");
     expect(html).toContain("<h2>Not checked by Deployable</h2>");
-    expect(html).toContain("Claude marked it: BME280 over I2C.");
+    expect(html).toContain("Claude marked it: a CAN bus.");
     expect(html).toMatch(/<b>1<\/b> not checked by Deployable/);
     const report = (await writeReport(dir, "fw")).markdown;
-    expect(report).toContain("| R2 | Temperature | not supported by Deployable |");
+    expect(report).toContain("| R2 | CAN frame | not supported by Deployable |");
     expect(report).toContain("of 1 requirements Deployable can check. 1 not supported by Deployable (not checked).");
   });
 
@@ -69,10 +72,10 @@ describe("a requirement about a part the simulated run does not model", () => {
     // The agent's judgement.
     const l = await call("requirement_link", { requirement: "R2", verdict: "pass", note: "the line is printed" });
     expect(l.isError, l.text).toBe(false);
-    expect(l.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: a result for R2 \(Temperature: BME280 over I2C\)\./);
+    expect(l.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: a result for R2 \(CAN frame: a CAN bus\)\./);
     expect(l.text).toMatch(/\nCARRY ON: .*requirement_witness/);
     // A check's verdict (what verify or a recording would attach).
-    await expect(linkEvidence(dir, { requirement: "R2", evidence: run.id, verdict: "pass", actor: "agent", byCheck: true })).rejects.toThrow(/R2 is NOT SUPPORTED BY DEPLOYABLE \(BME280 over I2C\)/);
+    await expect(linkEvidence(dir, { requirement: "R2", evidence: run.id, verdict: "pass", actor: "agent", byCheck: true })).rejects.toThrow(/R2 is NOT SUPPORTED BY DEPLOYABLE \(a CAN bus\)/);
     expect((await readRequirements(dir))[1]!.links).toEqual([]);
     let state = await canvasState(dir);
     expect(state.requirements[1]!.status).toBe("not-supported");
@@ -91,7 +94,7 @@ describe("a requirement about a part the simulated run does not model", () => {
 
   it("is refused on a requirement that speaks only of parts the run models", async () => {
     const { call } = await bench();
-    const p = await call("plan", { ...sensorPlan, requirements: [{ ...BLINK, method: "unsupported", why: "hard to check" }, { ...TEMP, method: "unsupported", why: "BME280 over I2C" }] });
+    const p = await call("plan", { ...sensorPlan, requirements: [{ ...BLINK, method: "unsupported", why: "hard to check" }, { ...TEMP, method: "unsupported", why: "a CAN bus" }] });
     expect(p.isError).toBe(true);
     expect(p.text).toContain("1 finding");
     expect(p.text).toContain("R1 (Blink) speaks only of a light or LED, which the simulated run models: give it method simulate and a check.");
@@ -139,7 +142,7 @@ describe("an input the pretend board cannot be given", () => {
     // The plugin offers verify, not signals: both go through the same run.
     if (v && !/Unknown tool|not found/i.test(v.text)) {
       expect(v.isError, v.text).toBe(false);
-      expect(v.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE \(simulated run\): the input "uart0" \(typed console input\)\./);
+      expect(v.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE \(simulated run\): the input "uart0"\./);
     }
   });
 });
@@ -151,7 +154,7 @@ describe("a computer that is not Linux", () => {
   it("is told at plan that it makes no simulated run, in the ON THIS MACHINE form", async () => {
     const { call } = await bench();
     Object.defineProperty(process, "platform", { value: "darwin" });
-    const p = await call("plan", { request: REQUEST, stated: STATED, values: VALUES, requirements: [BLINK, { ...TEMP, method: "unsupported", why: "BME280 over I2C" }] });
+    const p = await call("plan", { request: REQUEST, stated: STATED, values: VALUES, requirements: [BLINK, { ...TEMP, method: "unsupported", why: "a CAN bus" }] });
     expect(p.isError, p.text).toBe(false);
     expect(p.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE: simulated runs on macOS \(Zephyr's native_sim board builds only on Linux; on Windows, inside WSL\)\./);
     expect(p.text).toContain("Deployable still builds for the board and writes the page.");

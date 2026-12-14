@@ -735,7 +735,7 @@ describe("a trace whose one emulator does not work", () => {
     try {
       const pending = traceFirmware(request, t);
       // Until the emulator has been started and given the run, which takes a few file operations.
-      for (let i = 0; i < 2000 && vi.getTimerCount() === 0; i++) await new Promise((r) => setImmediate(r));
+      for (let i = 0; i < 200_000 && vi.getTimerCount() === 0; i++) await new Promise((r) => setImmediate(r));
       expect(t.starts).toBe(1);
       expect(t.own).toBe(0);
       await vi.advanceTimersByTimeAsync(26_000);

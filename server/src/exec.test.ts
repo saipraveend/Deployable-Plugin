@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { beforeStop, commandInterpreter, fullPathOnly, resolveCommand, run, stopAllRuns, type RunHost } from "./exec.js";
-import { captureSerial, serialDevice, validPort, type PortHost } from "./serial.js";
+import { captureSerial, serialDevice, timedLines, validPort, type PortHost } from "./serial.js";
+import { checkSignals, serialRun } from "./signals.js";
 
 const node = process.execPath;
 
@@ -174,14 +175,18 @@ describe("a program's file on Windows", () => {
 const PTY = `
 import os, pty, select, sys, time
 n, say = int(sys.argv[1]), sys.argv[2].encode()
+every = float(sys.argv[3]) if len(sys.argv) > 3 else 0
 pairs = [pty.openpty() for _ in range(n)]
 print(" ".join(os.ttyname(s) for _, s in pairs), flush=True)
-t0, said = time.time(), False
+t0, said, k = time.time(), False, 0
 while time.time() - t0 < 20:
+    if every and time.time() - t0 >= 0.3 + k * every:
+        k += 1
+        for m, _ in pairs: os.write(m, ("tick %d\\r\\n" % k).encode())
     if say and not said and time.time() - t0 > 0.3:
         for m, _ in pairs: os.write(m, say)
         said = True
-    r, _, _ = select.select([m for m, _ in pairs], [], [], 0.05)
+    r, _, _ = select.select([m for m, _ in pairs], [], [], 0.005 if every else 0.05)
     for m in r:
         try: print("GOT:" + os.read(m, 1024).decode(errors="replace"), flush=True)
         except OSError: pass
@@ -190,8 +195,8 @@ const hasPty = process.platform === "linux" && spawnSync("python3", ["-c", "impo
 const children: ReturnType<typeof spawn>[] = [];
 afterAll(() => { for (const c of children) c.kill(); });
 
-async function ptys(n: number, say = ""): Promise<{ ports: string[]; heard: () => string }> {
-  const py = spawn("python3", ["-I", "-c", PTY, String(n), say], { stdio: ["ignore", "pipe", "inherit"] });
+async function ptys(n: number, say = "", every = 0): Promise<{ ports: string[]; heard: () => string }> {
+  const py = spawn("python3", ["-I", "-c", PTY, String(n), say, ...(every ? [String(every)] : [])], { stdio: ["ignore", "pipe", "inherit"] });
   children.push(py);
   let out = "";
   const ports = await new Promise<string[]>((resolve) => py.stdout!.once("data", (d) => resolve(String(d).trim().split(" "))));
@@ -221,6 +226,20 @@ describe.skipIf(!hasPty)("a serial capture without the serialport package", () =
     await new Promise((r) => setTimeout(r, 200));
     expect(heard()).toContain("GOT:status");
     expect(Date.now() - started).toBeLessThan(2500);
+  });
+  it("times each line by when it arrived, closely enough to tell a line every 200 ms", async () => {
+    const { ports } = await ptys(1, "", 0.2);
+    const pieces: { ms: number; data: Buffer }[] = [];
+    const got = await captureSerial({ port: ports[0]!, baud: 115200, seconds: 1.6, onData: (ms, data) => { pieces.push({ ms, data }); } }, asGiven);
+    const lines = timedLines(pieces);
+    expect(lines.map((l) => l.text).join("\n")).toBe(got.trim().split(/\r?\n/).join("\n"));
+    expect(lines.length).toBeGreaterThanOrEqual(5);
+    expect(lines[0]!.text).toBe("tick 1");
+    // The times are this computer's: near the board's 200 ms, with the jitter of the link and of a busy machine.
+    const run = serialRun(lines, 1.6);
+    const [every] = checkSignals(run, [{ line: "^tick \\d+$", measure: "interval_ms", expect: 200, tolerancePercent: 40 }]);
+    expect(every!.text).toMatch(/^PASS .*reached this computer's serial port/);
+    expect(checkSignals(run, [{ line: "^tick", measure: "interval_ms", expect: 400, tolerancePercent: 20 }])[0]!.pass).toBe(false);
   });
   it("refuses a device that is not a serial port", async () => {
     await expect(captureSerial({ port: "/dev/null", baud: 115200, seconds: 0.2 })).rejects.toThrow(/not a serial port|Could not open/);

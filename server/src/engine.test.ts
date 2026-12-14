@@ -69,3 +69,24 @@ describe("the build tool's test action", () => {
     expect(c.report).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: running this project's cargo tests\. A runner is set/);
   });
 });
+
+describe("an emulated run of starter code for a chip no emulator models", () => {
+  it("is said as not supported before anything is started, and nothing is recorded", async () => {
+    const { BOARD_PACKS } = await import("./packs.js");
+    const { readEvidence } = await import("./canvas.js");
+    const pack = BOARD_PACKS.find((p) => p.id === "stm32g431-nucleo-baremetal")!;
+    const dir = project();
+    mkdirSync(path.join(dir, "bsp"));
+    writeFileSync(path.join(dir, "Makefile"), "all:\n");
+    writeFileSync(path.join(dir, "bsp", "board.h"), pack.files["bsp/board.h"]!);
+    mkdirSync(path.join(dir, "build"));
+    writeFileSync(path.join(dir, "build", "firmware.elf"), "\x7fELF");
+    const r = await engine().simulate(dir, { engine: "qemu", machine: "olimex-stm32-h405" });
+    expect(r.ok).toBe(false);
+    expect(r.report).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: an emulated run of the STM32G431/);
+    expect(r.report).toContain("this folder holds the starter stm32g431-nucleo-baremetal");
+    expect(r.report).toContain("\nCARRY ON: ");
+    expect(r.evidence).toBeUndefined();
+    expect(await readEvidence(dir)).toEqual([]);
+  });
+});

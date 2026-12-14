@@ -14,9 +14,10 @@ is sandboxed.
   CMake files; a simulated run executes the program built from the project as an ordinary process on this computer;
   `make`, PlatformIO, ESP-IDF and `cargo` builds run whatever those projects say. A project is therefore as trusted
   as anything you would run `make` in. For a repository you do not trust, use a container or a virtual machine.
-- **Tools that act on a device, or record your word, ask you each time**, whatever permission mode the agent is in:
-  `flash`, `serial_capture`, `requirement_witness` (and `scpi_write` and `serial_record` in the bridge mode). The
-  plugin's `build` tool has no test action, so a build cannot program a board.
+- **Tools that act on a device, or record your word, are marked so that Claude Code asks you each time**, whatever
+  permission mode the agent is in: `flash`, `serial_capture`, `requirement_witness` (and `scpi_write` and
+  `serial_record` in the bridge mode). The asking is done by Claude Code, not by Deployable: another client that
+  ignores the mark would not ask. The plugin's `build` tool has no test action, so a build cannot program a board.
 - The emulators (QEMU, Renode) run firmware images inside the emulator, not as programs of this computer.
 
 ## What Deployable trusts, and what it does not
@@ -56,8 +57,9 @@ is sandboxed.
   requirements of Zephyr's build scripts, which are not pinned by Deployable). A board whose chip needs another
   compiler downloads that compiler from the Zephyr SDK releases on github.com.
 - **Renode** (for the register trace) is downloaded from github.com and checked against a fixed SHA-256.
-- **Chip data** (SVD files, packs, pin data) is downloaded from Arm's pack index and chip makers' public
-  repositories when a chip is first asked about. The request names the chip.
+- **Chip data** (SVD files, packs, pin data) is downloaded when a chip is first asked about: the pack index from
+  keil.com, packs from the chip makers' own servers that the index names, and files from the Open-CMSIS-Pack and
+  STMicroelectronics repositories on github.com. The request names the chip.
 - **Vendor knowledge sources** you list in `knowledge.json` receive the questions Deployable sends them.
 - **The workbench page** loads its fonts from Google Fonts when it is opened. A published page holds your request,
   requirements, results and source code; files named like secrets are left out and values of settings named like

@@ -70,6 +70,19 @@ describe.skipIf(!hasTree)("a board's own file in the Zephyr tree", () => {
     expect(boardAbout(TREE, "no_such_board")).toMatch(/no board of that name/);
     expect(boardAbout(TREE, "nucleo_g431rb")).toMatch(/^BOARD nucleo_g431rb: its own file declares/);
   });
+  it("says when the board's own light is an addressable LED that a plain led0 cannot drive", () => {
+    // Declared by the board's own file: an led-strip alias, or the driver's name.
+    expect(boardDeclares(`/ { aliases { led-strip = &ws; }; };`).strip).toBe(true);
+    expect(boardDeclares(`/ { ws: ws2812@0 { compatible = "worldsemi,ws2812-spi"; }; };`).strip).toBe(true);
+    expect(boardDeclares(DTS).strip).toBeUndefined();
+    const strip = boardAbout(TREE, "adafruit_qt_py_rp2040");
+    expect(strip).toMatch(/It does not declare led0/);
+    expect(strip).toMatch(/\nThe LED on adafruit_qt_py_rp2040 is an addressable RGB LED .* a gpio-leds led0 on its pin does not light it\. The simulated run does not model an addressable LED either\..*ask the person which light they mean/);
+    // A devkit whose board file says nothing of its one LED.
+    expect(boardAbout(TREE, "esp32s3_devkitc/esp32s3/procpu")).toContain("The LED on esp32s3_devkitc/esp32s3/procpu is an addressable RGB LED");
+    // A board with a plain LED gets no such line, with or without a strip beside it.
+    expect(boardAbout(TREE, "nucleo_g431rb")).not.toContain("addressable");
+  });
 });
 
 describe("the firmware file for the person", () => {

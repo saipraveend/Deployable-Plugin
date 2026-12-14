@@ -480,8 +480,9 @@ describe("the record of which lessons plan showed", () => {
     expect((await lstat(file)).isSymbolicLink()).toBe(false);
     expect(await readFile(path.join(top, "victim"), "utf8")).toBe("keep\n");
     expect(await scoreShownLessons(root, dir, "b", { ok: false, signature: lesson(1).signature })).toEqual({ penalised: 1 });
-    // Debited, so the record is gone, and no lock or temporary file is left beside it.
-    expect(await readdir(path.join(dir, ".deployable"))).toEqual([]);
+    // Debited, so the record is gone, and no lock or temporary file is left beside it:
+    // only the file that keeps the folder out of git.
+    expect(await readdir(path.join(dir, ".deployable"))).toEqual([".gitignore"]);
 
     // The whole folder as a link: refused, nothing made where it points, and nothing read from there.
     const other = path.join(top, "proj2");
