@@ -10,27 +10,53 @@
  *
  * Nothing here names a board, a chip or a vendor: the facts come from files and from runs (the wording for putting
  * firmware on a board goes by Zephyr's flash runner).
+ *
+ * The project folder can be someone else's repository. What is read from its `.deployable` is read without following
+ * a link and only in the shape Deployable writes; and what a build fix teaches is worked out from a record this
+ * computer keeps in the person's home, never from a file the folder brought with it.
  */
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { buildFailureKind, findZephyr, parseYaml, zephyrBoard, type Yaml } from "./build.js";
+import { readCanvasText, removeCanvasFile, writeCanvasText } from "./canvas.js";
+import { NOT_KEPT, redactLessonText, secretName, stateRoot } from "./experience.js";
+import { privateDir, readRegular, writePrivate } from "./safefs.js";
+import { traceLimitText } from "./support.js";
 
-export interface Target { board?: string; part?: string }
+/** What the project is for. `framework` is the one plan found in the request's words ("zephyr", "arduino", "espidf"…). */
+/** `unsupportedBoard`: a board the person named that Zephyr has no definition for. It is shown, and never built for. */
+export interface Target { board?: string; part?: string; framework?: string; unsupportedBoard?: string }
 
-const file = (dir: string, name: string) => path.join(dir, ".deployable", name);
+/** A board's name as Zephyr spells one (with its qualifiers and revision). A name of another shape is not read back as a board. */
+const BOARD_NAME = /^[A-Za-z0-9_][A-Za-z0-9_./:@+-]{0,127}$/;
+/** A chip's name: one line of ordinary characters. */
+const PART_NAME = /^[^\x00-\x1f\x7f]{1,128}$/;
+/** A framework's name as plan records one: a short lower-case word. */
+const FRAMEWORK_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
 
 export async function readTarget(dir: string): Promise<Target> {
   try {
-    const t = JSON.parse(await readFile(file(dir, "target.json"), "utf8")) as Target;
-    return { ...(typeof t.board === "string" ? { board: t.board } : {}), ...(typeof t.part === "string" ? { part: t.part } : {}) };
+    const t = JSON.parse((await readCanvasText(dir, "target.json")) ?? "") as { board?: unknown; part?: unknown; framework?: unknown; unsupportedBoard?: unknown } | null;
+    if (!t || typeof t !== "object") return {};
+    return {
+      ...(typeof t.board === "string" && BOARD_NAME.test(t.board) ? { board: t.board } : {}),
+      ...(typeof t.part === "string" && PART_NAME.test(t.part) ? { part: t.part } : {}),
+      ...(typeof t.framework === "string" && FRAMEWORK_NAME.test(t.framework) ? { framework: t.framework } : {}),
+      ...(typeof t.unsupportedBoard === "string" && BOARD_NAME.test(t.unsupportedBoard) ? { unsupportedBoard: t.unsupportedBoard } : {}),
+    };
   } catch { return {}; }
 }
 
-export async function writeTarget(dir: string, t: Target): Promise<void> {
-  await mkdir(path.join(dir, ".deployable"), { recursive: true });
-  await writeFile(file(dir, "target.json"), JSON.stringify(t));
+/**
+ * Sets the board and chip the project is for. When the board changes or is dropped, the failed build kept for the
+ * old one (see noteBuildFailure) is forgotten: it has nothing left to teach. `root` is where the bench keeps its state.
+ */
+export async function writeTarget(dir: string, t: Target, root: string = stateRoot()): Promise<void> {
+  const before = await readTarget(dir);
+  await writeCanvasText(dir, ["target.json"], JSON.stringify(t));
+  if (before.board && before.board !== t.board) await forgetBuildFailure(dir, root).catch(() => undefined);
 }
 
 /** The names the simulated board gives its pretend parts, as a board file's aliases spell them. */
@@ -105,31 +131,120 @@ export function buildSignature(report: string): string | undefined {
 }
 
 const SETTINGS = /^(prj\.conf|app\.overlay|CMakeLists\.txt|Kconfig|boards\/[^/]+\.(overlay|conf))$/;
+const MAX_SETTINGS_FILE_BYTES = 1024 * 1024;
 
-/** The project's settings files (not its program): what a build fix that is no change of behaviour changes. */
+/**
+ * The project's settings files (not its program): what a build fix that is no change of behaviour changes. Only
+ * regular files of the project are read. A link at one of these names is skipped: it can lead to any file on this
+ * computer, and what it leads to would end up in a lesson.
+ */
 export async function settingsOf(dir: string): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
   const names = ["prj.conf", "app.overlay", "CMakeLists.txt", "Kconfig"];
-  try { for (const f of await readdir(path.join(dir, "boards"))) names.push(`boards/${f}`); } catch { /* no boards folder */ }
+  const boards = path.join(dir, "boards");
+  if ((await lstat(boards).catch(() => undefined))?.isDirectory()) {
+    try { for (const f of (await readdir(boards)).sort().slice(0, 200)) names.push(`boards/${f}`); } catch { /* not readable */ }
+  }
   for (const rel of names) {
     if (!SETTINGS.test(rel)) continue;
-    try { out[rel] = (await readFile(path.join(dir, rel), "utf8")).slice(0, 8000); } catch { /* not in this project */ }
+    const text = await readRegular(path.join(dir, rel), MAX_SETTINGS_FILE_BYTES);
+    if (text !== undefined) out[rel] = text.slice(0, 8000);
   }
   return out;
 }
 
-/** The lines the settings gained between a failed build and the one that succeeded, file by file. */
-export function settingsAdded(before: Record<string, string>, after: Record<string, string>): string {
+/** The part of a line before a # that is outside a quoted string. */
+function beforeHash(line: string): string {
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (c === "\\") i++;
+    else if (c === '"') quoted = !quoted;
+    else if (c === "#" && !quoted) return line.slice(0, i);
+  }
+  return line;
+}
+
+/**
+ * The lines of a settings file that set something: comments are taken out first (they are a person's notes, and
+ * nothing a build reads), each kind of file by its own rule, then each line is trimmed and the empty ones dropped.
+ */
+function settingLines(rel: string, text: string): string[] {
+  let lines: string[];
+  if (rel.endsWith(".overlay")) lines = text.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/.*$/gm, "").split("\n");
+  // In a Kconfig fragment a # starts a comment only at the start of a line, and "# CONFIG_X is not set" is a setting.
+  else if (rel.endsWith(".conf")) lines = text.split("\n").filter((l) => !/^\s*#/.test(l) || /^\s*# CONFIG_\w+ is not set\s*$/.test(l));
+  else lines = text.replace(/#\[(=*)\[[\s\S]*?\]\1\]/g, " ").split("\n").map(beforeHash);
+  return lines.map((l) => l.trim()).filter(Boolean);
+}
+
+const MAX_LESSON_LINE = 160;
+/** A quoted string longer than a name or a path is not kept: it is words, not a setting. */
+const longStrings = (s: string, most: number) => s.replace(/"(?:[^"\\]|\\.)*"?/g, (q) => (q.length > most + 2 ? `"${NOT_KEPT}"` : q));
+
+/**
+ * One added settings line as it may be kept in a lesson, or "" when it is not kept at all. A lesson is shown later
+ * to a model working on another project, so what is the project's own is taken out: the name of a setting is the
+ * lesson, its value is not. By kind of file:
+ *
+ * - Kconfig fragment (prj.conf, boards/NAME.conf): only CONFIG_NAME=value lines are kept. A string value is always
+ *   taken out; y, n and m are kept; a number is taken out when the name says it is a secret.
+ * - devicetree overlay: the value of a property whose name says it is a secret is taken out, and any long string.
+ * - CMakeLists.txt: a line that reads the environment or names a secret is dropped.
+ * - Kconfig: a default string is taken out.
+ */
+export function redactSettingLine(rel: string, line: string): string {
+  const text = line.trim();
+  // A line this long is not a setting anyone would copy.
+  if (text.length > 400) return "";
+  let kept: string;
+  if (rel.endsWith(".conf")) {
+    if (/^# CONFIG_\w+ is not set$/.test(text)) return text;
+    const m = /^(CONFIG_\w+)\s*=\s*(.*)$/.exec(text);
+    if (!m) return "";
+    const [, name, value] = m as unknown as [string, string, string];
+    if (/^[ynm]$/.test(value)) kept = `${name}=${value}`;
+    else if (value.startsWith('"')) kept = `${name}="${NOT_KEPT}"`;
+    else kept = `${name}=${secretName(name) || !/^[\w.+-]{1,40}$/.test(value) ? NOT_KEPT : value}`;
+  } else if (rel.endsWith(".overlay")) {
+    kept = longStrings(text, 48).replace(/([A-Za-z0-9,#._+-]+)(\s*=\s*)([^;]*)/g, (all: string, name: string, eq: string) => (secretName(name) ? `${name}${eq}${NOT_KEPT}` : all));
+  } else if (rel === "CMakeLists.txt") {
+    // PRIVATE, PUBLIC and INTERFACE are CMake's own words for who sees a setting.
+    if (/\$ENV\{/.test(text) || secretName(text.replace(/\b(?:PRIVATE|PUBLIC|INTERFACE)\b/g, " "))) return "";
+    kept = longStrings(text, 80);
+  } else {
+    kept = longStrings(text.replace(/\b(default\s+)"(?:[^"\\]|\\.)*"?/g, `$1"${NOT_KEPT}"`), 48);
+  }
+  return redactLessonText(kept).slice(0, MAX_LESSON_LINE).trim();
+}
+
+const lineHash = (line: string) => createHash("sha256").update(line).digest("hex");
+/** A settings file as the marks of its lines: enough to tell later which lines are new, and nothing that can be read. */
+const linesOf = (settings: Record<string, string>): Record<string, string[]> => Object.fromEntries(Object.entries(settings).map(([rel, text]) => [rel, settingLines(rel, text).map(lineHash)]));
+
+function addedSince(had: Record<string, string[]>, after: Record<string, string>): string {
   const parts: string[] = [];
   for (const [rel, text] of Object.entries(after)) {
-    const had = new Set((before[rel] ?? "").split("\n").map((l) => l.trim()));
-    const added = text.split("\n").filter((l) => l.trim() && !had.has(l.trim()));
-    if (added.length) parts.push(`${rel}${rel in before ? "" : " (new file)"}:\n${added.join("\n")}`);
+    const before = new Set(Object.hasOwn(had, rel) ? had[rel] : []);
+    const added = settingLines(rel, text).filter((l) => !before.has(lineHash(l))).map((l) => redactSettingLine(rel, l)).filter(Boolean);
+    if (added.length) parts.push(`${rel}${Object.hasOwn(had, rel) ? "" : " (new file)"}:\n${added.join("\n")}`);
   }
   return parts.join("\n").slice(0, 900);
 }
 
-interface Pending { board: string; signature: string; settings: Record<string, string>; program?: string }
+/**
+ * The lines the settings gained between a failed build and the one that succeeded, file by file, as they may be kept
+ * in a lesson: without comments, and with the values that are a project's own taken out (see redactSettingLine).
+ */
+export function settingsAdded(before: Record<string, string>, after: Record<string, string>): string {
+  return addedSince(linesOf(before), after);
+}
+
+/**
+ * A failed build waiting for the build that fixes it. Kept in the person's home, never in the project: a file in the
+ * project could have come with someone else's repository. It holds no line of the settings, only a mark of each.
+ */
+interface Pending { board: string; signature: string; settings: Record<string, string[]>; program: string; at: string }
 
 /** A fingerprint of the project's program (its sources, not its settings), to tell whether a fix changed it. */
 export async function programOf(dir: string): Promise<string> {
@@ -147,36 +262,71 @@ export async function programOf(dir: string): Promise<string> {
   return hash.digest("hex");
 }
 
+const MAX_PENDING_BYTES = 1024 * 1024;
+/** Where a project's pending record is: named by a hash of where the project really is, in a folder for the person alone. */
+async function pendingFile(root: string, dir: string): Promise<string> {
+  const real = await realpath(dir).catch(() => path.resolve(dir));
+  return path.join(root, ".experience", "pending", `${createHash("sha256").update(real).digest("hex")}.json`);
+}
+
+async function readPending(file: string): Promise<Pending | undefined> {
+  try {
+    const p = JSON.parse((await readRegular(file, MAX_PENDING_BYTES)) ?? "") as Partial<Pending> | null;
+    if (!p || typeof p !== "object" || typeof p.board !== "string" || typeof p.signature !== "string" || typeof p.program !== "string" || !/^[0-9a-f]{64}$/.test(p.program)) return undefined;
+    const settings = p.settings as unknown;
+    if (!settings || typeof settings !== "object" || Array.isArray(settings) || !Object.values(settings).every((v) => Array.isArray(v) && v.every((h) => typeof h === "string"))) return undefined;
+    return { board: p.board, signature: p.signature, settings: settings as Record<string, string[]>, program: p.program, at: typeof p.at === "string" ? p.at : "" };
+  } catch { return undefined; }
+}
+
+/** A build-failure file an earlier Deployable left in the project held the settings files whole. It is never read, and is removed. */
+const dropOldRecord = (dir: string) => removeCanvasFile(dir, "build-failure.json").catch(() => undefined);
+
 /**
  * A failed build for the board is kept until a build succeeds: the first failure, since that is what the fix answered.
  * Only a failure in the board's settings (its devicetree or Kconfig) is kept: a missing compiler or module, or a
- * fault in the program, is not something lines in the settings fixed.
+ * fault in the program, is not something lines in the settings fixed. `root` is where the bench keeps its state
+ * (its workspace folder); the record goes under it, never into the project.
  */
-export async function noteBuildFailure(dir: string, board: string, report: string): Promise<void> {
-  if (existsSync(file(dir, "build-failure.json"))) return;
+export async function noteBuildFailure(dir: string, board: string, report: string, root: string = stateRoot()): Promise<void> {
+  await dropOldRecord(dir);
+  const file = await pendingFile(root, dir);
+  if ((await readPending(file))?.board === board) return;
   const kind = buildFailureKind(report);
   if (kind !== "devicetree" && kind !== "kconfig") return;
   const signature = buildSignature(report);
   const settings = await settingsOf(dir);
   // A folder with no project in it yet failed for want of one: there is nothing to learn from that.
   if (!signature || !("CMakeLists.txt" in settings) || !("prj.conf" in settings)) return;
-  await mkdir(path.join(dir, ".deployable"), { recursive: true });
-  await writeFile(file(dir, "build-failure.json"), JSON.stringify({ board, signature, settings, program: await programOf(dir) } satisfies Pending));
+  await privateDir(path.dirname(path.dirname(file)));
+  await privateDir(path.dirname(file));
+  await writePrivate(file, JSON.stringify({ board, signature, settings: linesOf(settings), program: await programOf(dir), at: new Date().toISOString() } satisfies Pending));
+}
+
+/** Forgets the failed build kept for a project: its board changed, or is no longer built for. */
+export async function forgetBuildFailure(dir: string, root: string = stateRoot()): Promise<void> {
+  await dropOldRecord(dir);
+  await rm(await pendingFile(root, dir), { force: true });
 }
 
 /**
  * After a build that succeeded: the lesson of the failure before it, where the settings changed in between and the
- * program did not (a fix that also changed the program cannot be put down to the settings lines alone).
+ * program did not (a fix that also changed the program cannot be put down to the settings lines alone). The failure
+ * is the one this computer noted (see noteBuildFailure), read from the bench's own folder under `root`.
  */
-export async function lessonOfBuild(dir: string, board: string): Promise<{ signature: string; text: string } | undefined> {
-  let pending: Pending;
-  try { pending = JSON.parse(await readFile(file(dir, "build-failure.json"), "utf8")) as Pending; } catch { return undefined; }
-  await rm(file(dir, "build-failure.json"), { force: true });
-  if (pending.board !== board) return undefined;
-  if (pending.program && pending.program !== (await programOf(dir))) return undefined;
-  const added = settingsAdded(pending.settings, await settingsOf(dir));
+export async function lessonOfBuild(dir: string, board: string, root: string = stateRoot()): Promise<{ signature: string; text: string } | undefined> {
+  await dropOldRecord(dir);
+  const file = await pendingFile(root, dir);
+  const pending = await readPending(file);
+  await rm(file, { force: true }).catch(() => undefined);
+  if (!pending || pending.board !== board) return undefined;
+  if (pending.program !== (await programOf(dir))) return undefined;
+  const added = addedSince(pending.settings, await settingsOf(dir));
   if (!added) return undefined;
-  return { signature: pending.signature, text: `After "${pending.signature.slice(0, 110)}", the build for ${board} succeeded once these lines were added (pins in them were that project's choice): ${added.slice(0, 700)}` };
+  return {
+    signature: pending.signature,
+    text: `After "${redactLessonText(pending.signature).slice(0, 110)}", the build for ${board} succeeded once these lines were added to that project's settings. They are an example from another project: its pins, names and values were its own and are never to be copied. ${added.slice(0, 700)}`,
+  };
 }
 
 /* ───── the firmware file for the person ───── */
@@ -236,12 +386,16 @@ export interface TraceBrief { ran: boolean; reason?: string; seconds?: number; w
 
 export function traceText(board: string, r: TraceBrief): string {
   const head = `ON THE CHIP (register trace: the image built for ${board}, run on a bare processor core${r.seconds ? ` for ${r.seconds} s` : ""}; no pin, peripheral or clock is modelled, and this is not a run on the board):`;
-  if (!r.ran) return `${head}\nNot traced: ${r.reason ?? "no reason given"}.`;
+  if (!r.ran) {
+    // A trace Deployable cannot make for this chip, or on this computer, is said as that, after the reason.
+    const limit = traceLimitText(r.reason ?? "");
+    return `${head}\nNot traced: ${r.reason ?? "no reason given"}.${limit ? `\n${limit}` : ""}`;
+  }
   const peripherals = [...new Set(Object.keys(r.written ?? {}).map((k) => k.split(".")[0]!))];
   const waits = [...new Set((r.assumedWaits ?? []).map((w) => w.name))];
   return [
     head,
-    peripherals.length ? `The image wrote registers of: ${peripherals.join(", ")}. A peripheral the request needs that is missing here was never set up by this image.` : "The image wrote no register the chip's description names.",
+    peripherals.length ? `The image wrote registers of: ${peripherals.join(", ")}. Any peripheral the request needs that is not in this list was never set up by this image.` : "The image wrote no register the chip's description names.",
     r.irqNamesEnabled?.length ? `Interrupts it enabled: ${r.irqNamesEnabled.slice(0, 20).join(", ")}.` : "",
     r.console ? `Bytes it wrote to the console's data register: ${JSON.stringify(r.console.slice(0, 300))}` : "",
     r.stuck ? `It stopped in a wait on ${r.stuck.name}, which only hardware would end.` : "",

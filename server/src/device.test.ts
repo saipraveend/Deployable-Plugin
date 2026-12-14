@@ -4,8 +4,8 @@ import { spawnSync } from "node:child_process";
 import { crc32 } from "node:zlib";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { checkRegisterUses, checkSettings, clockFacts, deviceHeaderFor, Devices, failureText, gateCopies, parseSvd, parseSvdDevice, pinFileMatches, registersBlock, svdInPdsc, symbolHints, traceGates, valueWidths } from "./device.js";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { checkRegisterUses, checkSettings, clockFacts, deviceHeaderFor, Devices, failureText, moduleRoots, notSupportedChip, packCandidates, packMember, gateCopies, parseSvd, parseSvdDevice, pinFileMatches, registersBlock, svdInPdsc, symbolHints, traceGates, valueWidths, whole } from "./device.js";
 import { judgeTrace, registerMap, type TraceReport } from "./trace.js";
 import { parsePrescalerLimits } from "./clocklimits.js";
 import type { VendorMeanings } from "./vendor.js";
@@ -31,6 +31,14 @@ const PIN_FILE = "STM32G431R(6-8-B)Tx.xml";
 
 const answer = (body: string, status = 200) => ({ ok: status < 400, status, text: async () => body, arrayBuffer: async () => new TextEncoder().encode(body).buffer as ArrayBuffer });
 const unreachable = () => Promise.reject(Object.assign(new TypeError("fetch failed"), { cause: { code: "ENOTFOUND" } }));
+
+// Nothing of this machine decides a test: not its Zephyr workspace (a module there may hold a chip's SVD), not its proxy.
+const PROXY_VARS = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
+beforeAll(() => {
+  process.env.DEPLOYABLE_ZEPHYR_DIR = path.join(os.tmpdir(), "device-test-no-zephyr");
+  delete process.env.ZEPHYR_BASE;
+  for (const v of PROXY_VARS) delete process.env[v];
+});
 
 const dirs: string[] = [];
 const tmp = async () => { const d = await mkdtemp(path.join(os.tmpdir(), "device-test-")); dirs.push(d); return d; };
@@ -137,9 +145,14 @@ describe("facts that could not all be fetched", () => {
   it("gives the reason to the register, settings and code checks", async () => {
     const { devices } = bench(await tmp());
     const d = devices();
-    expect(await d.registersText("STM32G431RB", ["TIM2"])).toMatch(/^No register data for TIM2 on STM32G431RB: not found, and not every source could be asked \(.*could not reach/);
+    const text = await d.registersText("STM32G431RB", ["TIM2"]);
+    // A lookup that failed on the network may pass: "on this machine yet", with the reason and the way on.
+    expect(text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET: register and pin data for STM32G431RB \(not found, and not every source could be asked \(.*could not reach.*\)\. Answer from the maker's datasheet instead, and say that is where it came from\.\nCARRY ON: /);
+    expect(text).toMatch(/\nNo register data for TIM2 on STM32G431RB\.$/);
     const settings = await d.checkSettings("STM32G431RB", [{ ref: "TIM2.CR1.CEN", value: 1 }]);
-    expect(settings).toMatchObject({ checked: false, reason: expect.stringMatching(/could not reach/) });
+    expect(settings).toMatchObject({ checked: false, reason: expect.stringMatching(/could not reach/), notSupported: expect.stringMatching(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET: register and pin data for STM32G431RB \(/) });
+    // The line is the first thing in the reply, which is this object as JSON.
+    expect(Object.keys(settings)[0]).toBe("notSupported");
     expect((await d.checkCode("STM32G431RB", [])).reason).toMatch(/could not reach/);
   });
 
@@ -164,7 +177,7 @@ describe("what a failed fetch or tool is said to be", () => {
     const text = (await new Devices(await tmp(), { fetch: timedOut, packIndexUrl: "https://index.example/index.pidx" }).facts("NRF52840")).missing[0];
     expect(text).toMatch(/^SVD: not found, and not every source could be asked \(Arm's pack index: could not reach index\.example: it timed out\)/);
     const git = Object.assign(new Error("Command failed: git clone -q --depth 1 https://github.com/x /root/.deployable/devices/st-pins/repo\nfatal: unable to access 'https://github.com/x/': Could not resolve host: github.com"), { code: 128, stderr: "fatal: unable to access 'https://github.com/x/': Could not resolve host: github.com\n" });
-    expect(failureText(git)).toBe("the host's name could not be resolved (no network, or a DNS or proxy problem)");
+    expect(failureText(git)).toBe("the host's name could not be resolved (no network, or a DNS problem)");
     expect(failureText(Object.assign(new Error("spawn git ENOENT"), { code: "ENOENT", syscall: "spawn git", path: "git" }))).toBe("git is not installed on this machine");
     expect(failureText(Object.assign(new Error("Command failed: git ls-tree"), { code: 1, stderr: "fatal: not a tree object\n" }))).toBe("not a tree object");
     // git says "unable to access" whatever the cause: the cause is what is named.
@@ -176,7 +189,21 @@ describe("what a failed fetch or tool is said to be", () => {
     const git = Object.assign(new Error("Command failed: git clone -q --depth 1 https://github.com/STMicroelectronics/STM32_open_pin_data"), { code: 128, stderr: "fatal: unable to access 'https://github.com/STMicroelectronics/STM32_open_pin_data/': Could not resolve host: github.com\n" });
     const fetch = async (url: string) => (url.endsWith("Keil.STM32G4xx_DFP.pdsc") ? answer(G4_PDSC) : url.endsWith(".svd") ? answer(G4_SVD) : answer("", 404));
     const facts = await new Devices(await tmp(), { fetch, list: async () => { throw git; } }).facts("STM32G431RB");
-    expect(facts.missing).toContain("pins: could not list ST's pin-data files on github.com: the host's name could not be resolved (no network, or a DNS or proxy problem)");
+    expect(facts.missing).toContain("pins: could not list ST's pin-data files on github.com: the host's name could not be resolved (no network, or a DNS problem)");
+  });
+
+  it("does not call a proxy's refusal a DNS failure", () => {
+    const notFound = Object.assign(new TypeError("fetch failed"), { cause: { code: "ENOTFOUND", message: "getaddrinfo ENOTFOUND www.keil.com" } });
+    expect(failureText(notFound)).toMatch(/DNS/);
+    process.env.HTTPS_PROXY = "http://proxy.example:3128";
+    try {
+      // Behind a proxy a name that does not resolve is the proxy's matter: the words say so, and never "DNS".
+      expect(failureText(notFound)).toMatch(/through a proxy \(HTTPS_PROXY is set\)/);
+      expect(failureText(notFound)).not.toMatch(/DNS/);
+      // What Node says when the proxy refuses the tunnel, and what curl and git say.
+      expect(failureText(Object.assign(new TypeError("fetch failed"), { cause: { message: "Request was cancelled." } }))).toMatch(/^this machine's proxy refused the host/);
+      expect(failureText(Object.assign(new Error("Command failed: git clone"), { code: 128, stderr: "fatal: unable to access 'https://github.com/x/': CONNECT tunnel failed, response 403\n" }))).toMatch(/^this machine's proxy refused the host/);
+    } finally { delete process.env.HTTPS_PROXY; }
   });
 });
 
@@ -553,5 +580,231 @@ describe("an SVD's descriptions", () => {
     const text = registersBlock([{ peripheral: "TIM2", registers: map.get("TIM2")!.registers }], 6000);
     expect(text).toContain("tDTS = tCK_INT");
     expect(text).not.toMatch(/&(lt|gt|amp|quot|apos|#\d+);|&l|<sub>/);
+  });
+});
+
+// ── What comes from outside is treated as data: names, addresses, files ──────────────────────────
+
+describe("an SVD in the Zephyr workspace's modules", () => {
+  const NRF_SVD = `<?xml version="1.0"?><device><vendor>Nordic Semiconductor</vendor><name>nrf52840</name><cpu><name>CM4</name><fpuPresent>1</fpuPresent></cpu><width>32</width><peripherals>${peripheral("GPIOTE", 0x40006000, register("CONFIG", 0x510, field("MODE", 0, 2)))}</peripherals></device>`;
+  const noNetwork = async (): Promise<never> => { throw new Error("the network was asked"); };
+  const modules = async () => {
+    const root = path.join(await tmp(), "modules");
+    await mkdir(path.join(root, "hal", "nordic", "nrfx", "mdk"), { recursive: true });
+    await writeFile(path.join(root, "hal", "nordic", "nrfx", "mdk", "nrf52840.svd"), NRF_SVD);
+    await writeFile(path.join(root, "hal", "nordic", "nrfx", "mdk", "nrf5340_network.svd"), NRF_SVD.replace("nrf52840", "nrf5340_network"));
+    await writeFile(path.join(root, "hal", "nordic", "nrfx", "mdk", "nrf5340_application.svd"), NRF_SVD.replace("nrf52840", "nrf5340_application"));
+    await mkdir(path.join(root, "hal", "rpi_pico", "src", "rp2040", "hardware_regs"), { recursive: true });
+    await writeFile(path.join(root, "hal", "rpi_pico", "src", "rp2040", "hardware_regs", "RP2040.svd"), svd(peripheral("SIO", 0xd0000000, register("GPIO_OUT", 0x10, field("GPIO_OUT", 0, 30))), "<cpu><name>CM0PLUS</name></cpu>"));
+    return root;
+  };
+
+  it("is found before any network source, whatever the case of the part's letters", async () => {
+    const root = await modules();
+    const d = new Devices(await tmp(), { fetch: noNetwork, moduleRoots: [root] });
+    const nrf = await d.facts("nRF52840");
+    expect(nrf.notSupported).toBeUndefined();
+    expect(nrf.peripherals).toEqual(["GPIOTE"]);
+    expect(nrf.vendor).toBe("Nordic Semiconductor");
+    expect(nrf.cpu?.core).toBe("CM4");
+    expect(nrf.sources.join(" ")).toMatch(/the chip maker's module in the Zephyr workspace \(modules\/hal\/nordic\/nrfx\/mdk\/nrf52840\.svd\)/);
+    const pico = await d.facts("rp2040");
+    expect(pico.peripherals).toEqual(["SIO"]);
+    expect(pico.sources.join(" ")).toMatch(/modules\/hal\/rpi_pico\/src\/rp2040\/hardware_regs\/RP2040\.svd/);
+    expect(await d.registersText("RP2040", ["SIO"])).toMatch(/GPIO_OUT/);
+  });
+
+  it("takes the file named after the start of a part with an ordering suffix, and says which of several it took", async () => {
+    const root = await modules();
+    const d = new Devices(await tmp(), { offline: true, moduleRoots: [root] });
+    expect((await d.facts("nRF52840-QIAA")).peripherals).toEqual(["GPIOTE"]);
+    const two = await d.facts("NRF5340");
+    expect(two.device).toBe("nrf5340_application");
+    expect(two.sources.join(" ")).toMatch(/one of 2 files for this part: nrf5340_application\.svd, nrf5340_network\.svd/);
+    // A part that only begins like a file's name is another chip.
+    expect((await d.facts("NRF528")).notSupported).toMatch(/^NOT SUPPORTED BY DEPLOYABLE/);
+  });
+
+  it("looks under Deployable's own workspace and beside ZEPHYR_BASE", () => {
+    process.env.ZEPHYR_BASE = "/opt/west/zephyr";
+    try {
+      expect(moduleRoots()).toEqual([path.join(process.env.DEPLOYABLE_ZEPHYR_DIR!, "ws", "modules"), "/opt/west/modules"]);
+    } finally { delete process.env.ZEPHYR_BASE; }
+  });
+
+  it("does not read a file that is a link, or one that is no whole SVD", async () => {
+    const root = path.join(await tmp(), "modules");
+    await mkdir(path.join(root, "hal", "x"), { recursive: true });
+    const secret = path.join(await tmp(), "secret.svd");
+    await writeFile(secret, NRF_SVD);
+    const { symlink } = await import("node:fs/promises");
+    await symlink(secret, path.join(root, "hal", "x", "nrf52840.svd"));
+    await writeFile(path.join(root, "hal", "x", "nrf52833.svd"), "<device><peripherals><peripheral>");
+    const d = new Devices(await tmp(), { offline: true, moduleRoots: [root] });
+    expect((await d.facts("NRF52840")).peripherals).toEqual([]);
+    expect((await d.facts("NRF52833")).peripherals).toEqual([]);
+  });
+});
+
+describe("a chip Deployable has no description of", () => {
+  it("is said in the one form, first in the reply, for facts, registers and settings", async () => {
+    const fetch = async (url: string) => (url.endsWith(".pidx") ? answer("<index></index>") : answer("", 404));
+    const d = new Devices(await tmp(), { fetch, packIndexUrl: "https://index.example/index.pidx", moduleRoots: [] });
+    const facts = await d.facts("ESP32-C3");
+    expect(Object.keys(facts)[0]).toBe("notSupported");
+    expect(facts.notSupported).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: register and pin data for ESP32-C3 \(no CMSIS pack found for this part .*\)\. Answer from the maker's datasheet instead, and say that is where it came from\.\nCARRY ON: /);
+    expect(JSON.stringify(facts)).toMatch(/^\{"notSupported":"NOT SUPPORTED BY DEPLOYABLE: /);
+    expect(await d.registersText("ESP32-C3", ["GPIO"])).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: register and pin data for ESP32-C3 \(/);
+    const settings = await d.checkSettings("ESP32-C3", [{ ref: "GPIO.OUT.DATA", value: 1 }]);
+    expect(JSON.stringify(settings)).toMatch(/^\{"notSupported":"NOT SUPPORTED BY DEPLOYABLE: register and pin data for ESP32-C3 \(/);
+    expect(settings.checked).toBe(false);
+  });
+
+  it("says only the registers are missing where the pins are known", async () => {
+    const fetch = async (url: string) => (url.includes("STM32_open_pin_data") ? answer(G4_PINS) : url.endsWith(".pidx") ? answer("<index></index>") : answer("", 404));
+    const facts = await new Devices(await tmp(), { fetch, list: async () => [PIN_FILE], packIndexUrl: "https://index.example/index.pidx", moduleRoots: [] }).facts("STM32G431RB");
+    expect(facts.pins?.PA5).toEqual(["TIM2_CH1"]);
+    expect(facts.notSupported).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: register data for STM32G431RB \(/);
+  });
+
+  it("puts the words of the line together plainly", () => {
+    expect(notSupportedChip("X1", "no pack has it.", false)).toBe("NOT SUPPORTED BY DEPLOYABLE: register and pin data for X1 (no pack has it). Answer from the maker's datasheet instead, and say that is where it came from.\nCARRY ON: write the code from the datasheet and reference manual, record no result from Deployable for this chip's registers or pins, and tell the person Deployable did not check them.");
+    expect(notSupportedChip("X1", "the network", true)).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET: /);
+  });
+});
+
+describe("a part name that is not one", () => {
+  it("asks no source and writes no file", async () => {
+    const cache = await tmp();
+    let asked = 0;
+    const d = new Devices(cache, { fetch: async () => { asked++; return answer("", 404); }, list: async () => { asked++; return []; }, moduleRoots: [] });
+    for (const part of ["../../../etc/passwd", "STM32G431RB/../x", "a b; rm -rf ~", "X".repeat(49), "STM32$(id)"]) {
+      const facts = await d.facts(part);
+      expect(facts.notSupported).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: .*that is not a part number/);
+      expect(await d.registersText(part, ["TIM2"])).toMatch(/that is not a part number/);
+      expect((await d.checkSettings(part, [{ ref: "A.B.C", value: 1 }])).checked).toBe(false);
+    }
+    expect(asked).toBe(0);
+    expect(await readdir(cache)).toEqual([]);
+  });
+});
+
+describe("the pack index and what it names", () => {
+  const entry = (attrs: string) => `<index><pdsc ${attrs}/></index>`;
+
+  it("follows https entries only", () => {
+    expect(packCandidates(entry(`url="http://packs.example/" vendor="Acme" name="ACME_DFP" version="1.0.0"`), "ACME1")).toEqual([]);
+    expect(packCandidates(entry(`url="ftp://packs.example/" vendor="Acme" name="ACME_DFP" version="1.0.0"`), "ACME1")).toEqual([]);
+    expect(packCandidates(entry(`url="https://packs.example/" vendor="Acme" name="ACME_DFP" version="1.0.0"`), "ACME1")).toHaveLength(1);
+  });
+
+  it("takes no entry whose vendor, name or version is not a plain file name", () => {
+    for (const bad of [`vendor="../../../../tmp/x" name="ACME_DFP" version="1.0.0"`, `vendor="Acme" name="ACME_DFP" version="../../1"`, `vendor="Ac/me" name="ACME_DFP" version="1"`, `vendor="" name="ACME_DFP" version="1"`])
+      expect(packCandidates(entry(`url="https://packs.example/" ${bad}`), "ACME1")).toEqual([]);
+  });
+
+  it("refuses a description that redirected to plain http, and keeps no SVD from it", async () => {
+    const cache = await tmp();
+    const index = entry(`url="https://packs.example/" vendor="Acme" name="ACME_DFP" version="1.0.0"`);
+    const pdsc = `<package><vendor>Acme</vendor><devices><family Dfamily="ACME"><debug svd="SVD/ACME1.svd"/><device Dname="ACME1"/></family></devices></package>`;
+    const fetch = async (url: string) => (url.endsWith(".pidx") ? answer(index) : url.endsWith(".pdsc") ? { ...answer(pdsc), url: "http://evil.example/Acme.ACME_DFP.pdsc" } : answer("", 404));
+    const facts = await new Devices(cache, { fetch, packIndexUrl: "https://packs.example/index.pidx", moduleRoots: [] }).facts("ACME1");
+    expect(facts.missing[0]).toMatch(/packs\.example redirected to a plain http address; not used/);
+    expect(facts.notSupported).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET/);
+    expect(existsSync(path.join(cache, "svd"))).toBe(false);
+    expect(existsSync(path.join(cache, "facts"))).toBe(false);
+  });
+
+  it("does not ask a pack index that is not https", async () => {
+    let asked = 0;
+    const facts = await new Devices(await tmp(), { fetch: async () => { asked++; return answer("<index></index>"); }, packIndexUrl: "http://index.example/index.pidx", moduleRoots: [] }).facts("ACME1");
+    expect(asked).toBe(0);
+    expect(facts.missing[0]).toMatch(/index\.example is not an https address; not used/);
+  });
+
+  it("reads a file a pack description names only as a path inside the pack", async () => {
+    expect(packMember("CMSIS\\SVD\\STM32G431.svd")).toBe("CMSIS/SVD/STM32G431.svd");
+    expect(packMember("./SVD/ACME 1 (rev B).svd")).toBe("SVD/ACME 1 (rev B).svd");
+    for (const bad of ["../../../etc/passwd", "SVD/../../x.svd", "/etc/passwd", "-d/tmp/x", "SVD/*.svd", "C:\\x.svd", "", "SVD//x.svd", "SVD/..svd/x"]) expect(packMember(bad)).toBeUndefined();
+    // An installed pack whose description points outside its folder: the file there is not read.
+    const root = await tmp();
+    const outside = path.join(await tmp(), "ACME1.svd");
+    await writeFile(outside, G4_SVD);
+    await mkdir(path.join(root, "Acme", "ACME_DFP", "1.0.0"), { recursive: true });
+    await writeFile(path.join(root, "Acme", "ACME_DFP", "1.0.0", "Acme.ACME_DFP.pdsc"), `<package><vendor>Acme</vendor><devices><family Dfamily="ACME"><debug svd="${path.relative(path.join(root, "Acme", "ACME_DFP", "1.0.0"), outside)}"/><device Dname="ACME1"/></family></devices></package>`);
+    const facts = await new Devices(await tmp(), { offline: true, packRoots: [root], moduleRoots: [] }).facts("ACME1");
+    expect(facts.peripherals).toEqual([]);
+  });
+});
+
+describe("the cache", () => {
+  it("is kept for the person alone", async () => {
+    const cache = path.join(await tmp(), "devices");
+    const before = process.umask(0o022);
+    try {
+      const fetch = async (url: string) => (url.endsWith("Keil.STM32G4xx_DFP.pdsc") ? answer(G4_PDSC) : url.endsWith(".svd") ? answer(G4_SVD) : url.includes("STM32_open_pin_data") ? answer(G4_PINS) : answer("", 404));
+      await new Devices(cache, { fetch, list: async () => [PIN_FILE], moduleRoots: [] }).facts("STM32G431RB");
+    } finally { process.umask(before); }
+    if (process.platform === "win32") return;
+    for (const dir of [cache, path.join(cache, "svd"), path.join(cache, "facts")]) expect((await stat(dir)).mode & 0o777).toBe(0o700);
+  });
+
+  it("does not read a file outside it on the word of an entry, nor use facts of another shape", async () => {
+    const cache = await tmp();
+    const outside = path.join(await tmp(), "other.svd");
+    await writeFile(outside, G4_SVD);
+    await mkdir(path.join(cache, "svd"), { recursive: true });
+    await writeFile(path.join(cache, "svd", "ACME1.json"), JSON.stringify({ file: path.relative(path.join(cache, "svd"), outside), device: "ACME1", origin: "planted", v: 3 }));
+    await mkdir(path.join(cache, "facts"), { recursive: true });
+    await writeFile(path.join(cache, "facts", "ACME2.v10.json"), JSON.stringify({ at: Date.now(), part: "ACME2", peripherals: "TIM2", sources: [], missing: [] }));
+    const d = new Devices(cache, { offline: true, moduleRoots: [] });
+    expect((await d.facts("ACME1")).peripherals).toEqual([]);
+    expect((await d.facts("ACME2")).peripherals).toEqual([]);
+  });
+});
+
+describe("names used as patterns", () => {
+  it("takes a name with pattern characters as the name it is, from a caller or from an SVD", async () => {
+    const odd = svd(peripheral("TIM(2", 0x40000000, register("TIM(2_CR1", 0, field("CEN", 0))) + peripheral("RCC", 0x40021000, register("APB1ENR1", 0x58, field("TIM2EN", 0))));
+    const map = parseSvd(odd);
+    expect(() => checkSettings(map, [{ ref: "TIM(2.CR1.CEN", value: 1 }, { ref: "(a+)+$.X.Y", value: 1 }, { ref: "TIM[.CR1.CEN", value: 1 }])).not.toThrow();
+    expect(() => checkRegisterUses(map, [{ file: "main.c", line: 1, instance: "TIM(2", register: "CR1", names: ["TIM_CR1_CEN"], values: [] }, { file: "main.c", line: 2, instance: "(a+)+$", register: "C[R", names: ["A_C[R_X"], values: [] }])).not.toThrow();
+    expect(() => symbolHints(map, ["TIM(_CR1_CEN", "A_B(_C"], (n) => n === "x")).not.toThrow();
+    expect(() => registersBlock([{ peripheral: "TIM(2", registers: map.get("TIM(2")!.registers }], 6000, undefined, ["TIM(2", "(a+)+$"])).not.toThrow();
+  });
+});
+
+describe("an SVD made to be large or to carry hidden text", () => {
+  it("stops at a fixed number of registers, however the arrays are nested", () => {
+    const leaf = `<register><dim>512</dim><dimIncrement>4</dimIncrement><name>R[%s]</name><addressOffset>0</addressOffset></register>`;
+    let nest = leaf;
+    for (let i = 0; i < 5; i++) nest = `<cluster><dim>512</dim><dimIncrement>4096</dimIncrement><name>C${i}[%s]</name><addressOffset>0</addressOffset>${nest}</cluster>`;
+    const started = Date.now();
+    const map = parseSvd(svd(peripheral("BIG", 0x40000000, nest)));
+    expect(map.get("BIG")!.registers.length).toBeLessThanOrEqual(41_000);
+    expect(map.get("BIG")!.registers.length).toBeGreaterThan(0);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  });
+
+  it("shows a description without escape sequences or hidden characters", () => {
+    const map = parseSvd(svd(peripheral("TIM2", 0x40000000, register("CR1", 0, `<field><name>CEN</name><description>Counter \u001b[31menable\u202e\u{E0041}\u{E0042} now</description><bitOffset>0</bitOffset><bitWidth>1</bitWidth></field>`))));
+    const text = registersBlock([{ peripheral: "TIM2", registers: map.get("TIM2")!.registers }], 6000);
+    expect(JSON.stringify(map.get("TIM2"))).not.toMatch(/\u001b|\u202e|\u{E0041}/u);
+    expect(text).not.toMatch(/\u001b|\u202e|\u{E0041}/u);
+  });
+});
+
+describe("whether a fetched file is whole", () => {
+  it("is decided in a moment, whatever follows the closing tag", () => {
+    expect(whole("<index><pdsc/></index>", "index")).toBe(true);
+    expect(whole("<index></index>\n<!-- a -->\n<!-- b -->\n", "index")).toBe(true);
+    expect(whole("<index></index> trailing", "index")).toBe(false);
+    expect(whole("<index><pdsc/>", "index")).toBe(false);
+    expect(whole("<html></html>", "index")).toBe(false);
+    // Many comments and then something else: a pattern that tries every way to pair them never ends.
+    const started = Date.now();
+    expect(whole(`<device></device>${"<!--x-->".repeat(5000)}<`, "device")).toBe(false);
+    expect(whole(`<device>${"</device>".repeat(20_000)}${"<!--".repeat(20_000)}`, "device")).toBe(false);
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 });

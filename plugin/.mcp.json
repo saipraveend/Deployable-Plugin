@@ -2,7 +2,14 @@
   "mcpServers": {
     "deployable": {
       "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/deployable-connector.cjs", "--stdio", "--lean"]
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/deployable-connector.cjs",
+        "--stdio",
+        "--lean"
+      ],
+      "env": {
+        "NODE_USE_ENV_PROXY": "1"
+      }
     }
   }
 }

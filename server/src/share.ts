@@ -1,7 +1,10 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { STEP_NAME, canvasState, type CanvasState, type EvidenceLevel } from "./canvas.js";
+import { cleanOutput } from "./clean.js";
+import { tidyPaths } from "./page.js";
+import { readRegular, writeWhole } from "./safefs.js";
 
 /**
  * Shared result pages. A share is a snapshot: a self-contained HTML page of a project's
@@ -12,7 +15,9 @@ import { STEP_NAME, canvasState, type CanvasState, type EvidenceLevel } from "./
 const SHARE_DIR = "_shared";
 const ID = /^[A-Za-z0-9_-]{22}$/;
 
-const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+// What a run printed and what a repository's files say end up on this page, and it is made to be passed on: escape
+// sequences and characters that hide or reorder text are taken out before the text is escaped for HTML.
+const esc = (s: unknown) => cleanOutput(String(s ?? "")).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
 const WHERE: Record<EvidenceLevel, string> = { host: "on the build machine", simulated: "on an emulated chip", traced: "on a traced run of the image", hardware: "on hardware" };
 const STATUS: Record<string, { word: string; tone: string }> = {
@@ -23,8 +28,12 @@ const STATUS: Record<string, { word: string; tone: string }> = {
   open: { word: "not checked", tone: "idle" },
 };
 
-export function renderSharePage(title: string, state: CanvasState, madeAt: Date): string {
-  const ledger = new Map(state.evidence.map((e) => [e.id, e]));
+/** `dir`, where given, is the project's folder: it and the home folder are written "." and "~", so the page names no account. */
+export function renderSharePage(title: string, state: CanvasState, madeAt: Date, dir = ""): string {
+  const show = (s: unknown) => esc(tidyPaths(String(s ?? ""), dir));
+  // Only a record made on this computer stands behind a result; the others are listed and marked.
+  const ledger = new Map(state.evidence.filter((e) => !e.foreign).map((e) => [e.id, e]));
+  const apart = state.evidence.filter((e) => e.foreign).length;
   const total = state.requirements.length;
   const cards = state.requirements
     .map((r) => {
@@ -35,11 +44,11 @@ export function renderSharePage(title: string, state: CanvasState, madeAt: Date)
       const how = last
         ? `${last.verdict === "pass" ? "Passed" : last.verdict === "inconclusive" ? "Could not be decided" : "Failed"} on ${esc(last.evidence)}${ev ? ` (${STEP_NAME[ev.kind]}, ${WHERE[ev.level]})` : ""}, decided by ${last.by === "check" ? "an automatic check of the output" : last.by === "agent" ? "the AI's judgement" : "a person's judgement"}.`
         : "No evidence linked.";
-      return `<article class="card ${st.tone}"><header><span class="id">${esc(r.id)}</span><h3>${esc(r.title)}</h3><span class="chip ${st.tone}">${st.word}${where}</span></header>${r.statement ? `<p>${esc(r.statement)}</p>` : ""}<p class="meta">${r.expect ? `Output must match <code>${esc(r.expect)}</code>. ` : ""}${how}</p></article>`;
+      return `<article class="card ${st.tone}"><header><span class="id">${esc(r.id)}</span><h3>${show(r.title)}</h3><span class="chip ${st.tone}">${st.word}${where}</span></header>${r.statement ? `<p>${show(r.statement)}</p>` : ""}<p class="meta">${r.expect ? `Output must match <code>${show(r.expect)}</code>. ` : ""}${how}</p></article>`;
     })
     .join("\n");
   const rows = state.evidence
-    .map((e) => `<tr><td>${esc(e.id)}</td><td>${STEP_NAME[e.kind]}</td><td>${WHERE[e.level]}</td><td class="${e.ok ? "ok" : "bad"}">${e.ok ? "passed" : "failed"}</td><td>${e.fingerprint === state.fingerprint ? "yes" : "no"}</td><td>${esc(e.summary)}</td><td>${esc(String(e.detail.tools ?? ""))}</td></tr>`)
+    .map((e) => `<tr><td>${esc(e.id)}</td><td>${esc(STEP_NAME[e.kind] ?? e.kind)}</td><td>${esc(WHERE[e.level] ?? "")}</td>${e.foreign ? `<td>from another computer, not counted</td>` : `<td class="${e.ok ? "ok" : "bad"}">${e.ok ? "passed" : "failed"}</td>`}<td>${e.fingerprint === state.fingerprint ? "yes" : "no"}</td><td>${show(e.summary)}</td><td>${show(e.detail?.tools ?? "")}</td></tr>`)
     .join("\n");
 
   return `<!doctype html>
@@ -66,7 +75,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.07em;color:var(--mute
 .id{font:12px ui-monospace,Menlo,Consolas,monospace;color:var(--muted)}
 .chip{font-size:12px;border:1px solid var(--line);border-radius:999px;padding:1px 9px;white-space:nowrap;color:var(--muted)}
 .chip.ok,td.ok{color:var(--ok)}.chip.ok{border-color:var(--ok)}.chip.bad,td.bad{color:var(--bad)}.chip.bad{border-color:var(--bad)}.chip.warn{color:var(--warn);border-color:var(--warn)}
-.card p{margin:6px 0 0;overflow-wrap:anywhere}.meta{color:var(--muted);font-size:13px}
+.card p{margin:6px 0 0;overflow-wrap:anywhere}h1,.card h3,.card p,td,code{unicode-bidi:isolate}.meta{color:var(--muted);font-size:13px}
 code{font:12.5px ui-monospace,Menlo,Consolas,monospace;background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:0 4px}
 .wrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px}table{border-collapse:collapse;width:100%;font-size:13px}
 th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:600;white-space:nowrap}tr:last-child td{border-bottom:0}
@@ -83,6 +92,7 @@ footer{margin-top:40px;padding-top:16px;border-top:1px solid var(--line);color:v
 <h2>Requirements</h2>
 ${cards || '<p class="sub">No requirements were recorded.</p>'}
 <h2>What was run</h2>
+${apart ? `<p class="sub">${apart} record${apart === 1 ? "" : "s"} in this folder ${apart === 1 ? "was" : "were"} not made on this computer and ${apart === 1 ? "is" : "are"} not counted.</p>` : ""}
 ${rows ? `<div class="wrap"><table><thead><tr><th>ID</th><th>Step</th><th>Where</th><th>Result</th><th>Current code</th><th>Summary</th><th>Tools</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="sub">Nothing was run.</p>'}
 <h2>How to read this</h2>
 <ul class="limits">
@@ -103,15 +113,12 @@ export async function createShare(workspaceRoot: string, projectDir: string, tit
   const id = randomBytes(16).toString("base64url");
   const dir = path.join(workspaceRoot, SHARE_DIR);
   await mkdir(dir, { recursive: true });
-  await writeFile(path.join(dir, `${id}.html`), renderSharePage(title.trim().slice(0, 120) || "Untitled project", await canvasState(projectDir), new Date()));
+  await writeWhole(path.join(dir, `${id}.html`), renderSharePage(title.trim().slice(0, 120) || "Untitled project", await canvasState(projectDir), new Date(), projectDir));
   return id;
 }
 
 export async function readShare(workspaceRoot: string, id: string): Promise<string | undefined> {
   if (!ID.test(id)) return undefined;
-  try {
-    return await readFile(path.join(workspaceRoot, SHARE_DIR, `${id}.html`), "utf8");
-  } catch {
-    return undefined;
-  }
+  // A regular file only: a link left where a share would be is never read through.
+  return readRegular(path.join(workspaceRoot, SHARE_DIR, `${id}.html`)).catch(() => undefined);
 }

@@ -4,6 +4,9 @@ import { selectionFields, traceFields, undescribedSelections, type TraceFields }
 import { resolveStimuli, stimulated, type Stimulated, type StimulusAsked } from "./tracestimulus.js";
 import { existsSync } from "node:fs";
 import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { privateDir, readRegular, within, writeWhole } from "./safefs.js";
+import { cleanOutput } from "./clean.js";
+import { zephyrRoot } from "./build.js";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -25,12 +28,21 @@ import { ipFilesOf, parsePrescalerLimits, type ClockLimit } from "./clocklimits.
  *
  * Where a pack comes from, tried in order:
  *   1. packs already installed on this machine (CMSIS_PACK_ROOT, ~/.cache/arm/packs, extra roots);
- *   2. Arm's public pack index (keil.com/pack/index.pidx): the pack is downloaded once;
- *   3. the pack's source on GitHub (Open-CMSIS-Pack), for vendors that publish it there.
- * Everything fetched is cached under the bench's data directory, so each family is fetched once.
+ *   2. the chip maker's module in the Zephyr workspace, where it ships the SVD (Nordic, Raspberry Pi): no network needed;
+ *   3. the pack's source on GitHub (Open-CMSIS-Pack), for vendors that publish it there;
+ *   4. Arm's public pack index (keil.com/pack/index.pidx): the pack is downloaded once.
+ * Everything fetched is cached under the bench's data directory, so each family is fetched once. What is fetched is
+ * someone else's file: it comes over https only, within a size limit, is read as data (never run), and the names in
+ * it are used as file names or addresses only after they are checked to be plain names.
  */
 
 export interface DeviceFacts {
+  /**
+   * Set when Deployable has no description of this chip's registers: the line to pass on, before anything else. It
+   * begins "NOT SUPPORTED BY DEPLOYABLE" where no source has the chip, and "... ON THIS MACHINE YET" where a source
+   * could not be reached.
+   */
+  notSupported?: string;
   /** The part number asked about, e.g. STM32G431RB. */
   part: string;
   /** The device as the pack names it, e.g. STM32G431RBTx. */
@@ -144,7 +156,8 @@ const unescapeXml = (s: string) => s.replace(/&(?:#(\d{1,7})|#[xX]([0-9A-Fa-f]{1
 const clean = (s?: string) => {
   if (s === undefined) return undefined;
   const html = unescapeXml(s).replace(/<\/?(?:sub|sup)\s*>/gi, "").replace(/<br\s*\/?>/gi, " ");
-  return unescapeXml(html).replace(/\s+/g, " ").trim();
+  // Shown to the model and the person: no escape sequences, control or hidden characters.
+  return cleanOutput(unescapeXml(html)).replace(/\s+/g, " ").trim();
 };
 
 /** The <register> and <cluster> elements directly inside a piece of SVD (not those inside a cluster), with their attributes and content. */
@@ -162,6 +175,12 @@ function svdChildren(xml: string): { tag: string; attrs: string; body: string }[
 
 /** Above this many copies an SVD array is left as its template (a name with %s, which no address is given for). */
 const MAX_DIM = 512;
+/**
+ * The most registers read for one peripheral. Arrays inside arrays multiply (five levels of 512 copies is more than
+ * memory holds), and an SVD is a downloaded file: past this number the rest of the peripheral is left out. The
+ * largest real peripherals have a few thousand.
+ */
+const MAX_REGISTERS = 20_000;
 
 /**
  * The copies of an SVD element repeated with <dim> (an array PIN_CNF[%s], or a list CH%s_CTRL), each with its name
@@ -245,12 +264,16 @@ function readRegisters(xml: string, access: string | undefined, prefix = "", at 
   const out: SvdRegister[] = [];
   const read: SvdRegister[] = [];
   for (const c of svdChildren(xml)) {
+    if (out.length >= MAX_REGISTERS) break;
     if (c.tag === "cluster") {
       const head = c.body.split(/<(?:register|cluster)\b/)[0]!;
       const name = clean(tag(head, "name"));
       const offset = Number(clean(tag(head, "addressOffset")) ?? 0);
       if (!name || !Number.isFinite(offset) || depth > 4) continue;
-      for (const d of dims(head, name)) out.push(...readRegisters(c.body, clean(tag(head, "access")) ?? access, `${prefix}${d.name}_`, at + offset + d.step, depth + 1));
+      for (const d of dims(head, name)) {
+        if (out.length >= MAX_REGISTERS) break;
+        for (const r of readRegisters(c.body, clean(tag(head, "access")) ?? access, `${prefix}${d.name}_`, at + offset + d.step, depth + 1)) out.push(r);
+      }
       continue;
     }
     let r = readRegister(c.body, access);
@@ -653,7 +676,7 @@ export function checkSettings(map: Map<string, SvdPeripheral>, settings: Setting
     // DMAMUX1_Channel0.CCR): the chip's description has the peripheral, and one register per part (S5CR, CCR3, C0CR).
     const part = /^([A-Z]+\d*)_(?:STREAM|CHANNEL)(\d+)$/.exec(pn);
     const owner = part ? part[1]! : pn;
-    const numbered = [...map.keys()].filter((k) => new RegExp(`^${owner}\\d+$`).test(k)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    const numbered = [...map.keys()].filter((k) => new RegExp(`^${escapeRe(owner)}\\d+$`).test(k)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
     // An SVD may spell a peripheral's name with small letters (a block shared by two instances, "X12_Common"):
     // the name asked about is compared without regard to case.
     const byName = (name: string) => map.get(name) ?? [...map.values()].find((x) => x.name.toUpperCase() === name);
@@ -669,14 +692,14 @@ export function checkSettings(map: Map<string, SvdPeripheral>, settings: Setting
       const n = x.toUpperCase();
       if (part) {
         // The part's own register: the register's name with the part's number in it.
-        const bare = n.replace(new RegExp(`^${p.name}_`), "");
+        const bare = n.replace(new RegExp(`^${escapeRe(p.name)}_`), "");
         return bare.includes(part[2]!) && [rn, `S${rn}`, `C${rn}`].includes(bare.replace(part[2]!, ""));
       }
       return [rn, `${pn}_${rn}`].some((k) => n === k || n.startsWith(`${k}_`)) || n.endsWith(`_${rn}`);
     };
     const views = regs.filter((x) => same(x.name));
     if (!views.length) {
-      out.push(`${s.ref}: ${pn} has no register ${rn}; it has ${list([...new Set(regs.map((x) => x.name.replace(new RegExp(`^${pn}_`), "").replace(/_(?:ALTERNATE|INPUT|OUTPUT)$/i, "")))])}.`);
+      out.push(`${s.ref}: ${pn} has no register ${rn}; it has ${list([...new Set(regs.map((x) => x.name.replace(new RegExp(`^${escapeRe(pn)}_`), "").replace(/_(?:ALTERNATE|INPUT|OUTPUT)$/i, "")))])}.`);
       continue;
     }
     const f = views.flatMap((v) => v.fieldInfo ?? []).find((x) => x.name.toUpperCase() === fn);
@@ -798,12 +821,12 @@ export function symbolHints(map: Map<string, SvdPeripheral>, names: string[], de
     // The peripheral named, or for a kind, its instances: TIM for TIM2, GPIO for GPIOA, ADC for ADC1 and ADC12_Common.
     const ps = [...map.values()].filter((p) => {
       const n = p.name.toUpperCase();
-      return n === per || n.replace(/\d+$/, "") === per || (per === "GPIO" && /^GPIO[A-Z]$/.test(n)) || new RegExp(`^${per}\\d*_COMMON$`).test(n);
+      return n === per || n.replace(/\d+$/, "") === per || (per === "GPIO" && /^GPIO[A-Z]$/.test(n)) || new RegExp(`^${escapeRe(per)}\\d*_COMMON$`).test(n);
     });
     if (!ps.length) continue;
     const regsOf = (p: SvdPeripheral) => (p.registers.length ? p.registers : p.derivedFrom ? map.get(p.derivedFrom)?.registers ?? [] : []);
     // Register names as CMSIS writes them: without the instance or kind prefix the SVD may add (TIM2_CCMR1, DAC_CR).
-    const bare = (p: SvdPeripheral, r: string) => r.toUpperCase().replace(new RegExp(`^(?:${p.name}|${p.name.replace(/\d+$/, "")})_`, "i"), "").replace(/_(?:ALTERNATE|INPUT|OUTPUT)$/i, "");
+    const bare = (p: SvdPeripheral, r: string) => r.toUpperCase().replace(new RegExp(`^(?:${escapeRe(p.name)}|${escapeRe(p.name.replace(/\d+$/, ""))})_`, "i"), "").replace(/_(?:ALTERNATE|INPUT|OUTPUT)$/i, "");
     const has = (f: string) => ps.some((p) => regsOf(p).some((r) => r.fields.some((x) => x.toUpperCase() === f)));
     // A bit number written apart from its field (GPIO_BSRR_BS_5 for the field BS5).
     if (!has(field) && /^_\d+$/.test(suffix) && has(`${field}${suffix.slice(1)}`)) { field = `${field}${suffix.slice(1)}`; suffix = ""; }
@@ -905,7 +928,7 @@ export function registerResets(map: Map<string, SvdPeripheral>, vendor: Pick<Ven
     // its own (a port without debug pins derived from one with them): nothing is said of it.
     if (!p || !p.registers.length || (p.derivedFrom && map.get(p.derivedFrom)?.registers === p.registers)) continue;
     const regs = p.registers;
-    const bare = (r: string) => r.toUpperCase().replace(new RegExp(`^(?:${p.name}|${p.name.replace(/\d+$/, "")})_`, "i"), "");
+    const bare = (r: string) => r.toUpperCase().replace(new RegExp(`^(?:${escapeRe(p.name)}|${escapeRe(p.name.replace(/\d+$/, ""))})_`, "i"), "");
     // One register by that name: where the SVD gives several views of one address (input and output modes), none is chosen.
     const views = regs.filter((r) => bare(r.name) === u.register.toUpperCase());
     const r = views[0];
@@ -972,7 +995,7 @@ export interface EnumeratedRegister {
 function registerOf(map: Map<string, SvdPeripheral>, byName: Map<string, SvdPeripheral>, instance: string, register: string): { p: SvdPeripheral; r: SvdRegister; own: boolean } | undefined {
   const p = byName.get(instance.toUpperCase());
   if (!p || !p.registers.length) return undefined;
-  const bare = (r: string) => r.toUpperCase().replace(new RegExp(`^(?:${p.name}|${p.name.replace(/\d+$/, "")})_`, "i"), "");
+  const bare = (r: string) => r.toUpperCase().replace(new RegExp(`^(?:${escapeRe(p.name)}|${escapeRe(p.name.replace(/\d+$/, ""))})_`, "i"), "");
   const views = p.registers.filter((r) => bare(r.name) === register.toUpperCase());
   if (views.length !== 1) return undefined;
   return { p, r: views[0]!, own: !(p.derivedFrom && map.get(p.derivedFrom)?.registers === p.registers) };
@@ -1140,11 +1163,11 @@ export function kernelClocks(map: Map<string, SvdPeripheral>, vendor: VendorMean
 }
 
 /** A register's name as the code writes it after the arrow: without its peripheral's name, or its kind's, in front. */
-const ownRegister = (p: { name: string }, register: string) => register.toUpperCase().replace(new RegExp(`^(?:${p.name}|${p.name.replace(/\d+$/, "")})_`, "i"), "");
+const ownRegister = (p: { name: string }, register: string) => register.toUpperCase().replace(new RegExp(`^(?:${escapeRe(p.name)}|${escapeRe(p.name.replace(/\d+$/, ""))})_`, "i"), "");
 
 /** Without a vendor header: a name formed as CMSIS forms them (PERIPH_REG_FIELD, _Msk, _Pos) of a field the SVD has in this register. */
 function svdNumber(fields: FieldInfo[], register: string, name: string): number | undefined {
-  const m = new RegExp(`^[A-Z][A-Z0-9]*?_${register}_([A-Z0-9_]+?)(_Pos|_Msk)?$`).exec(name);
+  const m = new RegExp(`^[A-Z][A-Z0-9]*?_${escapeRe(register)}_([A-Z0-9_]+?)(_Pos|_Msk)?$`).exec(name);
   const f = m && fields.find((x) => x.name.toUpperCase() === m[1]);
   if (!m || !f || f.offset === undefined || !f.width) return undefined;
   return m[2] === "_Pos" ? f.offset : (2 ** f.width - 1) * 2 ** f.offset;
@@ -1260,7 +1283,7 @@ export function selectionsOf(map: Map<string, SvdPeripheral> | undefined, m: Ven
     if ((u.whole || u.values.length) && !settings.has(key)) {
       const fields: FieldSettings["fields"] = [];
       const p = byName.get(u.instance.toUpperCase());
-      const views = (p?.registers ?? []).filter((r) => r.name.toUpperCase().replace(new RegExp(`^(?:${p!.name}|${p!.name.replace(/\d+$/, "")})_`, "i"), "") === reg.toUpperCase());
+      const views = (p?.registers ?? []).filter((r) => r.name.toUpperCase().replace(new RegExp(`^(?:${escapeRe(p!.name)}|${escapeRe(p!.name.replace(/\d+$/, ""))})_`, "i"), "") === reg.toUpperCase());
       const svdReg = views.length === 1 ? views[0] : undefined;
       for (const base of [...m.values.keys()].filter((k) => k.startsWith(`${kind}_${reg}_`))) {
         const f = m.fieldOf(base);
@@ -1304,7 +1327,7 @@ export function describeRegisterUses(map: Map<string, SvdPeripheral> | undefined
     if (!p) return undefined;
     const regs = p.registers.length ? p.registers : p.derivedFrom ? map?.get(p.derivedFrom)?.registers ?? [] : [];
     const reg = u.register.toUpperCase().replace(/\[\d+\]$/, "");
-    const views = regs.filter((r) => r.name.toUpperCase().replace(new RegExp(`^(?:${p.name}|${p.name.replace(/\d+$/, "")})_`, "i"), "").replace(/_(?:ALTERNATE|INPUT|OUTPUT)$/i, "") === reg);
+    const views = regs.filter((r) => r.name.toUpperCase().replace(new RegExp(`^(?:${escapeRe(p.name)}|${escapeRe(p.name.replace(/\d+$/, ""))})_`, "i"), "").replace(/_(?:ALTERNATE|INPUT|OUTPUT)$/i, "") === reg);
     return views.flatMap((v) => v.fieldInfo ?? []).find((f) => f.name.toUpperCase() === field.toUpperCase());
   };
   const meaning = (base: string, value: number, instance = "") => {
@@ -1387,7 +1410,7 @@ export function describeRegisterUses(map: Map<string, SvdPeripheral> | undefined
     // A plain number for the whole register: each field with named values, decoded.
     if (u.raw !== undefined) {
       // The header's name for the register may stand for several (DMAMUX_CxCR for CCR of each channel).
-      const sameReg = (k: string) => { const r = k.split("_")[1]!; return r === reg || (r.includes("x") && new RegExp(`^${r.replace(/x/g, "\\w*")}$`).test(reg)); };
+      const sameReg = (k: string) => { const r = k.split("_")[1]!; return r === reg || (r.includes("x") && new RegExp(`^${escapeRe(r).replace(/x/g, "\\w*")}$`).test(reg)); };
       for (const base of [...m.values.keys()].filter((k) => k.startsWith(`${kind}_`) && sameReg(k))) {
         const f = m.fieldOf(base);
         if (!f) continue;
@@ -1426,7 +1449,7 @@ export function checkRegisterUses(map: Map<string, SvdPeripheral>, uses: Registe
     const p = byName.get(u.instance.toUpperCase());
     if (!p) continue;
     const regs = p.registers.length ? p.registers : p.derivedFrom ? map.get(p.derivedFrom)?.registers ?? [] : [];
-    const bare = (r: string) => r.toUpperCase().replace(new RegExp(`^(?:${p.name}|${p.name.replace(/\d+$/, "")})_`, "i"), "").replace(/_(?:ALTERNATE|INPUT|OUTPUT)$/i, "");
+    const bare = (r: string) => r.toUpperCase().replace(new RegExp(`^(?:${escapeRe(p.name)}|${escapeRe(p.name.replace(/\d+$/, ""))})_`, "i"), "").replace(/_(?:ALTERNATE|INPUT|OUTPUT)$/i, "");
     const reg = u.register.toUpperCase().replace(/\[\d+\]$/, "");
     // An array element (PIN_CNF[13]) is its own register where the SVD's array was read into one per element.
     const indexed = u.register.toUpperCase();
@@ -1545,6 +1568,20 @@ export function familyInPdsc(pdsc: string, device: string): string | undefined {
 /** A series name without the word that only says it is one: "STM32G4 Series" -> STM32G4. */
 const seriesName = (name?: string): string | undefined => name?.replace(/\s+(?:series|family)$/i, "").trim().slice(0, 40) || undefined;
 
+/** A pack's vendor, name or version as a plain word: letters, digits and . _ + -, never a folder or "..". */
+const packWord = (x: string): boolean => /^[A-Za-z0-9][A-Za-z0-9._+-]{0,79}$/.test(x) && !x.includes("..");
+
+/**
+ * The place of a file inside a pack, as its description names it ("SVD/STM32G431.svd", or the Windows way), as a
+ * path that stays inside the pack: no "..", no absolute path, nothing an unpacking tool could read as an option
+ * or a pattern. Undefined for anything else: a pack description is a downloaded file.
+ */
+export function packMember(named: string): string | undefined {
+  const member = named.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!/^[A-Za-z0-9_][A-Za-z0-9_ .+()-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_ .+()-]*)*$/.test(member) || member.split("/").some((seg) => seg.includes("..")) || member.length > 300) return undefined;
+  return member;
+}
+
 /** Pack names that may hold a part, from Arm's index: those whose name starts like the part does. */
 export function packCandidates(index: string, part: string): { url: string; vendor: string; name: string; version: string }[] {
   const p = part.toUpperCase();
@@ -1559,7 +1596,12 @@ export function packCandidates(index: string, part: string): { url: string; vend
     let n = 0;
     while (n < stem.length && n < p.length && stem[n] === p[n]) n++;
     // The whole stem must match, except trailing digits (NXP's "MK64F12" serves "MK64FN1M0VLL12").
-    if (n >= 3 && (n === stem.length || /^\d+$/.test(stem.slice(n)))) out.push({ url: a("url"), vendor: a("vendor"), name, version: a("version"), score: n });
+    if (!(n >= 3 && (n === stem.length || /^\d+$/.test(stem.slice(n))))) continue;
+    // The index is a downloaded file. Its entries name where a pack is fetched from and the file it is kept in, so
+    // only an https address is followed, and only names that are plain file names are used (no folders, no "..").
+    const url = a("url"), vendor = a("vendor"), version = a("version");
+    if (!/^https:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/[^\s"<>\\]*)?$/.test(url) || ![vendor, name, version].every(packWord)) continue;
+    out.push({ url, vendor, name, version, score: n });
   }
   return out.sort((x, y) => y.score - x.score).slice(0, 3).map(({ score: _s, ...rest }) => rest);
 }
@@ -1671,7 +1713,40 @@ function registersOf(map: Map<string, SvdPeripheral>, names: string[], enables: 
 
 /** An SVD and where it came from. */
 type SvdFound = { xml: string; device: string; vendor?: string; family?: string; origin: string };
-type Fetch = (url: string) => Promise<{ ok: boolean; status: number; text(): Promise<string>; arrayBuffer(): Promise<ArrayBuffer> }>;
+type Fetch = (url: string) => Promise<{ ok: boolean; status: number; /** The address that answered, after redirects. */ url?: string; text(): Promise<string>; arrayBuffer(): Promise<ArrayBuffer> }>;
+
+/** The most a description file may hold (an SVD, a pack index, a pack description, a pin file): the largest real ones are under 30 MB. */
+const MAX_TEXT_BYTES = 64 * 1024 * 1024;
+/** The most a whole CMSIS pack may hold. The largest packs published are a few hundred MB. */
+const MAX_PACK_BYTES = 1536 * 1024 * 1024;
+
+/** A body read to its end, or given up with a plain reason once it is larger than `max`: a server is not trusted to stop. */
+async function bodyWithin(res: Response, max: number, host: string): Promise<Uint8Array> {
+  const said = Number(res.headers.get("content-length") ?? 0);
+  const tooLarge = () => new Said(`${host} sent more than ${Math.round(max / (1024 * 1024))} MB, which is no file of the kind asked for; it was not kept`);
+  if (said > max) { await res.body?.cancel().catch(() => undefined); throw tooLarge(); }
+  if (!res.body) return new Uint8Array(await res.arrayBuffer());
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+    size += chunk.byteLength;
+    if (size > max) throw tooLarge();
+    parts.push(chunk);
+  }
+  return Buffer.concat(parts);
+}
+
+/** The usual fetch: a minute at most, and a body no larger than a description file is. */
+const plainFetch: Fetch = async (url) => {
+  const res = await fetch(url, { signal: AbortSignal.timeout(60_000) });
+  const host = /^https?:\/\/([^/]+)/.exec(url)?.[1] ?? url;
+  let body: Promise<Uint8Array> | undefined;
+  const read = () => (body ??= bodyWithin(res, MAX_TEXT_BYTES, host));
+  return { ok: res.ok, status: res.status, url: res.url, text: async () => Buffer.from(await read()).toString("utf8"), arrayBuffer: async () => { const b = await read(); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer; } };
+};
+
+/** Whether this machine is set up to reach the network through a proxy. */
+const proxySet = (): boolean => Boolean(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy);
 const run = promisify(execFile);
 
 /**
@@ -1717,7 +1792,22 @@ export function deviceHeaderFor(files: string[], part: string): string | undefin
 }
 
 /** Whether a fetched text is a whole XML file of the kind asked for (its root element opened and closed), not a page put in its place. */
-const whole = (text: string, root: string) => new RegExp(`<${root}\\b`).test(text) && new RegExp(`</${root}>\\s*(?:<!--[\\s\\S]*?-->\\s*)*$`).test(text);
+export function whole(text: string, root: string): boolean {
+  if (!new RegExp(`<${root}\\b`).test(text)) return false;
+  // After the last closing tag only space and comments may follow. Read by hand, one comment at a time: a pattern
+  // for "any number of comments" takes time without bound on a file made of many of them.
+  let at = text.lastIndexOf(`</${root}>`);
+  if (at < 0) return false;
+  at += root.length + 3;
+  for (;;) {
+    while (at < text.length && /\s/.test(text[at]!)) at++;
+    if (at >= text.length) return true;
+    if (!text.startsWith("<!--", at)) return false;
+    const end = text.indexOf("-->", at + 4);
+    if (end < 0) return false;
+    at = end + 3;
+  }
+}
 
 /** An SVD that is whole: one with peripherals, not cut short (a download stopped part-way leaves no </device>). */
 const svdWhole = (xml: string) => xml.includes("<peripheral") && whole(xml, "device");
@@ -1736,7 +1826,13 @@ export function failureText(e: unknown): string {
   const all = `${err.message ?? ""} ${err.cause?.message ?? ""} ${String(err.stderr ?? "")} ${code}`;
   if (code === "ENOENT" && /^spawn/.test(err.syscall ?? "")) return `${err.path ?? "a tool it needs"} is not installed on this machine`;
   if (err.name === "TimeoutError" || err.killed || /timed? ?out|TIMEOUT/i.test(all)) return "it timed out";
-  if (/ENOTFOUND|EAI_AGAIN|could not resolve host/i.test(all)) return "the host's name could not be resolved (no network, or a DNS or proxy problem)";
+  // On a machine that reaches the network through a proxy, a name that does not resolve is usually the proxy's doing
+  // (it refused the host, or only the proxy can look names up): saying "DNS" there sends the person the wrong way.
+  if (/ENOTFOUND|EAI_AGAIN|could not resolve host/i.test(all)) return proxySet()
+    ? "the request did not get through: this machine reaches the network through a proxy (HTTPS_PROXY is set), and either the proxy does not allow this host or this program was started without the proxy in use"
+    : "the host's name could not be resolved (no network, or a DNS problem)";
+  // A proxy that refuses the tunnel: Node reports it as a cancelled request, curl and git by the proxy's status.
+  if (/\b(?:403|407)\b.*(?:proxy|CONNECT)|(?:proxy|CONNECT).*\b(?:403|407)\b|proxy.*(?:refus|denied|reject)/i.test(all) || (proxySet() && /request was cancelled/i.test(all))) return "this machine's proxy refused the host (it is not on the proxy's allowed list)";
   // Not git's "unable to access", which it says before every cause (a certificate, a refusal, an HTTP status).
   if (/ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EPIPE|connection (?:was )?(?:refused|reset|closed)|other side closed/i.test(all)) return `the connection failed${code ? ` (${code})` : ""}: no network, or a proxy or firewall in the way`;
   if (/CERT|certificate|SSL|TLS/i.test(all)) return "the secure connection could not be set up (a proxy or a certificate problem)";
@@ -1745,15 +1841,45 @@ export function failureText(e: unknown): string {
   return (said ?? (err.message ?? String(e)).replace(/^Command failed:[^\n]*\n?/, "").trim() ?? "").slice(0, 200) || "it failed";
 }
 
-/** Writes a file whole or not at all: a process stopped part-way leaves no half-written file under its name. */
-async function writeWhole(file: string, data: string | Uint8Array): Promise<void> {
-  const tmp = `${file}.${process.pid}-${Math.random().toString(36).slice(2, 8)}.tmp`;
-  try {
-    await writeFile(tmp, data);
-    await rename(tmp, file);
-  } finally {
-    await rm(tmp, { force: true }).catch(() => undefined);
-  }
+/**
+ * Where the Zephyr workspace keeps the modules it fetched: under Deployable's own workspace, and beside the Zephyr
+ * tree ZEPHYR_BASE names (a workspace is the folder that holds both zephyr/ and modules/).
+ */
+export function moduleRoots(): string[] {
+  const base = process.env.ZEPHYR_BASE?.trim();
+  return [...new Set([path.join(zephyrRoot(), "ws", "modules"), ...(base ? [path.join(path.resolve(base), "..", "modules")] : [])])];
+}
+
+const strings = (x: unknown): x is string[] => Array.isArray(x) && x.every((v) => typeof v === "string");
+/** Whether a value read back from the cache has the shape of the facts this code writes. */
+function factsShaped(x: unknown): x is DeviceFacts {
+  const f = x as Partial<DeviceFacts> | null;
+  return Boolean(f) && typeof f === "object" && typeof f!.part === "string" && strings(f!.peripherals) && strings(f!.sources) && strings(f!.missing)
+    && (f!.pins === undefined || (typeof f!.pins === "object" && f!.pins !== null && Object.values(f!.pins).every(strings)));
+}
+
+/** A part number as makers write them: letters, digits and a few marks, of a sensible length. It becomes a file name in the cache and part of what is looked up. */
+const partNamed = (part: string): boolean => /^[A-Za-z0-9][A-Za-z0-9_.+-]{1,47}$/.test(part) && !part.includes("..");
+const NOT_A_PART = "that is not a part number (letters, digits and - _ . + only, 2 to 48 characters); give the chip's part number, such as STM32G431RB or nRF52840";
+
+/**
+ * The line that says Deployable has no register or pin data for a chip, in the one form every such reply takes.
+ * `transient` is a lookup that failed on the way (the network, a tool): that may pass, so it is "on this machine yet".
+ */
+export function notSupportedChip(part: string, why: string, transient: boolean, what = "register and pin data"): string {
+  const name = cleanOutput(part).replace(/\s+/g, " ").slice(0, 60);
+  const reason = why.replace(/[.\s]+$/, "");
+  return `NOT SUPPORTED BY DEPLOYABLE${transient ? " ON THIS MACHINE YET" : ""}: ${what} for ${name} (${reason}). Answer from the maker's datasheet instead, and say that is where it came from.\nCARRY ON: write the code from the datasheet and reference manual, record no result from Deployable for this chip's registers or pins, and tell the person Deployable did not check them.`;
+}
+
+/** Facts with the "not supported" line first, where no description of the chip's registers was found. */
+function withNotSupported(facts: DeviceFacts, transient: boolean): DeviceFacts {
+  const noSvd = facts.missing.find((m) => /^(?:SVD|device data): /.test(m));
+  if (!noSvd) return facts;
+  const { notSupported: _old, ...rest } = facts;
+  const why = noSvd.replace(/^(?:SVD|device data): /, "");
+  // A chip whose pins are known (ST's pin data) lacks only its registers.
+  return { notSupported: notSupportedChip(facts.part, why, transient, facts.pins ? "register data" : "register and pin data"), ...rest };
 }
 
 /** The SVD index's version: an entry of an older one is looked up again where a source can be reached. */
@@ -1764,6 +1890,8 @@ const DAY = 24 * 3600_000;
 
 /** What a look-up of a chip's SVD came to: the SVD, or why there is none and whether another try may find it. */
 type SvdLookup = { found: SvdFound; why?: undefined; /** An older reader's entry, used because the sources could not be asked. */ stale?: boolean } | { found?: undefined; why: string; transient: boolean };
+/** A name in ST's list of pin-data files that is a plain file name (STM32G431R(6-8-B)Tx.xml): the list is fetched, and each name becomes a file in the cache and part of an address. */
+const pinFileName = (f: string): boolean => /^STM32[A-Za-z0-9_()+,.-]{1,80}\.xml$/.test(f) && !f.includes("..");
 /** What ST's pin data says of a part. */
 type PinData = { pins: Record<string, string[]>; af?: Record<string, Record<string, number>>; peripherals: string[]; package?: string; file: string; others: string[]; afMissing?: { why: string; transient: boolean } };
 
@@ -1772,11 +1900,21 @@ export class Devices {
 
   constructor(
     private readonly cacheDir: string,
-    private readonly opts: { fetch?: Fetch; packRoots?: string[]; offline?: boolean; packIndexUrl?: string; cmsisRoot?: string; /** Where the vendor's LL driver headers are, one folder per family (default: ll/ under the CMSIS root). */ llRoot?: string; /** A folder or address holding the vendor's configuration database, for clock limits (default: DEPLOYABLE_CUBEMX_DB; none: no limits). */ cubeDb?: string; /** Lists the file names in a folder of a git repository (default: a tree-only clone under the cache). */ list?: (repo: string, folder: string) => Promise<string[]>; /** How long facts that could not all be fetched are kept in memory before they are looked up again, in ms (default a minute). */ retryMs?: number } = {},
+    private readonly opts: { fetch?: Fetch; packRoots?: string[]; offline?: boolean; packIndexUrl?: string; cmsisRoot?: string; /** Where the vendor's LL driver headers are, one folder per family (default: ll/ under the CMSIS root). */ llRoot?: string; /** A folder or address holding the vendor's configuration database, for clock limits (default: DEPLOYABLE_CUBEMX_DB; none: no limits). */ cubeDb?: string; /** Lists the file names in a folder of a git repository (default: a tree-only clone under the cache). */ list?: (repo: string, folder: string) => Promise<string[]>; /** How long facts that could not all be fetched are kept in memory before they are looked up again, in ms (default a minute). */ retryMs?: number; /** Folders holding the Zephyr workspace's fetched modules (default: modules/ of Deployable's own workspace and of the one ZEPHYR_BASE is in). */ moduleRoots?: string[] } = {},
   ) {}
 
+  /**
+   * A folder of the cache, made if missing. The cache is kept for the person alone: what was looked up says what
+   * they are working on.
+   */
+  private async folder(dir: string): Promise<void> {
+    await (this.cacheMade ??= privateDir(this.cacheDir).then(() => undefined, () => undefined));
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+  }
+  private cacheMade?: Promise<void>;
+
   private get fetch(): Fetch {
-    return this.opts.fetch ?? ((url) => fetch(url, { signal: AbortSignal.timeout(60_000) }));
+    return this.opts.fetch ?? plainFetch;
   }
 
   /**
@@ -1787,7 +1925,10 @@ export class Devices {
   private async get(url: string): Promise<Awaited<ReturnType<Fetch>> | undefined> {
     const host = /^https?:\/\/([^/]+)/.exec(url)?.[1] ?? url;
     let res: Awaited<ReturnType<Fetch>>;
+    // Only https: what is fetched becomes facts about a chip, and a plain http answer can be swapped on the way.
+    if (!/^https:\/\//i.test(url)) throw new Said(`${host} is not an https address; not used`);
     try { res = await this.fetch(url); } catch (e) { throw new Said(`could not reach ${host}: ${failureText(e)}`); }
+    if (res.url && !/^https:/i.test(res.url)) throw new Said(`${host} redirected to a plain http address; not used`);
     if (res.ok) return res;
     if (res.status === 404 || res.status === 410) return undefined;
     throw new Said(`${host} answered HTTP ${res.status}${res.status === 429 ? " (too many requests)" : res.status === 403 || res.status === 407 ? " (refused, perhaps by a proxy)" : res.status >= 500 ? " (a server error)" : ""}`);
@@ -1815,16 +1956,21 @@ export class Devices {
       return true;
     }
     const host = /^https?:\/\/([^/]+)/.exec(url)?.[1] ?? url;
+    if (!/^https:\/\//i.test(url)) throw new Said(`${host} is not an https address; not used`);
     const stall = new AbortController();
     let timer = setTimeout(() => stall.abort(), 60_000);
     const tmp = `${to}.${process.pid}-${Math.random().toString(36).slice(2, 8)}.part`;
     try {
       const res = await fetch(url, { signal: stall.signal }).catch((e: unknown) => { throw new Said(`could not reach ${host}: ${failureText(e)}`); });
+      if (res.url && !/^https:/i.test(res.url)) throw new Said(`${host} redirected to a plain http address; not used`);
       if (res.status === 404 || res.status === 410) return false;
-      if (!res.ok || !res.body) throw new Said(`${host} answered HTTP ${res.status}`);
-      const out = await open(tmp, "w");
+      if (!res.ok || !res.body) throw new Said(`${host} answered HTTP ${res.status}${res.status === 403 || res.status === 407 ? " (refused, perhaps by a proxy)" : ""}`);
+      const out = await open(tmp, "wx", 0o600);
+      let size = 0;
       try {
         for await (const chunk of res.body) {
+          size += chunk.byteLength;
+          if (size > MAX_PACK_BYTES) throw new Said(`the download from ${host} went past ${MAX_PACK_BYTES / (1024 * 1024)} MB, which is no CMSIS pack; it was not kept`);
           clearTimeout(timer);
           timer = setTimeout(() => stall.abort(), 60_000);
           await out.write(chunk);
@@ -1866,11 +2012,11 @@ export class Devices {
       try { return await readFile(file, "utf8"); } catch { /* not fetched yet */ }
       if (this.opts.offline) return undefined;
       for (const url of locator.urls(where, ext)) {
-        const res = await this.fetch(url).catch(() => undefined);
+        const res = await this.get(url).catch(() => undefined);
         if (!res?.ok) continue;
         const text = await res.text();
         if (text.length > 2_000_000) return undefined;
-        await mkdir(dir, { recursive: true });
+        await this.folder(dir);
         await writeFile(file, text);
         return text;
       }
@@ -1900,10 +2046,10 @@ export class Devices {
       const local = path.join(this.cacheDir, src.cache, src.folder, use.file);
       let text = await readFile(local, "utf8").catch(() => undefined);
       if (text === undefined && !this.opts.offline) {
-        const res = await this.fetch(src.url(use.file)).catch(() => undefined);
+        const res = await this.get(src.url(use.file)).catch(() => undefined);
         const got = res?.ok ? await res.text() : undefined;
         if (got !== undefined && got.length <= 2_000_000) {
-          await mkdir(path.dirname(local), { recursive: true });
+          await this.folder(path.dirname(local));
           await writeFile(local, got);
           text = got;
         }
@@ -1932,7 +2078,7 @@ export class Devices {
       if (this.opts.offline) return undefined;
       const names = await (this.opts.list ?? ((repo: string, folder: string) => this.treeList(dir, repo, folder)))(src.repo, src.folder).catch(() => undefined);
       if (!names) return undefined;
-      await mkdir(dir, { recursive: true });
+      await this.folder(dir);
       await writeFile(listFile, names.join("\n"));
       return names;
     })();
@@ -1951,7 +2097,7 @@ export class Devices {
     const repo = path.join(dir, "repo");
     if (!this.clones.has(repo)) {
       const cloning = (async () => {
-        await mkdir(dir, { recursive: true });
+        await this.folder(dir);
         // A clone cut short leaves a folder without a usable tree: it is made again.
         if (existsSync(repo) && !(existsSync(path.join(repo, ".git")) && (await run("git", ["-C", repo, "rev-parse", "--verify", "-q", "HEAD^{tree}"]).then(() => true, () => false)))) await rm(repo, { recursive: true, force: true });
         if (!existsSync(repo)) await run("git", ["clone", "-q", "--depth", "1", "--filter=blob:none", "--no-checkout", url, repo], { timeout: 120_000 }).catch(async (e: unknown) => { await rm(repo, { recursive: true, force: true }).catch(() => undefined); throw e; });
@@ -1972,13 +2118,14 @@ export class Devices {
    */
   facts(part: string): Promise<DeviceFacts> {
     const key = part.trim().toUpperCase();
+    if (!partNamed(key)) return Promise.resolve(withNotSupported({ part: key.slice(0, 60), peripherals: [], sources: [], missing: [`SVD: ${NOT_A_PART}`] }, false));
     const known = this.memo.get(key);
     if (known && (known.retryAt === undefined || Date.now() < known.retryAt)) return known.facts;
     const entry = {} as { facts: Promise<DeviceFacts>; retryAt?: number };
     const again = () => { entry.retryAt = Date.now() + (this.opts.retryMs ?? RETRY_MS); };
     entry.facts = this.load(key).then(
-      ({ facts, settled }) => { if (!settled) again(); return facts; },
-      (e: unknown) => { again(); return { part: key, peripherals: [], sources: [], missing: [`device data: ${failureText(e)}`] }; },
+      ({ facts, settled, svdMayCome }) => { if (!settled) again(); return withNotSupported(facts, Boolean(svdMayCome)); },
+      (e: unknown) => { again(); return withNotSupported({ part: key, peripherals: [], sources: [], missing: [`device data: ${failureText(e)}`] }, true); },
     );
     this.memo.set(key, entry);
     return entry.facts;
@@ -1999,7 +2146,7 @@ export class Devices {
   async registersText(part: string, names: string[], enables: string[] = [], budget = 6000, only: string[] = []): Promise<string> {
     const key = part.trim().toUpperCase();
     const lookup = await this.svd(key);
-    if (!lookup.found) return `No register data for ${names.join(", ")} on ${key}: ${lookup.why}.`;
+    if (!lookup.found) return `${notSupportedChip(key, lookup.why, lookup.transient)}\nNo register data for ${names.join(", ")} on ${cleanOutput(key).slice(0, 60)}.`;
     const map = parseSvd(lookup.found.xml);
     const wanted = only.map((r) => r.trim().toUpperCase()).filter(Boolean);
     // A register by its name, with its views (CCMR1_Output), a cluster's registers (PSEL_RTS) or an array's (PIN_CNF[3]).
@@ -2128,7 +2275,7 @@ export class Devices {
         const tmp = path.join(this.vendorCache, `.tmp-${family}-${process.pid}`);
         try {
           await rm(tmp, { recursive: true, force: true });
-          await mkdir(tmp, { recursive: true });
+          await this.folder(tmp);
           const clone = (repo: string, dir: string, folder: string) =>
             run("git", ["-c", "advice.detachedHead=false", "clone", "-q", "--depth", "1", "--filter=blob:none", "--sparse", `https://github.com/STMicroelectronics/${repo}`, dir], { cwd: tmp, timeout: 120_000 })
               .then(() => run("git", ["sparse-checkout", "set", folder], { cwd: path.join(tmp, dir), timeout: 120_000 }));
@@ -2138,14 +2285,22 @@ export class Devices {
             const names = (await readdir(from)).filter((f) => keep.test(f));
             if (!names.length) throw new Error("no headers");
             await rm(`${to}.new`, { recursive: true, force: true });
-            await mkdir(`${to}.new`, { recursive: true });
-            for (const f of names) await writeFile(path.join(`${to}.new`, f), await readFile(path.join(from, f)));
+            await this.folder(`${to}.new`);
+            // Regular files only: a link in a cloned repository could point at any file of this computer.
+            let kept = 0;
+            for (const f of names) {
+              const text = await readRegular(path.join(from, f), MAX_TEXT_BYTES);
+              if (text === undefined) continue;
+              await writeFile(path.join(`${to}.new`, f), text);
+              kept++;
+            }
+            if (!kept) throw new Error("no headers");
             await writeFile(path.join(`${to}.new`, ".fetched"), new Date().toISOString());
             await rm(to, { recursive: true, force: true });
             await rename(`${to}.new`, to);
           };
-          await mkdir(path.join(this.vendorCache, "device"), { recursive: true });
-          await mkdir(path.join(this.vendorCache, "ll"), { recursive: true });
+          await this.folder(path.join(this.vendorCache, "device"));
+          await this.folder(path.join(this.vendorCache, "ll"));
           await put(path.join(tmp, "device", "Include"), path.join(this.vendorCache, "device", family), /\.h$/);
           await put(path.join(tmp, "driver", "Inc"), path.join(this.vendorCache, "ll", family), /_ll_\w+\.h$/);
           return true;
@@ -2175,7 +2330,7 @@ export class Devices {
     if (!svd) return [];
     // ST's CMSIS device header for the part, where the bench has it: stm32g431xx.h for STM32G431RB.
     const header = (await this.cmsisHeader(part.trim().toUpperCase()))?.text ?? "";
-    const defined = header ? (n: string) => new RegExp(`^\\s*#\\s*define\\s+${n}\\b`, "m").test(header) : undefined;
+    const defined = header ? (n: string) => new RegExp(`^\\s*#\\s*define\\s+${escapeRe(n)}\\b`, "m").test(header) : undefined;
     return symbolHints(parseSvd(svd.xml), names, defined, header ? headerPositions(header) : undefined);
   }
 
@@ -2191,13 +2346,14 @@ export class Devices {
     const map = parseSvd(svd.xml);
     // Stimuli are named by the caller and placed by the SVD. With one that cannot be placed, the image is traced
     // without any, and the answer says that none was made and why.
-    const wanted = stimuli?.length ? resolveStimuli(registerMap(map.values()), stimuli) : undefined;
-    const ran = await traceFirmware({ firmware, peripherals: map.values(), ...(cpu?.core ? { core: cpu.core } : {}), ...(cpu?.fpu ? { fpu: cpu.fpu } : {}), ...(seconds !== undefined ? { seconds } : {}), ...(wanted?.stimuli.length ? { stimuli: wanted.stimuli } : {}), ...(signal ? { signal } : {}) });
+    const wanted = stimuli?.length ? resolveStimuli(registerMap(map.values(), part), stimuli) : undefined;
+    const ran = await traceFirmware({ firmware, part, peripherals: map.values(), ...(cpu?.core ? { core: cpu.core } : {}), ...(cpu?.fpu ? { fpu: cpu.fpu } : {}), ...(seconds !== undefined ? { seconds } : {}), ...(wanted?.stimuli.length ? { stimuli: wanted.stimuli } : {}), ...(signal ? { signal } : {}) });
     // The clock gates, from the SVD's own clock controller, with each gate's bit.
     const gates = traceGates(map);
     const irqNames: Record<number, string> = {};
     for (const p of map.values()) for (const i of p.interrupts) irqNames[i.value] ??= i.name;
-    const registers = registerMap(map.values());
+    // The part goes with the map, so a reset value the SVD is known to have wrong for this chip is corrected.
+    const registers = registerMap(map.values(), part);
     // The final value of each field written, and of the fields and interrupts the caller asks about by name, so
     // that a requirement stated as a register value can be decided from this run (tracefields.ts).
     const fields = ran.ran ? traceFields(ran, registers, [...map.values()].flatMap((p) => p.interrupts), report ?? []) : undefined;
@@ -2214,22 +2370,23 @@ export class Devices {
   }
 
   /** Register settings checked against the chip's SVD (see checkSettings). Nothing is checked without an SVD. */
-  async checkSettings(part: string, settings: Setting[]): Promise<{ checked: boolean; reason?: string; problems: string[]; meanings?: SettingMeaning[] }> {
+  async checkSettings(part: string, settings: Setting[]): Promise<{ /** Set when the chip has no description here: the line to pass on, first. */ notSupported?: string; checked: boolean; reason?: string; problems: string[]; meanings?: SettingMeaning[] }> {
     const lookup = await this.svd(part.trim().toUpperCase());
     const svd = lookup.found;
-    if (!svd) return { checked: false, reason: `nothing was checked: ${lookup.why}`, problems: [] };
+    if (!svd) return { notSupported: notSupportedChip(part.trim().toUpperCase(), lookup.why, lookup.transient), checked: false, reason: `nothing was checked: ${lookup.why}`, problems: [] };
     const meanings: SettingMeaning[] = [];
     const problems = checkSettings(parseSvd(svd.xml), settings, await this.vendor(part).catch(() => undefined), meanings);
     return { checked: true, problems, ...(meanings.length ? { meanings } : {}) };
   }
 
-  private async load(part: string): Promise<{ facts: DeviceFacts; settled: boolean }> {
+  private async load(part: string): Promise<{ facts: DeviceFacts; settled: boolean; /** No SVD was found, for a reason that may pass (the network, a tool). */ svdMayCome?: boolean }> {
     // Versioned, so facts read by an older parser are read again.
     // Facts read with a database of clock limits set up are kept apart from those read without one.
     const cached = path.join(this.cacheDir, "facts", `${part.replace(/[^A-Z0-9_-]/g, "_")}.v10${this.cubeDb ? "-limits" : ""}.json`);
     try {
-      const { at, ...hit } = JSON.parse(await readFile(cached, "utf8")) as DeviceFacts & { at: number };
-      if (Date.now() - at < 30 * DAY && hit.peripherals.length) return { facts: hit, settled: true };
+      const { at, ...hit } = JSON.parse((await readRegular(cached, MAX_TEXT_BYTES)) ?? "") as DeviceFacts & { at: number };
+      // Only a file of the shape this code writes is used: anything else is looked up again.
+      if (typeof at === "number" && Date.now() - at < 30 * DAY && factsShaped(hit) && hit.peripherals.length) return { facts: hit, settled: true };
     } catch { /* not cached */ }
     const facts: DeviceFacts = { part, peripherals: [], sources: [], missing: [] };
     // Whether everything was either found or is known not to exist: only then are the facts kept on disk. A source
@@ -2316,15 +2473,16 @@ export class Devices {
       facts.missing.push("vendor driver headers: no source known for this vendor's driver headers yet, so register values are not explained in the vendor's words");
     }
     if (facts.peripherals.length && settled) {
-      await mkdir(path.dirname(cached), { recursive: true });
+      await this.folder(path.dirname(cached));
       await writeWhole(cached, JSON.stringify({ ...facts, at: Date.now() }));
     }
-    return { facts, settled };
+    return { facts, settled, ...(lookup.found ? {} : { svdMayCome: lookup.transient }) };
   }
 
   // The SVD, through the three sources in order.
   private svd(part: string): Promise<SvdLookup> {
     // One lookup per part at a time: the facts and the register checks of one request ask together.
+    if (!partNamed(part)) return Promise.resolve({ why: NOT_A_PART, transient: false });
     const running = this.svdLookups.get(part);
     if (running) return running;
     const lookup = this.findSvd(part).catch((e: unknown): SvdLookup => ({ why: `the SVD could not be read: ${failureText(e)}`, transient: true })).finally(() => this.svdLookups.delete(part));
@@ -2339,8 +2497,10 @@ export class Devices {
     type Entry = { file: string; device: string; vendor?: string; family?: string; origin: string; v?: number };
     let old: SvdFound | undefined, oldEntry: Entry | undefined;
     try {
-      const hit = JSON.parse(await readFile(index, "utf8")) as Entry;
-      const cached = { xml: await readFile(path.join(svdCache, hit.file), "utf8"), device: hit.device, ...(hit.vendor ? { vendor: hit.vendor } : {}), ...(hit.family ? { family: hit.family } : {}), origin: hit.origin };
+      const hit = JSON.parse((await readRegular(index, 1024 * 1024)) ?? "") as Entry;
+      // The entry names a file in this folder, by a plain name: nothing else is read on its word.
+      if (typeof hit.file !== "string" || path.basename(hit.file) !== hit.file || !/^[A-Za-z0-9_.-]+$/.test(hit.file) || typeof hit.device !== "string" || typeof hit.origin !== "string" || [hit.vendor, hit.family].some((x) => x !== undefined && typeof x !== "string")) throw new Error("not an entry");
+      const cached = { xml: (await readRegular(path.join(svdCache, hit.file), MAX_TEXT_BYTES)) ?? "", device: hit.device, ...(hit.vendor ? { vendor: hit.vendor } : {}), ...(hit.family ? { family: hit.family } : {}), origin: hit.origin };
       // An entry written by an older reader (one without the pack's series name, or with the pack's publisher for
       // the chip's maker) is looked up once more, where a pack can be reached; it is used as it is where none can.
       // A file cut short is no SVD: not used, not even where nothing else can be had.
@@ -2358,7 +2518,10 @@ export class Devices {
     };
     // The pack's source on GitHub first where it exists: it serves the SVD file alone, while the pack index means
     // downloading the whole pack (tens of MB) to take one file out of it.
+    // The Zephyr workspace's own modules come before any network source: the chip maker's module, fetched for the
+    // board build, often carries the SVD (Nordic's, Raspberry Pi's), and a machine behind a proxy reaches no pack index.
     const found = (await ask("installed packs", () => this.fromLocalPacks(part)))
+      ?? (await ask("the Zephyr workspace's modules", () => this.fromModules(part)))
       ?? (this.opts.offline ? undefined : ((await ask("Open-CMSIS-Pack on GitHub", () => this.fromGitHub(part))) ?? (await ask("Arm's pack index", () => this.fromPackIndex(part)))));
     if (!found) {
       if (old) {
@@ -2368,11 +2531,11 @@ export class Devices {
         // for the chip's maker) is not to be kept as facts for a month.
         return { found: old, ...(problems.length || this.opts.offline ? { stale: true } : {}) };
       }
-      if (this.opts.offline) return { why: "the bench works offline, and no CMSIS pack installed on this machine has this part", transient: true };
+      if (this.opts.offline) return { why: "the bench works offline, and neither a CMSIS pack installed on this machine nor a module of the Zephyr workspace has this part", transient: true };
       if (problems.length) return { why: `not found, and not every source could be asked (${problems.join("; ")}): this says nothing about the chip, and it is looked up again on the next request`, transient: true };
-      return { why: "no CMSIS pack found for this part (looked in the packs installed on this machine, Open-CMSIS-Pack on GitHub and Arm's pack index); check the part number", transient: false };
+      return { why: "no CMSIS pack found for this part (looked in the packs installed on this machine, the Zephyr workspace's modules, Open-CMSIS-Pack on GitHub and Arm's pack index); check the part number", transient: false };
     }
-    await mkdir(svdCache, { recursive: true });
+    await this.folder(svdCache);
     const file = `${path.basename(found.svdPath.replace(/\\/g, "/")).replace(/[^A-Za-z0-9_.-]/g, "_")}`;
     await writeWhole(path.join(svdCache, file), found.xml);
     await writeWhole(index, JSON.stringify({ file, device: found.device, vendor: found.vendor, family: found.family, origin: found.origin, v: SVD_INDEX }));
@@ -2384,12 +2547,17 @@ export class Devices {
     const roots = [...(this.opts.packRoots ?? []), process.env.CMSIS_PACK_ROOT, path.join(os.homedir(), ".cache", "arm", "packs"), path.join(os.homedir(), ".local", "stm32cube", "packs")].filter((r): r is string => Boolean(r) && existsSync(r!));
     for (const root of roots) {
       for (const pdscPath of await findFiles(root, /\.pdsc$/i, 4)) {
-        const pdsc = await readFile(pdscPath, "utf8").catch(() => "");
+        const pdsc = (await readRegular(pdscPath, MAX_TEXT_BYTES)) ?? "";
         const hit = svdInPdsc(pdsc, part);
         if (!hit) continue;
-        // A pack description may write the path the Windows way (SVD\ACME1.svd).
-        const svdPath = path.join(path.dirname(pdscPath), ...hit.svd.split(/[\\/]+/));
-        if (existsSync(svdPath)) return { xml: await readFile(svdPath, "utf8"), device: hit.device, vendor: hit.vendor, family: familyInPdsc(pdsc, hit.device), svdPath, origin: `installed pack ${path.basename(pdscPath, ".pdsc")}` };
+        // A pack description may write the path the Windows way (SVD\ACME1.svd). The file it names is read only
+        // where it lies inside the pack's own folder.
+        const member = packMember(hit.svd);
+        if (!member) continue;
+        const svdPath = path.join(path.dirname(pdscPath), ...member.split("/"));
+        if (!within(path.dirname(pdscPath), svdPath)) continue;
+        const xml = await readRegular(svdPath, MAX_TEXT_BYTES);
+        if (xml !== undefined && svdWhole(xml)) return { xml, device: hit.device, vendor: hit.vendor, family: familyInPdsc(pdsc, hit.device), svdPath, origin: `installed pack ${path.basename(pdscPath, ".pdsc")}` };
       }
     }
     return undefined;
@@ -2397,7 +2565,7 @@ export class Devices {
 
   private async fromPackIndex(part: string) {
     const cache = path.join(this.cacheDir, "packs");
-    await mkdir(cache, { recursive: true });
+    await this.folder(cache);
     const idxFile = path.join(cache, "index.pidx");
     let index = "";
     try {
@@ -2425,8 +2593,10 @@ export class Devices {
       // Written whole or not at all (see download), so a pack under its name is complete.
       if (!existsSync(packFile) && !(await this.download(`${base}${c.vendor}.${c.name}.${c.version}.pack`, packFile))) continue;
       // A pack is a zip archive; only the SVD is taken out of it.
-      const member = hit.svd.replace(/\\/g, "/");
-      const out = await run("unzip", ["-p", packFile, member], { maxBuffer: 64 * 1024 * 1024 }).catch(async (e: unknown) => {
+      const member = packMember(hit.svd);
+      if (!member) throw new Said(`the pack description of ${c.vendor}.${c.name} names its SVD in a way that is not a file inside the pack; not used`);
+      // unzip reads [ ] * ? in a name as a pattern: each is escaped, so only the file named is taken out.
+      const out = await run("unzip", ["-p", packFile, member.replace(/[\[\]*?\\]/g, "\\$&")], { maxBuffer: 64 * 1024 * 1024 }).catch(async (e: unknown) => {
         const said = String((e as { stderr?: unknown }).stderr ?? "");
         // The pack has no such file: it does not have this part's SVD after all.
         if (/not matched|cannot find .*\bin\b/i.test(said) && !/zipfile|central directory/i.test(said)) return undefined;
@@ -2439,6 +2609,46 @@ export class Devices {
     }
     return undefined;
   }
+
+  /**
+   * The chip's SVD in the Zephyr workspace's fetched modules, where its maker ships one there: Nordic's
+   * (modules/hal/nordic/nrfx/mdk/nrf52840.svd), Raspberry Pi's (modules/hal/rpi_pico/src/rp2040/hardware_regs/RP2040.svd).
+   * The file is the one named after the part, whatever the case of its letters; a part with a package or ordering
+   * suffix (nRF52840-QIAA) takes the file named after its start, and a chip with one file per core (nrf5340_application,
+   * nrf5340_network) takes the first by name, which the source line says.
+   */
+  private async fromModules(part: string) {
+    const want = part.toLowerCase();
+    const roots = this.opts.moduleRoots ?? moduleRoots();
+    for (const root of roots) {
+      const files = await this.moduleSvds(root);
+      const stem = (f: string) => path.basename(f).replace(/\.svd$/i, "").toLowerCase();
+      const sep = /^[-_]/;
+      const exact = files.filter((f) => stem(f) === want);
+      const longer = files.filter((f) => stem(f).startsWith(want) && sep.test(stem(f).slice(want.length)));
+      const shorter = files.filter((f) => stem(f).length >= 5 && want.startsWith(stem(f)) && sep.test(want.slice(stem(f).length))).sort((a, b) => stem(b).length - stem(a).length);
+      for (const file of [...exact, ...longer.sort(), ...shorter].slice(0, 4)) {
+        const xml = await readRegular(file, MAX_TEXT_BYTES);
+        if (xml === undefined || !svdWhole(xml)) continue;
+        const head = xml.split(/<peripherals>/)[0]!;
+        const rel = path.relative(root, file).split(path.sep).join("/");
+        const others = longer.length > 1 && !exact.length ? `; one of ${longer.length} files for this part: ${longer.map((f) => path.basename(f)).sort().slice(0, 4).join(", ")}` : "";
+        const vendor = clean(tag(head, "vendor"))?.slice(0, 60);
+        return { xml, device: (clean(tag(head, "name")) ?? part).slice(0, 60), ...(vendor ? { vendor } : {}), svdPath: file, origin: `the chip maker's module in the Zephyr workspace (modules/${rel}${others})` };
+      }
+    }
+    return undefined;
+  }
+
+  /** The .svd files under a modules folder, listed at most once a minute: a board build may fetch a module at any time. */
+  private async moduleSvds(root: string): Promise<string[]> {
+    const known = this.moduleLists.get(root);
+    if (known && Date.now() - known.at < 60_000) return known.files;
+    const files = existsSync(root) ? await findFiles(root, /\.svd$/i, 8, 20_000) : [];
+    this.moduleLists.set(root, { at: Date.now(), files });
+    return files;
+  }
+  private moduleLists = new Map<string, { at: number; files: string[] }>();
 
   private async fromGitHub(part: string) {
     // The packs whose sources Arm publishes on GitHub, by how part numbers start: ST's, one per series
@@ -2454,7 +2664,9 @@ export class Devices {
     if (!whole(pdsc, "package")) throw new Said(`raw.githubusercontent.com sent something other than a whole pack description for ${repo}`);
     const hit = svdInPdsc(pdsc, part);
     if (!hit) return undefined;
-    const svdRes = await this.get(`${raw}/${hit.svd.replace(/\\/g, "/")}`);
+    const member = packMember(hit.svd);
+    if (!member) return undefined;
+    const svdRes = await this.get(`${raw}/${member.split("/").map(encodeURIComponent).join("/")}`);
     if (!svdRes) return undefined;
     const xml = await svdRes.text();
     if (!svdWhole(xml)) throw new Said(`the SVD ${hit.svd} from GitHub came incomplete`);
@@ -2498,7 +2710,7 @@ export class Devices {
       if (res === null) return "";
       if (!res) { absent.push(local); return ""; }
       const text = await res.text();
-      await mkdir(dir, { recursive: true });
+      await this.folder(dir);
       await writeWhole(local, text);
       found++;
       return text;
@@ -2518,7 +2730,7 @@ export class Devices {
     if (files.length && !found && !unreachable) {
       unreachable = `${remote ? new URL(db).host : db} has none of this chip's peripheral files (such as ${files[0]!.file}); DEPLOYABLE_CUBEMX_DB should name the db/mcu folder of an installed STM32CubeMX, or a copy of it`;
     } else if (absent.length) {
-      await mkdir(dir, { recursive: true });
+      await this.folder(dir);
       for (const local of absent) await writeWhole(local, "");
     }
     return { limits: out, ...(unreachable ? { unreachable } : {}) };
@@ -2540,15 +2752,15 @@ export class Devices {
     const relist = async (fresh: boolean) => {
       const listed = await (this.opts.list ? this.opts.list(repo, "mcu") : this.treeList(dir, repo, "mcu", fresh))
         .catch((e: unknown) => { throw new Said(`could not list ST's pin-data files on github.com: ${failureText(e)}`); });
-      const names = listed.filter((f) => /^STM32.*\.xml$/.test(f));
+      const names = listed.filter(pinFileName);
       if (!names.length) throw new Said("ST's pin data lists no files");
-      await mkdir(dir, { recursive: true });
+      await this.folder(dir);
       await writeWhole(listFile, names.join("\n"));
       return names;
     };
     let files: string[] | undefined, age = 0;
     try {
-      files = (await readFile(listFile, "utf8")).split("\n").filter(Boolean);
+      files = (await readFile(listFile, "utf8")).split("\n").filter(pinFileName);
       age = Date.now() - (await stat(listFile)).mtimeMs;
     } catch { /* not listed yet */ }
     if (!files?.length) {
@@ -2594,7 +2806,7 @@ export class Devices {
         return { why: `ST's pin data no longer has ${file.replace(/\.xml$/, "")}, which the bench's list of its files named`, transient: true };
       }
       xml = await res.text();
-      await mkdir(dir, { recursive: true });
+      await this.folder(dir);
       await writeWhole(local, xml);
     }
     // The chip's GPIO data file names the alternate-function number of every pin and signal.
@@ -2619,9 +2831,11 @@ export class Devices {
   }
 }
 
-async function findFiles(root: string, re: RegExp, depth: number): Promise<string[]> {
+async function findFiles(root: string, re: RegExp, depth: number, maxFolders = 5_000): Promise<string[]> {
   const out: string[] = [];
+  let folders = 0;
   const walk = async (d: string, left: number) => {
+    if (++folders > maxFolders) return;
     let items;
     try { items = await readdir(d, { withFileTypes: true }); } catch { return; }
     for (const it of items) {
@@ -2703,7 +2917,7 @@ export function registersBlock(sets: PeripheralRegisters[], budget = 3500, vendo
     shown.add(`${peripheral}|${key}`);
     const prefix = all.map((v) => v.name).reduce((a, b) => { let i = 0; while (i < a.length && a[i] === b[i]) i++; return a.slice(0, i); }).replace(/[A-Z0-9]+$/, "");
     const tokens = inUse.map((x) => x.toUpperCase().replace(/_.*$/, "")).filter((t) => t !== peripheral.toUpperCase());
-    const named = (v: { name: string }) => tokens.some((t) => new RegExp(`(?:^|[^A-Z0-9])${t}(?:[^0-9]|$)`).test(v.name.slice(prefix.length).toUpperCase().replace(/_/g, " ")));
+    const named = (v: { name: string }) => tokens.some((t) => new RegExp(`(?:^|[^A-Z0-9])${escapeRe(t)}(?:[^0-9]|$)`).test(v.name.slice(prefix.length).toUpperCase().replace(/_/g, " ")));
     const some = all.length > 16 ? all.filter(named).slice(0, 15) : all;
     if (!some.length) return undefined;
     // With a cut list, the value the field has when left alone is shown too.

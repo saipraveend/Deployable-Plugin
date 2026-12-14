@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { stopAllRuns } from "./exec.js";
+import { privateDir, readRegular, writePrivate } from "./safefs.js";
 import { Knowledge } from "./knowledge.js";
 import { parseInstrument, type Instrument } from "./scpi.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -19,16 +20,20 @@ Usage: deployable-bridge [options]
 
   --port <n>              Port to listen on (default 7337)
   --host <addr>           Address to bind (default 127.0.0.1; keep it on loopback)
-  --token <secret>        Access token (default: generated once, stored in ~/.deployable/bridge-token)
+                          The access token is never given here (a command line can be read by every program on
+                          this machine). It is generated once and kept in ~/.deployable/bridge-token; to choose
+                          it, set DEPLOYABLE_BRIDGE_TOKEN in the environment.
   --studio <url>          Where your Deployable studio is served (default https://deployable.tech)
   --public-url <url>      Run as a hosted bench: the https address people reach this bridge at, through
                           a proxy that terminates TLS (e.g. https://bench.example.com). Use with --host 0.0.0.0
   --origin <url>          Extra browser origin allowed to connect (repeatable)
   --instrument <spec>     Bench instrument as name=tcp://host[:port] (repeatable; port defaults to 5025)
   --workspace-dir <dir>   Where projects are written and built (default ~/.deployable/workspaces)
-  --knowledge <file>      Chip makers' MCP servers to look documentation up in (default: knowledge.json beside the projects folder)
+  --knowledge <file>      Chip makers' MCP servers to look documentation up in (default: ~/.deployable/knowledge.json).
+                          Give it before --knowledge-check or --knowledge-probe to check another file
   --knowledge-check [board] [question]  Connect to the configured vendor servers, show their tools, and run one search
-  --knowledge-probe [board]  Try every vendor tool with the questions a run asks and their argument variants; writes knowledge-probe.txt
+  --knowledge-probe [board]  Try every vendor tool with the questions a run asks and their argument variants; writes
+                          knowledge-probe.txt beside the knowledge file
   --stdio                 Speak MCP over stdin/stdout instead of HTTP, for use inside Claude Code,
                           Claude Desktop, Cursor and other agents. Builds the current directory.
   --lean                  With --stdio: offer only the tools a firmware request needs, to keep the
@@ -85,13 +90,14 @@ async function main() {
     else if (a === "--self-test") return void process.exit((await selfTest()) ? 0 : 1);
     else if (a === "--knowledge-probe") {
       const target = argv[i + 1] ?? "STM32G431RB stm32g4-nucleo-g431rb";
-      const data = path.join(os.homedir(), "data");
-      const file = o.knowledgeFile ?? path.join(existsSync(data) ? data : path.join(os.homedir(), ".deployable"), "knowledge.json");
+      const file = o.knowledgeFile ?? path.join(home, "knowledge.json");
       const k = await Knowledge.load(existsSync(file) ? file : undefined, path.join(path.dirname(file), "knowledge-cache"));
       const report = (await k.probe(target)).join("\n");
       await k.close();
+      // The report holds the makers' answers to this person's questions: kept for them alone.
       const out = path.join(path.dirname(file), "knowledge-probe.txt");
-      await writeFile(out, report + "\n");
+      if (path.dirname(file) === home) await privateDir(home);
+      await writePrivate(out, report + "\n");
       console.log(report);
       console.error(`\nSaved to ${out}`);
       return void process.exit(0);
@@ -100,8 +106,7 @@ async function main() {
       // deployable-bridge --knowledge-check "<board MCU or id>" "<question>"
       const target = argv[i + 1] ?? "STM32G431RB stm32g4-nucleo-g431rb";
       const query = argv[i + 2] ?? "STM32G431RB USART transmit configuration";
-      const data = path.join(os.homedir(), "data");
-      const file = o.knowledgeFile ?? path.join(existsSync(data) ? data : path.join(os.homedir(), ".deployable"), "knowledge.json");
+      const file = o.knowledgeFile ?? path.join(home, "knowledge.json");
       const k = await Knowledge.load(existsSync(file) ? file : undefined, path.join(path.dirname(file), "knowledge-cache"));
       console.log((await k.check(target, query)).join("\n"));
       await k.close();
@@ -109,7 +114,8 @@ async function main() {
     }
     else if (a === "--port") o.port = Number(value());
     else if (a === "--host") o.host = value();
-    else if (a === "--token") o.token = value();
+    // Refused, not ignored: someone who passes it believes the bridge is using it.
+    else if (a === "--token" || a.startsWith("--token=")) throw new Error("--token is not accepted: a command line can be read by every program on this machine, and the bridge runs builds. Set DEPLOYABLE_BRIDGE_TOKEN in the environment instead, or leave it out and the bridge keeps its own token in ~/.deployable/bridge-token.");
     else if (a === "--studio") {
       o.studio = value().replace(/\/+$/, "");
       o.origins.push(new URL(o.studio).origin);
@@ -141,12 +147,12 @@ async function main() {
     if (Object.keys(o.mounts).length === 0) o.mounts.default = process.cwd();
     const names = Object.keys(o.mounts);
     if (o.sim) o.instruments.push(...(await startSimulatedBench()).instruments);
-    await mkdir(o.workspaceDir, { recursive: true });
+    await ownFolders(home, o.workspaceDir);
     // Chip makers' knowledge sources, as for a bench: --knowledge <file>, or knowledge.json beside the projects
     // folder (~/.deployable/knowledge.json). A file that cannot be read is reported and the server starts without it.
     const knowledgeFile = o.knowledgeFile ?? (existsSync(path.join(path.dirname(o.workspaceDir), "knowledge.json")) ? path.join(path.dirname(o.workspaceDir), "knowledge.json") : undefined);
     const knowledge = await Knowledge.load(knowledgeFile, path.join(path.dirname(o.workspaceDir), "knowledge-cache")).catch((e: Error) => {
-      console.error(`Knowledge sources not loaded from ${knowledgeFile}: ${e.message}`);
+      console.error(`Knowledge sources not loaded from ${knowledgeFile}: ${e.message.slice(0, 300)}`);
       return undefined;
     });
     const server = buildMcp({ ...o, defaultProject: names.length === 1 ? names[0] : undefined, noSync: true, connector: true, knowledge });
@@ -170,20 +176,18 @@ async function main() {
     return;
   }
 
-  if (!o.token) o.token = envToken;
+  await ownFolders(home, o.workspaceDir);
+  o.token = envToken;
+  const tokenFile = path.join(home, "bridge-token");
   if (!o.token) {
-    const file = path.join(home, "bridge-token");
-    try {
-      o.token = (await readFile(file, "utf8")).trim();
-    } catch { /* first run */ }
+    // Read as a regular file only: a link left at its name is not followed.
+    o.token = ((await readRegular(tokenFile, 4096)) ?? "").trim();
     if (!o.token) {
       o.token = randomBytes(24).toString("base64url");
-      await mkdir(home, { recursive: true });
-      await writeFile(file, o.token + "\n", { mode: 0o600 });
+      await writePrivate(tokenFile, o.token + "\n");
     }
   }
   if (o.sim) o.instruments.push(...(await startSimulatedBench()).instruments);
-  await mkdir(o.workspaceDir, { recursive: true });
 
   // A hosted bench has no board and usually no instruments; it offers only what it can do.
   // A model key in the environment turns on the free-model relay; it is never printed or passed on.
@@ -196,14 +200,16 @@ async function main() {
     process.exit(1);
   });
   server.listen(o.port, o.host, () => {
+    const showToken = !o.publicUrl && Boolean(process.stdout.isTTY);
     const endpoint = o.publicUrl ? `${o.publicUrl}/mcp` : `http://${o.host === "0.0.0.0" ? "127.0.0.1" : o.host}:${o.port}/mcp`;
     const lines = [
       "",
       `  Deployable Bridge ${BRIDGE_VERSION}`,
       "",
       `  Endpoint   ${endpoint}`,
-      // A hosted bench's token is a long-lived secret held by the website: it is not written to the log.
-      `  Token      ${o.publicUrl ? "set in the environment (not shown)" : o.token}`,
+      // The token is shown only to a person at a terminal. A hosted bench's is held by the website, and output that
+      // goes to a pipe or a file ends up in a service's log, which others read.
+      `  Token      ${showToken ? o.token : envToken ? "set in the environment (not shown)" : `stored in ${tokenFile} (not shown: output is not a terminal)`}`,
       `  Projects   ${o.workspaceDir}`,
       `  Bench      ${o.instruments.length ? o.instruments.map((i) => i.name + (i.simulated ? " (simulated)" : "")).join(", ") : "no instruments configured"}`,
       `  Flashing   ${o.allowFlash ? "allowed" : "disabled"}`,
@@ -212,7 +218,9 @@ async function main() {
       "",
       ...(o.publicUrl
         ? ["  The website connects to this bench by itself, with the token set in its own settings."]
-        : ["  Open this link to connect your studio (the token stays in your browser):", `  ${o.studio}/studio#bridge=${encodeURIComponent(endpoint)}&token=${o.token}`]),
+        : showToken
+          ? ["  Open this link to connect your studio (the token stays in your browser):", `  ${o.studio}/studio#bridge=${encodeURIComponent(endpoint)}&token=${o.token}`]
+          : [`  To connect your studio, open ${o.studio}/studio and give it the endpoint above and the token.`]),
       "",
     ];
     if (o.publicUrl) lines.push("  Hosted bench: anyone the website lets in can run builds on this server.", "");
@@ -222,6 +230,18 @@ async function main() {
   const stop = () => { stopAllRuns(); server.close(() => process.exit(0)); };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
+}
+
+/**
+ * Deployable's own folder in the person's home, and the folder projects are kept in, for the person alone: lessons,
+ * caches, the bridge's token and whole project sources are kept there. A folder made earlier with wider rights is
+ * narrowed. A projects folder the person chose elsewhere (--workspace-dir) is made if missing and otherwise left as
+ * they set it.
+ */
+async function ownFolders(home: string, workspaceDir: string): Promise<void> {
+  await privateDir(home);
+  if (workspaceDir === home || workspaceDir.startsWith(home + path.sep)) await privateDir(workspaceDir);
+  else await mkdir(workspaceDir, { recursive: true, mode: 0o700 });
 }
 
 /**
@@ -237,7 +257,7 @@ function dropPrivileges(): void {
     process.setgid?.(user);
     process.setuid?.(user);
   } catch (err) {
-    throw new Error(`Could not step down from root to "${user}" (${(err as Error).message}). The container needs the SETUID and SETGID capabilities (see deploy/bench/docker-compose.yml).`);
+    throw new Error(`Could not step down from root to "${user}" (${(err as Error).message}). The process needs the SETUID and SETGID capabilities for that (in a container: --cap-add SETUID --cap-add SETGID), or start it as that user and leave BENCH_RUN_AS unset.`);
   }
   if (process.getuid() === 0) throw new Error(`Still running as root after stepping down to "${user}".`);
   const home = process.env.BENCH_HOME?.trim() || `/home/${user}`;

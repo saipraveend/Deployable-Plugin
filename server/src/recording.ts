@@ -7,6 +7,37 @@
  */
 import type { PinEvent, SignalRun } from "./signals.js";
 
+/** The most signals, and the most changes of level in all, that a recording may have. */
+export const MAX_SIGNALS = 64;
+export const MAX_CHANGES = 2_000_000;
+
+/** A recording that is more than is read here. Its message says what to do, and is for the person as it is. */
+export class RecordingRefused extends Error {}
+
+const tooManySignals = (n: number) => new RecordingRefused(`NOT SUPPORTED BY DEPLOYABLE: a recording with more than ${MAX_SIGNALS} signals (this one has ${n}). Nothing was read or recorded.\nCARRY ON: export only the channels the checks are about (a logic analyser exports the channels chosen) and give that file.`);
+const tooManyChanges = () => new RecordingRefused(`NOT SUPPORTED BY DEPLOYABLE: a recording with more than ${MAX_CHANGES.toLocaleString("en-US")} changes of level. Nothing was recorded.\nCARRY ON: capture for a shorter time, or export only the channels the checks are about, and give that file.`);
+
+/**
+ * A signal's name as it is used and shown from here on. A name comes from the file (a heading cell, a declaration),
+ * so it can hold anything, at any length: the characters names are made of are kept (letters, digits, and
+ * " .:()[]/-" as in "Channel 0", "top.led", "bus[3]"), anything else becomes "_", and it is cut at 40. A name with
+ * nothing left is called by its place, channel<i>.
+ */
+export function channelName(name: string, index = 0): string {
+  const kept = name.replace(/[^\w .:()[\]/-]/g, "_").replace(/\s+/g, " ").trim().slice(0, 40).trim();
+  return /[A-Za-z0-9]/.test(kept) ? kept : `channel${index}`;
+}
+
+/** Names made distinct again where cutting or cleaning made two the same. */
+function distinctNames(names: string[]): string[] {
+  const seen = new Map<string, number>();
+  return names.map((n) => {
+    const k = seen.get(n) ?? 0;
+    seen.set(n, k + 1);
+    return k ? `${n.slice(0, 36)}#${k + 1}` : n;
+  });
+}
+
 /** Milliseconds per unit. */
 const UNIT: Record<string, number> = { s: 1000, ms: 1, us: 1e-3, "µs": 1e-3, ns: 1e-6, ps: 1e-9, fs: 1e-12 };
 
@@ -18,29 +49,43 @@ const UNIT: Record<string, number> = { s: 1000, ms: 1, us: 1e-3, "µs": 1e-3, ns
 function vcdVars(text: string): Map<string, string> {
   const end = text.indexOf("$enddefinitions");
   const words = (end < 0 ? text : text.slice(0, end)).split(/\s+/).filter(Boolean);
+  // Where the next "$end" is from each word, worked out in one pass from the back: looked for afresh from every
+  // word, a file with no "$enddefinitions" (its whole body is then read here) would take minutes.
+  const nextEnd = new Int32Array(words.length);
+  for (let i = words.length - 1, k = -1; i >= 0; i--) { if (words[i] === "$end") k = i; nextEnd[i] = k; }
   const scope: string[] = [];
   const vars: { id: string; name: string; path: string; bit: string }[] = [];
+  const ids = new Set<string>();
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!;
-    const close = words.indexOf("$end", i);
+    if (!w.startsWith("$") || w === "$end") continue;
+    const close = nextEnd[i]!;
     if (w === "$scope") { scope.push(words[i + 2] ?? ""); i = close < 0 ? words.length : close; }
     else if (w === "$upscope") scope.pop();
     else if (w === "$var") {
       // $var wire 1 ! led [0] $end
-      const [, , size, id, name, bit] = words.slice(i, close < 0 ? words.length : close);
-      if (size === "1" && id && name && !vars.some((v) => v.id === id)) vars.push({ id, name, path: [...scope, name].join("."), bit: bit?.startsWith("[") ? bit : "" });
+      const [, , size, id, name, bit] = words.slice(i, Math.min(i + 6, close < 0 ? words.length : close));
+      if (size === "1" && id && name && !ids.has(id)) {
+        ids.add(id);
+        vars.push({ id, name, path: [...scope, name].join("."), bit: bit?.startsWith("[") ? bit : "" });
+        if (vars.length > MAX_SIGNALS) throw tooManySignals(vars.length);
+      }
       i = close < 0 ? words.length : close;
-    } else if (w.startsWith("$") && w !== "$end") i = close < 0 ? words.length : close;
+    } else i = close < 0 ? words.length : close;
   }
   // Signals that share a name are told apart by the least that does it: their bits (a bus written one bit at a
   // time: bus [0], bus [1]), else their scopes, else both.
   const distinct = (xs: string[]) => new Set(xs).size === xs.length;
-  return new Map(vars.map((v): [string, string] => {
-    const same = vars.filter((w) => w.name === v.name);
-    if (same.length === 1) return [v.id, v.name];
-    if (distinct(same.map((w) => w.name + w.bit))) return [v.id, v.name + v.bit];
-    return [v.id, distinct(same.map((w) => w.path)) ? v.path : v.path + v.bit];
-  }));
+  const sameName = new Map<string, typeof vars>();
+  for (const v of vars) sameName.set(v.name, [...(sameName.get(v.name) ?? []), v]);
+  const named = vars.map((v): string => {
+    const same = sameName.get(v.name)!;
+    if (same.length === 1) return v.name;
+    if (distinct(same.map((w) => w.name + w.bit))) return v.name + v.bit;
+    return distinct(same.map((w) => w.path)) ? v.path : v.path + v.bit;
+  });
+  const shown = distinctNames(named.map((n, i) => channelName(n, i)));
+  return new Map(vars.map((v, i): [string, string] => [v.id, shown[i]!]));
 }
 
 /**
@@ -78,7 +123,7 @@ export function parseVcd(text: string): SignalRun {
     // A file states every signal's level at its start; only a change of level is a change. Levels are kept by
     // identifier code: two signals may share a name.
     if (last.get(id) === level) continue;
-    if (last.has(id) || now > 0 || level === 1) pins.push({ name, ms: now, level });
+    if (last.has(id) || now > 0 || level === 1) { pins.push({ name, ms: now, level }); if (pins.length > MAX_CHANGES) throw tooManyChanges(); }
     last.set(id, level);
   }
   return { seconds: end / 1000, pins, inputs: [], lines: [], names: [...new Set(nameOf.values())] };
@@ -115,7 +160,8 @@ function csvShape(text: string): CsvShape {
   const msPerUnit = unit ? UNIT[(unit[1] ?? unit[2])!.toLowerCase().replace("µ", "u")] ?? 1000 : 1000;
   const width = Math.max(0, ...(head ? [head.length] : data.slice(0, 1).map((r) => r.length)));
   const channels = timeColumn ? width - 1 : width;
-  const names = Array.from({ length: Math.max(0, channels) }, (_, i) => (head ? head[timeColumn ? i + 1 : i] || `channel${i}` : `channel${i}`));
+  if (channels > MAX_SIGNALS) throw tooManySignals(channels);
+  const names = distinctNames(Array.from({ length: Math.max(0, channels) }, (_, i) => channelName(head ? head[timeColumn ? i + 1 : i] ?? "" : "", i)));
   return { names, rows: data, timeColumn, msPerUnit, ...(msPerRow !== undefined ? { msPerRow } : {}) };
 }
 
@@ -132,7 +178,7 @@ export function parseCsv(text: string): SignalRun {
     (shape.timeColumn ? r.slice(1) : r).forEach((c, i) => {
       const level = c === "1" ? 1 : c === "0" ? 0 : undefined;
       if (level === undefined || last[i] === level) return;
-      if (last[i] !== undefined || ms > 0 || level === 1) pins.push({ name: shape.names[i] ?? `channel${i}`, ms, level });
+      if (last[i] !== undefined || ms > 0 || level === 1) { pins.push({ name: shape.names[i] ?? `channel${i}`, ms, level }); if (pins.length > MAX_CHANGES) throw tooManyChanges(); }
       last[i] = level;
     });
   });
@@ -154,6 +200,10 @@ export function recordingSignals(text: string): string[] {
 /** Reads either form, and gives the recording's signals the names the project uses (`{ "D0": "led0" }`). */
 export function readRecording(text: string, rename: Record<string, string> = {}): SignalRun {
   const run = isVcd(text) ? parseVcd(text) : parseCsv(text);
-  const to = (n: string) => rename[n] ?? n;
+  // A rename's key is the name as the file has it, or as it is shown here (see channelName): either finds the signal.
+  // The name given in its place is one of the project's, and is held to the same characters.
+  const wanted = new Map<string, string>();
+  for (const [from, name] of Object.entries(rename)) { const clean = channelName(name); wanted.set(from, clean); if (!wanted.has(channelName(from))) wanted.set(channelName(from), clean); }
+  const to = (n: string) => wanted.get(n) ?? n;
   return { ...run, pins: run.pins.map((p) => ({ ...p, name: to(p.name) })), names: [...new Set((run.names ?? []).map(to))] };
 }

@@ -1,5 +1,5 @@
 import { closeSync, constants, openSync, writeSync } from "node:fs";
-import { readdir, realpath } from "node:fs/promises";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { isatty, ReadStream } from "node:tty";
 import { run } from "./exec.js";
@@ -36,7 +36,17 @@ export interface CaptureOptions {
 const sendDelay = (opts: CaptureOptions) => Math.max(0, Math.min(opts.sendAfterMs ?? 1000, opts.seconds * 1000 / 2));
 
 const WINDOWS_PORT = /^COM\d{1,3}$/i;
-const POSIX_PORT = /^\/dev\/[A-Za-z0-9._\/-]{1,120}$/;
+const POSIX_PORT = /^\/dev\/[A-Za-z0-9._\/:+-]{1,120}$/;
+/** macOS names a serial device with a dot (/dev/cu.usbmodem1101); its terminals have none (/dev/ttys003). */
+const MAC_PORT = /^\/dev\/(?:cu|tty)\.[A-Za-z0-9._-]{1,100}$/;
+/**
+ * Where a person types, never a board: the terminal of this process, the console, the screens of the machine and
+ * every pseudo-terminal (a terminal window, an ssh session). Reading one takes what the person types there, and
+ * writing to one writes on their screen.
+ */
+const TERMINAL = /^\/dev\/(?:tty|console|ptmx|ptc|pts\/.*|pty.*|tty\d+|ttys\d+)$/;
+/** The screens of a BSD machine (ttyv0, ttyC0, ttyE0). Those systems keep no list like Linux's to check a device against, so these go by name. */
+const BSD_SCREEN = /^\/dev\/tty[vCE][0-9a-f]+$/;
 const MAX_CAPTURE = 512 * 1024;
 
 async function loadSerialport(): Promise<any | null> {
@@ -49,8 +59,67 @@ async function loadSerialport(): Promise<any | null> {
   }
 }
 
+/**
+ * Whether a name can be a board's serial port at all, by its form: COMn on Windows, a device with a dot in its name
+ * on macOS, and elsewhere a device under /dev that is not a terminal or a console. Whether there is such a device,
+ * with hardware behind it, is serialDevice's to say.
+ */
 export function validPort(port: string, platform: NodeJS.Platform = process.platform): boolean {
-  return platform === "win32" ? WINDOWS_PORT.test(port) : POSIX_PORT.test(port) && !port.includes("..");
+  if (platform === "win32") return WINDOWS_PORT.test(port);
+  if (platform === "darwin") return MAC_PORT.test(port);
+  if (platform !== "linux" && BSD_SCREEN.test(port)) return false;
+  return POSIX_PORT.test(port) && !port.includes("..") && !TERMINAL.test(port);
+}
+
+/** What serialDevice asks the system: stood in for where a test states what the system has. */
+export interface PortHost {
+  platform: NodeJS.Platform;
+  /** The device a path leads to, links followed. */
+  realpath: (port: string) => Promise<string>;
+  /**
+   * Linux: the kernel's number for the serial line of this name ("166:0"), where the line has a device behind it
+   * (/sys/class/tty/<name>/device). Terminals, consoles and pseudo-terminals have none.
+   */
+  line: (name: string) => Promise<string | undefined>;
+  /** The kernel's number for the device at a path ("166:0"); undefined when it is no device of that kind. */
+  number: (file: string) => Promise<string | undefined>;
+}
+
+const SYSTEM: PortHost = {
+  platform: process.platform,
+  realpath: (port) => realpath(port),
+  line: async (name) => {
+    try {
+      await stat(`/sys/class/tty/${name}/device`);
+      return (await readFile(`/sys/class/tty/${name}/dev`, "utf8")).trim();
+    } catch { return undefined; }
+  },
+  number: async (file) => {
+    try {
+      const info = await stat(file, { bigint: true });
+      if (!info.isCharacterDevice()) return undefined;
+      // Linux packs the two numbers of a device into one.
+      const d = info.rdev;
+      return `${((d >> 8n) & 0xfffn) | ((d >> 32n) & ~0xfffn)}:${(d & 0xffn) | ((d >> 12n) & ~0xffn)}`;
+    } catch { return undefined; }
+  },
+};
+
+/**
+ * The device to open for a port, or nothing when the port is not a board's serial port. The name may be a link (the
+ * names under /dev/serial/by-id are): what it leads to is what is checked, and what is opened. On Linux the device
+ * must be a serial line with hardware behind it, by the kernel's own list, and the very device that list means: a
+ * terminal window, an ssh session, the console and this process's own terminal are none, whatever they are called.
+ */
+export async function serialDevice(port: string, host: PortHost = SYSTEM): Promise<string | undefined> {
+  if (!validPort(port, host.platform)) return undefined;
+  if (host.platform === "win32") return port;
+  let device: string;
+  try { device = await host.realpath(port); } catch { return undefined; }
+  if (!validPort(device, host.platform)) return undefined;
+  if (host.platform !== "linux") return device;
+  const line = await host.line(path.posix.basename(device));
+  return line !== undefined && line === (await host.number(device)) ? device : undefined;
 }
 
 export async function listSerialPorts(): Promise<PortInfo[]> {
@@ -184,11 +253,19 @@ async function captureWithStty(opts: CaptureOptions): Promise<string> {
   });
 }
 
-export async function captureSerial(opts: CaptureOptions): Promise<string> {
-  if (!validPort(opts.port)) {
-    throw new Error(process.platform === "win32" ? `Invalid port "${opts.port}". Expected a name like COM5.` : `Invalid port "${opts.port}". Expected a device like /dev/ttyACM0.`);
+/**
+ * Reads a board's serial port for a while, and sends it text where asked.
+ * @param device says which device a port name stands for, or that it is no serial port (serialDevice). Nothing is
+ *   opened, and no line's settings are changed, for a port it refuses.
+ */
+export async function captureSerial(opts: CaptureOptions, device: (port: string) => Promise<string | undefined> = serialDevice): Promise<string> {
+  const port = await device(opts.port);
+  if (!port) {
+    throw new Error(process.platform === "win32" ? `Invalid port "${opts.port}". Expected a name like COM5.` : `Invalid port "${opts.port}": it is not a serial port of a board. Expected a device like /dev/ttyACM0${process.platform === "darwin" ? " or /dev/cu.usbmodem1101" : ""}. A terminal or a console is never read.`);
   }
+  const checked = { ...opts, port };
   const lib = await loadSerialport();
-  if (lib) return captureWithLibrary(lib, opts);
-  return process.platform === "win32" ? captureWithPowerShell(opts) : captureWithStty(opts);
+  if (lib) return captureWithLibrary(lib, checked);
+  return process.platform === "win32" ? captureWithPowerShell(checked) : captureWithStty(checked);
 }
+

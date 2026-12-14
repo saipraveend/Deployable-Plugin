@@ -1,13 +1,16 @@
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, readlink, lstat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { addRequirement, linkEvidence, recordEvidence, writeRequest } from "./canvas.js";
-import { benchData, readSignals, slimRun, tidyPaths, writeResultPage, writeSignals } from "./page.js";
+import { addRequirement, canvasState, linkEvidence, recordEvidence, writeRequest } from "./canvas.js";
+import { axisTicks, benchData, hideSecrets, isEmulatedBoard, readSignals, slimRun, tidyPaths, writeResultPage, writeSignals } from "./page.js";
+import { renderSharePage } from "./share.js";
+import { writeTarget } from "./target.js";
 
 describe("the workbench page", () => {
   it("shows the request, each requirement's source in the person's words, its result and what was not shown", async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "page-"));
+    const dir = path.join(await mkdtemp(path.join(os.tmpdir(), "page-")), "blinky");
+    await mkdir(dir);
     await writeRequest(dir, { request: "Blink the LED twice a second, slowly, <fast>.", answers: [{ question: "Cycles or changes?", answer: "two full cycles" }], stated: ['S1 | "Blink the LED twice a second, slowly" | 2 Hz'] });
     await writeFile(path.join(dir, "prj.conf"), "CONFIG_GPIO=y\n");
     await addRequirement(dir, { title: "Blink", statement: "led0 has a period of 500 ms.", method: "simulate", from: "S1, A1" });
@@ -15,7 +18,8 @@ describe("the workbench page", () => {
     const ev = await recordEvidence(dir, { kind: "simulate", level: "simulated", ok: true, summary: "run", command: "sim", actor: "agent", detail: {} }, "out");
     await linkEvidence(dir, { requirement: "R1", evidence: ev.id, verdict: "pass", note: "PASS pin led0 period_ms: measured 500", checks: [{ text: "PASS pin led0 period_ms: measured 500", pass: true }], actor: "agent", byCheck: true });
     await writeSignals(dir, { evidence: ev.id, run: { seconds: 1, pins: [{ name: "led0", ms: 0, level: 1 }, { name: "led0", ms: 250, level: 0 }], inputs: [], lines: [{ ms: 10, text: "count 0 </script>" }] }, board: { pins: [{ name: "led0", also: [], port: "gpio0", device: "gpio_emul", pin: 0, activeLow: false }, { name: "led1", also: [], port: "gpio0", device: "gpio_emul", pin: 1, activeLow: false }], buses: [] }, checks: [] });
-    const r = await writeResultPage(dir, "blinky", true);
+    // The page is named after the folder, however the caller spelled the project.
+    const r = await writeResultPage(dir, "fw/blinky", true);
     expect(r.summary).toBe("1 of 2 requirements passed; 0 shown on real hardware.");
     expect(r.title).toBe("blinky workbench");
     const html = await readFile(r.path, "utf8");
@@ -39,14 +43,22 @@ describe("the workbench page", () => {
     expect(html).toContain('<div class="part led" data-n="led0" style="--c:#ff453a">');
     expect(html).not.toContain('data-n="led1"');
     // Printed text is data: a closing script tag in it cannot end the page's data block.
-    expect(html).toContain("count 0 \\u003c/script>");
+    expect(html).toContain("count 0 \\u003c/script\\u003e");
     expect(html).toContain('data-ext=".conf"');
 
     // Built for a real board, and the person says what they saw on it.
     const built = await recordEvidence(dir, { kind: "build", level: "host", ok: true, summary: "zephyr build succeeded", command: "zephyr build", actor: "agent", detail: { system: "zephyr", board: "nucleo_g431rb" } }, "ok");
     expect(built.id).toBe("E2");
-    const withBoard = await readFile((await writeResultPage(dir, "blinky", true)).path, "utf8");
+    let withBoard = await readFile((await writeResultPage(dir, "blinky", true)).path, "utf8");
+    // "File ready" is said only when there is a file to copy.
+    expect(withBoard).toContain('<li class="done"><b>Board build</b><small>nucleo_g431rb, built</small></li>');
+    expect(withBoard).toContain("<b>On your board</b><small>program it, then say what you see</small>");
+    await mkdir(path.join(dir, "build", "zephyr"), { recursive: true });
+    await writeFile(path.join(dir, "build", "zephyr", "zephyr.hex"), ":00000001FF\n");
+    withBoard = await readFile((await writeResultPage(dir, "blinky", true)).path, "utf8");
     expect(withBoard).toContain('<li class="done"><b>Board build</b><small>nucleo_g431rb, file ready</small></li>');
+    // The drawn chip carries the board's name.
+    expect(withBoard).toContain('<div class="chip"><b>nucleo_g431rb</b><small>simulated</small></div>');
     expect(withBoard).toContain('<li class="now"><b>On your board</b><small>copy the file on, then say what you see</small></li>');
     await linkEvidence(dir, { requirement: "R2", verdict: "pass", note: "bright from across the room", actor: "user" });
     const afterWord = await readFile((await writeResultPage(dir, "blinky", true)).path, "utf8");
@@ -146,5 +158,355 @@ describe("the workbench page", () => {
     expect(html).toContain("<li>Interrupts it enabled: EXTI15_10.</li>");
     expect(html).toContain("your words “Print &quot;pressed&quot; each time I press the button”");
     expect(html).not.toContain("\\&quot;");
+  });
+});
+
+/** A project folder with a request, one requirement and a main file; `name` is the folder's own name. */
+async function project(name = "proj"): Promise<string> {
+  const dir = path.join(await mkdtemp(path.join(os.tmpdir(), "page-")), name);
+  await mkdir(path.join(dir, "src"), { recursive: true });
+  await writeRequest(dir, { request: "Blink the LED.", stated: ['S1 | "Blink the LED" | -'] });
+  await addRequirement(dir, { title: "Blink", statement: "led0 blinks.", method: "simulate", from: "S1" });
+  await writeFile(path.join(dir, "src", "main.c"), "int main(void) { return 0; }\n");
+  return dir;
+}
+const sim = { kind: "simulate" as const, level: "simulated" as const, ok: true, summary: "native_sim: 1 s", command: "sim", actor: "agent" as const, detail: { engine: "native_sim" } };
+const pageOf = async (dir: string, facts?: Parameters<typeof writeResultPage>[3]) => readFile((await writeResultPage(dir, "p", true, facts)).path, "utf8");
+const plant = async (dir: string, signals: unknown) => { await mkdir(path.join(dir, ".deployable"), { recursive: true }); await writeFile(path.join(dir, ".deployable", "signals.json"), typeof signals === "string" ? signals : JSON.stringify(signals)); };
+const goodRun = { seconds: 1, pins: [{ name: "led0", ms: 0, level: 1 }, { name: "led0", ms: 500, level: 0 }], inputs: [], lines: [{ ms: 10, text: "hello" }] };
+
+describe("a signals file that came with the folder", () => {
+  it("is not used at all unless every part of it has the shape Deployable writes, so nothing in it reaches the page as HTML", async () => {
+    const dir = await project();
+    const ev = await recordEvidence(dir, sim, "out");
+    await plant(dir, { evidence: ev.id, run: { seconds: "<img src=x onerror=alert(1)>", pins: [{ name: "<svg onload=alert(1)>", ms: 0, level: 1 }], inputs: [], lines: [] }, checks: [{ text: "PASS planted", pass: true }] });
+    expect(await readSignals(dir)).toBeUndefined();
+    const html = await pageOf(dir);
+    expect(html).not.toMatch(/<img src=x|<svg onload/);
+    expect(html).not.toContain("checks measured");
+    expect(html).not.toContain('id="run"');
+    expect(html).not.toContain("PASS planted");
+    // The run itself is in the ledger, so the stage still says it ran.
+    expect(html).toContain('<li class="done"><b>Run</b><small>on pretend pins</small></li>');
+
+    const bad: unknown[] = [
+      { evidence: "E1; x", run: goodRun, checks: [] },
+      { evidence: "E1", run: { ...goodRun, seconds: 0 }, checks: [] },
+      { evidence: "E1", run: { ...goodRun, seconds: -1 }, checks: [] },
+      { evidence: "E1", run: { ...goodRun, seconds: null }, checks: [] },
+      { evidence: "E1", run: { ...goodRun, seconds: "5" }, checks: [] },
+      { evidence: "E1", run: { ...goodRun, seconds: 1e9 }, checks: [] },
+      { evidence: "E1", run: { ...goodRun, pins: [{ name: "led0", ms: "0", level: 1 }] }, checks: [] },
+      { evidence: "E1", run: { ...goodRun, pins: [{ name: "led0", ms: 0, level: 2 }] }, checks: [] },
+      { evidence: "E1", run: { ...goodRun, pins: [{ name: "x".repeat(65), ms: 0, level: 1 }] }, checks: [] },
+      { evidence: "E1", run: { ...goodRun, pins: "none" }, checks: [] },
+      { evidence: "E1", run: { ...goodRun, lines: [{ text: 5 }] }, checks: [] },
+      { evidence: "E1", run: { ...goodRun, pwm: [{ name: "pwm_led0", ms: 0, periodUs: "x", pulseUs: 1 }] }, checks: [] },
+      { evidence: "E1", run: goodRun, checks: [{ text: "PASS", pass: "yes" }] },
+      { evidence: "E1", run: goodRun, checks: [], board: { pins: [{ name: 7 }] } },
+      { evidence: "E1", run: goodRun },
+      [],
+      null,
+    ];
+    for (const b of bad) {
+      await plant(dir, b);
+      expect(await readSignals(dir), JSON.stringify(b).slice(0, 80)).toBeUndefined();
+    }
+    // Figures JSON cannot hold as numbers, written as a file can write them.
+    for (const text of ['{"evidence":"E1","run":{"seconds":NaN,"pins":[],"inputs":[],"lines":[]},"checks":[]}', '{"evidence":"E1","run":{"seconds":1e999,"pins":[],"inputs":[],"lines":[]},"checks":[]}', "not json"]) {
+      await plant(dir, text);
+      expect(await readSignals(dir)).toBeUndefined();
+    }
+    await plant(dir, { evidence: ev.id, run: goodRun, checks: [] });
+    expect((await readSignals(dir))?.run.seconds).toBe(1);
+  });
+
+  it("draws the idle bench when the run it names is not in this computer's ledger", async () => {
+    const dir = await project();
+    await plant(dir, { evidence: "E99", run: { ...goodRun, seconds: 5 }, checks: [{ text: "PASS pin led0 period_ms: measured 500", pass: true }] });
+    expect(await readSignals(dir)).toBeDefined();
+    const html = await pageOf(dir);
+    expect(html).not.toContain('id="run"');
+    expect(html).not.toContain("checks measured");
+    expect(html).toContain("waiting for a run");
+    // A build is not a run either: the bench plays only a simulated run or a recording.
+    const build = await recordEvidence(dir, { kind: "build", level: "host", ok: true, summary: "built", command: "b", actor: "agent", detail: {} }, "ok");
+    await plant(dir, { evidence: build.id, run: goodRun, checks: [] });
+    expect(await pageOf(dir)).not.toContain('id="run"');
+  });
+
+  it("is not read through a link, and the page and the signals file replace a link left at their names", async () => {
+    const dir = await project();
+    const outside = path.join(path.dirname(dir), "outside");
+    await mkdir(outside);
+    const ev = await recordEvidence(dir, sim, "out");
+    await writeFile(path.join(outside, "signals.json"), JSON.stringify({ evidence: ev.id, run: goodRun, checks: [] }));
+    await writeFile(path.join(outside, "victim.html"), "untouched");
+    await writeFile(path.join(outside, "secret.c"), "const char *k = \"TOP-SECRET-OUTSIDE\";\n");
+    await symlink(path.join(outside, "signals.json"), path.join(dir, ".deployable", "signals.json"));
+    await symlink(path.join(outside, "victim.html"), path.join(dir, ".deployable", "result.html"));
+    await symlink(path.join(outside, "secret.c"), path.join(dir, "src", "extra.c"));
+    await symlink(outside, path.join(dir, "include"));
+    expect(await readSignals(dir)).toBeUndefined();
+    const r = await writeResultPage(dir, "p", true);
+    expect(await readFile(path.join(outside, "victim.html"), "utf8")).toBe("untouched");
+    expect((await lstat(r.path)).isFile()).toBe(true);
+    const html = await readFile(r.path, "utf8");
+    expect(html).not.toContain("TOP-SECRET-OUTSIDE");
+    expect(html).not.toContain("extra.c");
+    expect(html).toContain("main.c");
+    // Writing the run replaces the link; the file it pointed at is as it was.
+    const before = await readFile(path.join(outside, "signals.json"), "utf8");
+    await writeSignals(dir, { evidence: ev.id, run: { ...goodRun, seconds: 2 } as never, checks: [] });
+    expect(await readFile(path.join(outside, "signals.json"), "utf8")).toBe(before);
+    expect((await lstat(path.join(dir, ".deployable", "signals.json"))).isFile()).toBe(true);
+    expect((await readSignals(dir))?.run.seconds).toBe(2);
+
+    // A .deployable that is itself a link is refused: nothing is written where it leads.
+    const linked = path.join(path.dirname(dir), "linked");
+    const elsewhere = path.join(path.dirname(dir), "elsewhere");
+    await mkdir(linked);
+    await mkdir(elsewhere);
+    await symlink(elsewhere, path.join(linked, ".deployable"));
+    await expect(writeSignals(linked, { evidence: "E1", run: goodRun as never, checks: [] })).rejects.toThrow();
+    await expect(writeResultPage(linked, "p", true)).rejects.toThrow();
+    expect(await readlink(path.join(linked, ".deployable"))).toBe(elsewhere);
+    await expect(lstat(path.join(elsewhere, "signals.json"))).rejects.toThrow();
+    await expect(lstat(path.join(elsewhere, "result.html"))).rejects.toThrow();
+  });
+});
+
+describe("a run whose length is nothing to step by", () => {
+  it("never yields more axis marks than fit, whatever the length", () => {
+    for (const T of [0, NaN, Infinity, -5, 1e-9, 1e-320, 5000, 1e306]) expect(axisTicks(T, 600).length, String(T)).toBeLessThanOrEqual(60);
+    expect(axisTicks(5000, 600)).toEqual([0, 1000, 2000, 3000, 4000, 5000]);
+    expect(axisTicks(0, 600)).toEqual([]);
+    expect(axisTicks(NaN, 600)).toEqual([]);
+    expect(axisTicks(1000, NaN).length).toBeGreaterThan(0);
+  });
+  it("is given to the page as a small positive length", () => {
+    for (const seconds of [0, -3, NaN, Infinity, null, "5", undefined]) {
+      const d = benchData({ evidence: "E1", run: { seconds: seconds as never, pins: [{ name: "led0", ms: 0, level: 1 }, { name: "led0", ms: 5, level: 0 }], inputs: [], lines: [] }, checks: [] }, "");
+      expect(d.s, String(seconds)).toBeGreaterThan(0);
+      expect(Number.isFinite(d.s)).toBe(true);
+    }
+    expect(benchData({ evidence: "E1", run: { seconds: 1e306, pins: [], inputs: [], lines: [] }, checks: [] }, "").s).toBeLessThanOrEqual(1e9);
+    // A fast pin of such a run is still reduced without an endless loop.
+    const pins = Array.from({ length: 30_000 }, (_, i) => ({ name: "led0", ms: i, level: (i % 2) as 0 | 1 }));
+    expect(slimRun({ seconds: NaN, pins, inputs: [], lines: [] }).pins.length).toBeLessThan(30_000);
+  });
+  it("is guarded in the page's own script too, which runs the same marks the tests run", async () => {
+    const dir = await project();
+    const ev = await recordEvidence(dir, sim, "out");
+    await writeSignals(dir, { evidence: ev.id, run: goodRun as never, checks: [] });
+    const html = await pageOf(dir);
+    expect(html).toContain("if(!(T>=1)||!isFinite(T))T=1;");
+    expect(html).toContain("function axisTicks(T,W){if(!(T>0)||!isFinite(T))return[];");
+    expect(html).not.toMatch(/for\(let ms=0;ms<=T/);
+  });
+});
+
+describe("what a published page must not carry", () => {
+  it("leaves out files named like secrets and hides the values of settings named like passwords, keys or tokens", async () => {
+    const dir = await project();
+    await writeFile(path.join(dir, "prj.conf"), 'CONFIG_GPIO=y\nCONFIG_WIFI_CREDENTIALS_STATIC_PASSWORD="hunter2"\nCONFIG_NET_SECRET_ENABLED=y\nCONFIG_MQTT_PORT=1883\n');
+    await writeFile(path.join(dir, "src", "secrets.h"), '#define WIFI_PSK "in-the-secret-file"\n');
+    await writeFile(path.join(dir, "src", "main.c"), '#define MQTT_PASSWORD "pw123"\n#define LED_PIN 13\n#define KEY_UP 0x52\nstatic const uint8_t aes_key[4] = { 0xDE, 0xAD,\n  0xBE, 0xEF };\nstruct cfg c = { .password = "letmein", .port = 8883 };\nint main(void) { const char *api_token = "tok-9f8e"; token = next(p); if (token == NULL) return 1; return 0; }\n');
+    const html = await pageOf(dir);
+    for (const secret of ["hunter2", "pw123", "in-the-secret-file", "0xDE", "0xBE", "letmein", "tok-9f8e"]) expect(html, secret).not.toContain(secret);
+    expect(html).not.toContain("secrets.h");
+    expect(html).toContain('CONFIG_WIFI_CREDENTIALS_STATIC_PASSWORD=&quot;(hidden)&quot;');
+    expect(html).toContain("#define MQTT_PASSWORD &quot;(hidden)&quot;");
+    // What is no secret stays as written.
+    for (const kept of ["CONFIG_NET_SECRET_ENABLED=y", "CONFIG_MQTT_PORT=1883", "#define LED_PIN 13", "#define KEY_UP 0x52", ".port = 8883", "token = next(p)", "token == NULL", ">src/main.c<"]) expect(html, kept).toContain(kept);
+    expect(html).toContain("Values of settings named like passwords, keys or tokens are shown as “(hidden)” (5 values here), and files named like secrets are left out (1 file here). The files on disk are unchanged.");
+    expect(await readFile(path.join(dir, "prj.conf"), "utf8")).toContain("hunter2");
+  });
+  it("hides by the kind of file", () => {
+    expect(hideSecrets("wifi.yml", "wifi:\n  ssid: home\n  password: hunter2\n  api_key: 0123456789abcdef0123\n").text).toBe('wifi:\n  ssid: home\n  password: "(hidden)"\n  api_key: "(hidden)"\n');
+    expect(hideSecrets("app.overlay", 'psk = "abc";\nstatus = "okay";').text).toBe('psk = "(hidden)";\nstatus = "okay";');
+    expect(hideSecrets("src/main.c", "#define SECRET_A \\\n  \"part one\" \\\n  \"part two\"\nint x = 1;").text).toBe('#define SECRET_A "(hidden)"\nint x = 1;');
+    expect(hideSecrets("src/main.c", "#define LOWPASS_ALPHA 0.2\nint passed = 3; bypass = 1;")).toEqual({ text: "#define LOWPASS_ALPHA 0.2\nint passed = 3; bypass = 1;", hidden: 0 });
+    expect(hideSecrets("sdkconfig.defaults", "CONFIG_ESP_WIFI_PASSWORD=mypass\n").text).toBe('CONFIG_ESP_WIFI_PASSWORD="(hidden)"\n');
+  });
+
+  it("writes forward-slash Windows paths, and every spelling of the folder, without the account's name", () => {
+    expect(tidyPaths("C:/Users/alice/proj/build", "C:\\Users\\alice\\proj", "C:\\Users\\alice")).toBe("./build");
+    expect(tidyPaths("C:/Users/alice/.deployable/renode", "C:\\x", "C:\\Users\\alice")).toBe("~/.deployable/renode");
+    expect(tidyPaths("C:\\Users\\alice\\proj\\src\\main.c and C:\\Users\\alice\\x", "C:\\Users\\alice\\proj", "C:\\Users\\alice")).toBe(".\\src\\main.c and ~\\x");
+    // A longer name that only starts the same is another folder.
+    expect(tidyPaths("/home/alice/x /home/al/y", "/work/p", "/home/al")).toBe("/home/alice/x ~/y");
+  });
+  it("shortens paths in every text of the record it shows, not only the build's last lines", async () => {
+    const dir = await project();
+    const home = os.homedir();
+    expect(home.length).toBeGreaterThan(1);
+    const ev = await recordEvidence(dir, { ...sim, summary: `ran with ${home}/.deployable/renode and ${dir}/build/zephyr/zephyr.exe` }, "out");
+    await linkEvidence(dir, { requirement: "R1", evidence: ev.id, verdict: "pass", note: "x", checks: [{ text: `PASS read ${home}/tools/x`, pass: true }], actor: "agent", byCheck: true });
+    await writeSignals(dir, { evidence: ev.id, run: { ...goodRun, lines: [{ ms: 5, text: `opened ${home}/data.bin` }] } as never, checks: [{ check: {} as never, pass: true, text: `PASS saw ${dir}/out.txt` }] });
+    await recordEvidence(dir, { kind: "trace", level: "traced", ok: true, summary: "trace", command: "t", actor: "agent", detail: {} }, `ON THE CHIP (register trace):\nRead ${home}/packs/chip.svd.`);
+    const html = await pageOf(dir);
+    expect(html).not.toContain(home + "/");
+    expect(html).not.toContain(dir);
+    expect(html).toContain("~/.deployable/renode and ./build/zephyr/zephyr.exe");
+    expect(html).toContain("PASS read ~/tools/x".replace("PASS ", ""));
+    expect(html).toContain("opened ~/data.bin");
+    expect(html).toContain("saw ./out.txt");
+    expect(html).toContain("Read ~/packs/chip.svd.");
+    const shared = renderSharePage("p", await canvasState(dir), new Date(0), dir);
+    expect(shared).not.toContain(home + "/");
+    expect(shared).toContain("~/.deployable/renode and ./build/zephyr/zephyr.exe");
+  });
+
+  it("shows no text that hides, reorders or escapes: marked where it was, and the run's data cannot end its block", async () => {
+    const dir = await project();
+    const rlo = "\u202E", tag = "\u{E0041}\u{E0042}", zw = "\u200B";
+    await writeRequest(dir, { request: `Blink the LED${rlo} now.`, stated: [`S1 | "Blink the LED${rlo} now" | -`] });
+    await addRequirement(dir, { title: `Evil${tag}`, statement: `led1 is on${zw}.`, method: "simulate", from: "S1" });
+    await writeFile(path.join(dir, "src", "main.c"), `int main(void) { /* ${rlo} } */ return 0; }\n`);
+    const ev = await recordEvidence(dir, { ...sim, summary: `run \x1b]0;title\x07 ok${rlo}` }, "out");
+    await writeSignals(dir, { evidence: ev.id, run: { ...goodRun, pins: [{ name: `led${rlo}0`, ms: 0, level: 1 }], lines: [{ ms: 1, text: `a </script><script>alert(1)</script> <!-- ${rlo}${tag} \x1b[31mred` }] } as never, checks: [{ check: {} as never, pass: true, text: `PASS ok${tag}` }] });
+    const html = await pageOf(dir);
+    for (const c of [rlo, "\u{E0041}", zw, "\x1b", "\x07"]) expect(html.includes(c), `U+${c.codePointAt(0)!.toString(16)}`).toBe(false);
+    expect(html).toContain("Blink the LED[1 hidden character removed] now.");
+    // The source file shows the character as what it is, with a warning above the note.
+    expect(html).toContain("/* ⟪U+202E⟫ } */");
+    expect(html).toContain("src/main.c holds characters that draw nothing or change the order text is read in.");
+    // The data block: one script element, ended only by the page.
+    const block = /<script type="application\/json" id="run">([\s\S]*?)<\/script>/.exec(html)![1]!;
+    expect(block).not.toMatch(/[<>&]/);
+    expect(JSON.parse(block).l[0][1]).toBe("a </script><script>alert(1)</script> <!-- [3 hidden characters removed] red");
+    expect(html.match(/<script/g)!.length).toBe(2);
+    expect(html).toContain("unicode-bidi:isolate");
+    const shared = renderSharePage(`t${rlo}`, await canvasState(dir), new Date(0));
+    expect(shared.includes(rlo) || shared.includes("\x1b")).toBe(false);
+    expect(shared).toContain("unicode-bidi:isolate");
+  });
+});
+
+describe("records that were not made on this computer", () => {
+  it("are marked in the log and said in one quiet line, and decide nothing on the page", async () => {
+    const dir = await project();
+    await recordEvidence(dir, sim, "out");
+    const state0 = await canvasState(dir);
+    // A line as another computer's Deployable would have written it: no signature of this one.
+    await appendFile(path.join(dir, ".deployable", "evidence.jsonl"), JSON.stringify({ id: "E7", kind: "build", level: "host", ok: true, at: "2026-01-01T10:00:00.000Z", fingerprint: state0.fingerprint, summary: "zephyr build succeeded", command: "zephyr build", actor: "agent", detail: { system: "zephyr", board: "nucleo_g431rb" } }) + "\n");
+    await plant(dir, { evidence: "E7", run: goodRun, checks: [] });
+    const state = await canvasState(dir);
+    expect(state.evidence.find((e) => e.id === "E7")?.foreign).toBe(true);
+    const html = await pageOf(dir);
+    expect(html).toContain('<li class="far"><span class="id">E7</span><b>build</b><span>zephyr build succeeded <em class="far">from another computer</em></span>');
+    expect(html).toContain("1 record in this folder was not made on this computer and is not counted. Run verify again here.");
+    // It is no board build and no run of this page.
+    expect(html).not.toContain("<b>Board build</b>");
+    expect(html).not.toContain('id="run"');
+    expect(html).toContain('<li class="ok"><span class="id">E1</span>');
+    const shared = renderSharePage("p", state, new Date(0));
+    expect(shared).toContain("from another computer, not counted");
+    expect(shared).toContain("1 record in this folder was not made on this computer and is not counted.");
+    // Without such records the line is not there.
+    const clean = await project();
+    await recordEvidence(clean, sim, "out");
+    expect(await pageOf(clean)).not.toContain("not made on this computer");
+  });
+});
+
+describe("the page says what was really done", () => {
+  it("says in one line that the chip trace was not made, with the reason", async () => {
+    const dir = await project();
+    await recordEvidence(dir, { kind: "trace", level: "traced", ok: false, summary: "register trace: not traced (no SVD for this chip: not found)", command: "trace nRF52840 build/zephyr/zephyr.elf", actor: "agent", detail: { part: "nRF52840" } }, "ON THE CHIP (register trace: the image built for nrf52840dk/nrf52840, run on a bare processor core; this is not a run on the board):\nNot traced: no SVD for this chip: not found, and not every source could be asked.");
+    const html = await pageOf(dir);
+    expect(html).toContain('<h2>On the chip</h2><div class="onchip"><p class="quiet">The image built for the board was not traced (E1): no SVD for this chip: not found, and not every source could be asked.</p></div>');
+    // With no account kept, the reason is read from the record's own line.
+    const other = await project();
+    await recordEvidence(other, { kind: "trace", level: "traced", ok: false, summary: "register trace: not traced (Renode is not installed)", command: "trace", actor: "agent", detail: {} }, "");
+    expect(await pageOf(other)).toContain("was not traced (E1): Renode is not installed.</p>");
+  });
+
+  it("has no board to copy a file onto when the board is an emulated one", async () => {
+    expect(["qemu_cortex_m3", "native_sim", "native_sim/native/64", "qemu_x86"].every(isEmulatedBoard)).toBe(true);
+    expect(["nucleo_g431rb", "nrf52840dk/nrf52840", "rpi_pico"].some(isEmulatedBoard)).toBe(false);
+    const dir = await project();
+    await writeTarget(dir, { board: "qemu_cortex_m3" });
+    const ev = await recordEvidence(dir, sim, "out");
+    await linkEvidence(dir, { requirement: "R1", evidence: ev.id, verdict: "pass", note: "x", actor: "agent", byCheck: true });
+    await recordEvidence(dir, { kind: "build", level: "host", ok: true, summary: "zephyr build succeeded", command: "zephyr build", actor: "agent", detail: { system: "zephyr", board: "qemu_cortex_m3" } }, "ok");
+    await mkdir(path.join(dir, "build", "zephyr"), { recursive: true });
+    await writeFile(path.join(dir, "build", "zephyr", "zephyr.bin"), "x");
+    const html = await pageOf(dir);
+    expect(html).toContain('<li class="done"><b>Board build</b><small>qemu_cortex_m3, an emulated board</small></li>');
+    expect(html).not.toContain("<b>On your board</b>");
+    expect(html).not.toContain("file ready");
+    expect(html).not.toMatch(/[Cc]opy the/);
+    expect(html).not.toContain('class="next"');
+  });
+
+  it("shows a board build that this computer cannot make as that, and labels the chip with the planned board", async () => {
+    const dir = await project();
+    await writeTarget(dir, { board: "esp32s3_devkitc/esp32s3/procpu" });
+    const ev = await recordEvidence(dir, sim, "out");
+    await linkEvidence(dir, { requirement: "R1", evidence: ev.id, verdict: "pass", note: "x", actor: "agent", byCheck: true });
+    await writeSignals(dir, { evidence: ev.id, run: goodRun as never, checks: [] });
+    const pending = await pageOf(dir);
+    expect(pending).toContain('<li class="wait"><b>Board build</b><small>esp32s3_devkitc/esp32s3/procpu, after the run</small></li>');
+    expect(pending).toContain('<div class="chip"><b>esp32s3_devkitc/esp32s3/procpu</b><small>simulated</small></div>');
+    expect(pending).not.toContain("your program");
+    const html = await pageOf(dir, { boardBuildBlocked: `No compiler for Xtensa chips is installed on this machine, so the program cannot be built for esp32s3_devkitc/esp32s3/procpu yet. This is not a fault in the program. To do it now run: bash ${os.homedir()}/x/install-zephyr.sh` });
+    expect(html).toContain('<li class="na"><b>Board build</b><small>esp32s3_devkitc/esp32s3/procpu: not possible on this computer yet</small></li>');
+    expect(html).toContain("<b>On your board</b><small>after a build on a computer that can make it</small>");
+    expect(html).toContain('<p class="next"><b>Next</b> · No compiler for Xtensa chips is installed on this machine, so the program cannot be built for esp32s3_devkitc/esp32s3/procpu yet. Nothing in the code needs changing for it.</p>');
+    expect(html).not.toContain("install-zephyr.sh");
+    // Once it has been built for, the reason no longer applies.
+    await recordEvidence(dir, { kind: "build", level: "host", ok: true, summary: "zephyr build succeeded", command: "zephyr build", actor: "agent", detail: { system: "zephyr", board: "esp32s3_devkitc/esp32s3/procpu" } }, "ok");
+    expect(await pageOf(dir, { boardBuildBlocked: "No compiler." })).not.toContain("not possible on this computer");
+  });
+
+  it("calls an emulated run of bare-metal code what it is, and draws no pretend pins for it", async () => {
+    const dir = await project();
+    await addRequirement(dir, { title: "Count", statement: "A count is printed.", method: "simulate", from: "S1" });
+    await recordEvidence(dir, { kind: "build", level: "host", ok: true, summary: "make build succeeded", command: "make build", actor: "agent", detail: { system: "make" } }, "ok");
+    const ev = await recordEvidence(dir, { kind: "simulate", level: "simulated", ok: true, summary: "qemu olimex-stm32-h405: ran 5 s", command: "qemu olimex-stm32-h405 build/app.elf", actor: "agent", detail: { engine: "qemu", machine: "olimex-stm32-h405", firmware: "build/app.elf", seconds: 5 } }, "count 1\ncount 2\ncount <3>\n");
+    await linkEvidence(dir, { requirement: "R2", evidence: ev.id, verdict: "pass", note: "prints", actor: "agent" });
+    const html = await pageOf(dir);
+    expect(html).toContain("Shown by E2, an emulated run of the program on QEMU (olimex-stm32-h405), not on hardware.");
+    expect(html).toContain("Shown in an emulated run on QEMU (olimex-stm32-h405), not on real hardware.");
+    expect(html).toContain('<li class="done"><b>Run</b><small>emulated on QEMU (olimex-stm32-h405)</small></li>');
+    expect(html).toContain("QEMU (olimex-stm32-h405) · an emulated chip, not hardware");
+    expect(html).toContain("count 1\ncount 2\ncount &lt;3&gt;</pre>");
+    for (const wrong of ["pretend pins", "native_sim", "waiting for a run", "not run", 'class="part']) expect(html, wrong).not.toContain(wrong);
+    expect(html).not.toContain("Name your board");
+  });
+
+  it("draws a PWM LED in the board LED's colour when its label names one", () => {
+    const board = { pins: [{ name: "led0", also: [], label: "Green LED", port: "gpio0", device: "gpio_emul", pin: 0, activeLow: false }], buses: [] };
+    const run = { seconds: 2, pins: [], inputs: [], lines: [], pwm: [{ name: "pwm_led0", ms: 0, periodUs: 20000, pulseUs: 0 }, { name: "pwm_led0", ms: 1000, periodUs: 20000, pulseUs: 20000 }, { name: "pwm_led1", ms: 0, periodUs: 20000, pulseUs: 100 }] };
+    const d = benchData({ evidence: "E1", run, board, checks: [] }, "fade the led up and down");
+    expect(d.x.find((x) => x.n === "pwm_led0")?.c).toBe("#32d74b");
+    // One with no such LED keeps the colour of its place, and the person's own word for a colour still comes first.
+    expect(d.x.find((x) => x.n === "pwm_led1")?.c).toMatch(/^#[0-9a-f]{6}$/);
+    expect(benchData({ evidence: "E1", run, board, checks: [] }, "fade the blue pwm_led0 up").x[0]?.c).toBe("#0a84ff");
+  });
+
+  it("has no pretend-pins stage for another framework: the framework, the build, and what the board itself did", async () => {
+    const dir = await project("sketch");
+    await writeTarget(dir, { board: "arduino_uno", framework: "arduino" });
+    const before = await pageOf(dir);
+    expect(before).toContain('<p class="kicker">sketch · Arduino firmware workbench</p>');
+    expect(before).not.toContain("<b>Run</b>");
+    expect(before).not.toContain("<b>Board build</b>");
+    expect(before).toContain('<b>Build</b><small>not built yet</small>');
+    expect(before).toContain('<li class="wait"><b>On your board</b><small>after the build</small></li>');
+    expect(before).toContain("Deployable does not simulate Arduino code.");
+    for (const wrong of ["pretend pins", "native_sim", "simulated run"]) expect(before, wrong).not.toContain(wrong);
+    await recordEvidence(dir, { kind: "build", level: "host", ok: true, summary: "platformio build succeeded", command: "platformio build", actor: "agent", detail: { system: "platformio" } }, "ok");
+    const read = await recordEvidence(dir, { kind: "serial", level: "hardware", ok: true, summary: "/dev/ttyACM0: 12 bytes", command: "serial /dev/ttyACM0 115200", actor: "agent", detail: { port: "/dev/ttyACM0" } }, "tick 1\ntick 2\n");
+    await linkEvidence(dir, { requirement: "R1", evidence: read.id, verdict: "pass", note: "ticks", actor: "agent" });
+    const html = await pageOf(dir);
+    expect(html).toContain('<li class="done"><b>Build</b><small>built with platformio</small></li>');
+    expect(html).toContain('<li class="done"><b>On your board</b><small>1 shown by what the board did</small></li>');
+    expect(html).toContain("Serial output read from the board");
+    expect(html).toContain("tick 1\ntick 2</pre>");
+    expect(html).toContain("1 shown on real hardware (1 read from the board).");
+    for (const wrong of ["pretend pins", "native_sim", "simulated run", "the rest"]) expect(html, wrong).not.toContain(wrong);
   });
 });

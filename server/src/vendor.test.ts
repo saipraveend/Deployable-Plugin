@@ -57,3 +57,33 @@ describe("values of a selection field", () => {
     expect(m.values.get("DAC_CR_TSEL1")?.map((v) => [v.name, v.value])).toEqual([["LL_DAC_TRIG_SOFTWARE", 0], ["LL_DAC_TRIG_EXT_TIM2_TRGO", 1]]);
   });
 });
+
+describe("a header's expressions", () => {
+  it("are worked out by reading them, never run as code", async () => {
+    const { evaluator: evaluate, parseDefines: defines } = await import("./vendor.js");
+    const marker = "__deployable_vendor_test_ran";
+    const e = evaluate(defines([
+      "#define A_Pos (4U)",
+      "#define A_Msk (0x7UL << A_Pos)",
+      "#define HIGH (0xE0000000UL)",
+      "#define HIGH_DOWN ((uint32_t)((HIGH >> 16U) | 0x1U))",
+      `#define RUNS (globalThis.${marker} = 1)`,
+      `#define CALLS (1)(2)`,
+      "#define DEEP " + "(".repeat(50_000) + "1" + ")".repeat(50_000),
+      "#define COMPARES (1 < 2)",
+    ].join("\n")));
+    expect(e("A_Msk")).toBe(0x70);
+    // An unsigned value shifted down stays unsigned, as the compiler has it.
+    expect(e("HIGH_DOWN")).toBe(0xe001);
+    for (const name of ["RUNS", "CALLS", "DEEP", "COMPARES"]) expect(e(name)).toBeUndefined();
+    expect((globalThis as Record<string, unknown>)[marker]).toBeUndefined();
+  });
+
+  it("shows a header's words without escape sequences or hidden characters", async () => {
+    const { vendorDelays: delays } = await import("./vendor.js");
+    const got = delays(["#define LL_ADC_DELAY_VREFINT_STAB_US (12U) /*!< Delay for \u001b[31mreference‮ voltage \u{E0041} stabilization */"]);
+    expect(got).toHaveLength(1);
+    expect(got[0]!.text).not.toMatch(/\u001b|‮|\u{E0041}/u);
+    expect(got[0]!.text).toMatch(/^Delay for reference/);
+  });
+});

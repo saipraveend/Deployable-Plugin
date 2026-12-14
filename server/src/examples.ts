@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { readForUpdate, withFileLock, writeAtomic } from "./experience.js";
+import { privateDir } from "./safefs.js";
 
 /**
  * Proven code: modules from projects that built and passed the checks, kept so that the next project on the same
@@ -17,6 +18,7 @@ import { readForUpdate, withFileLock, writeAtomic } from "./experience.js";
  *
  * Files: .experience/examples/<hash of owner>.json under the bench's workspace directory, written atomically and
  * changed under the file's lock (several servers, one per Claude Code window or studio, can share a bench's folder).
+ * The folders and the files are readable by the person running the bench alone.
  */
 
 export interface ProvenModule {
@@ -70,7 +72,12 @@ const loadForUpdate = async (file: string) => modules(await readForUpdate(file, 
  */
 const chains = new Map<string, Promise<unknown>>();
 function serial<T>(file: string, fn: () => Promise<T>): Promise<T> {
-  const run = (chains.get(file) ?? Promise.resolve()).catch(() => undefined).then(() => withFileLock(file, fn));
+  const run = (chains.get(file) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+    // Code out of a person's projects: the folders it is kept in are for them alone, from before the first file.
+    await privateDir(path.dirname(path.dirname(file)));
+    await privateDir(path.dirname(file));
+    return withFileLock(file, fn);
+  });
   const tail = run.catch(() => undefined);
   chains.set(file, tail);
   void tail.then(() => { if (chains.get(file) === tail) chains.delete(file); });

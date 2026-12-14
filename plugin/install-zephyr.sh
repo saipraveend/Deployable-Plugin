@@ -10,7 +10,16 @@
 # itself when it is needed.
 set -euo pipefail
 ROOT="${DEPLOYABLE_ZEPHYR_DIR:-$HOME/.deployable/zephyr}"
+case "$ROOT" in /*) ;; *) ROOT="$PWD/$ROOT" ;; esac
 VERSION="${ZEPHYR_VERSION:-v4.1.0}"
+# The commit the release's tag names. What is cloned is checked against it, so that a tag moved to other code is not
+# installed as if it were the release. Another release (ZEPHYR_VERSION) needs its own commit in ZEPHYR_COMMIT.
+case "$VERSION" in
+  v4.1.0) COMMIT="${ZEPHYR_COMMIT:-7823374e872145b5bd018bfe447839eb36042611}" ;;
+  *) COMMIT="${ZEPHYR_COMMIT:-}" ;;
+esac
+# The version of west this was tested with: the newest one is not taken unseen.
+WEST_VERSION="1.5.0"
 DONE="$ROOT/.installed-$VERSION"
 sdk=""; modules=()
 while [ "$#" -gt 0 ]; do
@@ -37,6 +46,9 @@ for tool in python3 git cmake ninja; do command -v "$tool" >/dev/null || { echo 
 # its work done. A lock whose holder has stopped (a run killed when its caller gave up, a computer restarted) is taken
 # over; so is one older than any install takes, which covers a holder on another computer sharing this folder.
 mkdir -p "$ROOT"
+# Everything below runs from the install folder, never from the folder this was started in: that may be a project
+# from anywhere, and python and git read files from where they are started.
+cd "$ROOT"
 LOCK="$ROOT/.install.lock"
 me="$$ $(uname -n)"
 alive() { kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1; }
@@ -67,12 +79,20 @@ trap '[ "$(cat "$LOCK/owner" 2>/dev/null || true)" != "$me" ] || rm -rf "$LOCK"'
 if [ ! -f "$DONE" ]; then
   echo "Installing Zephyr $VERSION (first time only)…"
   # Each step is skipped when it is already done, so an install that was cut short goes on from where it stopped.
-  [ -x "$ROOT/venv/bin/pip" ] || { rm -rf "$ROOT/venv"; python3 -m venv "$ROOT/venv"; }
-  "$ROOT/venv/bin/pip" install --quiet west
+  [ -n "$COMMIT" ] || { echo "Zephyr $VERSION is not the release this installer knows (v4.1.0). To install it, also set ZEPHYR_COMMIT to the commit its tag names, so that what is downloaded can be checked."; exit 1; }
+  # -I: python takes no modules from the current folder or the environment.
+  [ -x "$ROOT/venv/bin/pip" ] || { rm -rf "$ROOT/venv"; python3 -I -m venv "$ROOT/venv"; }
+  "$ROOT/venv/bin/pip" install --quiet "west==$WEST_VERSION"
   if [ ! -f "$ROOT/ws/zephyr/west.yml" ]; then
     # Cloned beside and then moved into place: a clone cut short is never taken for a whole one.
     rm -rf "$ROOT/ws" "$ROOT/ws.tmp"
     git clone --quiet --depth 1 --branch "$VERSION" https://github.com/zephyrproject-rtos/zephyr "$ROOT/ws.tmp/zephyr"
+    got="$(git -C "$ROOT/ws.tmp/zephyr" rev-parse HEAD)"
+    if [ "$got" != "$COMMIT" ]; then
+      rm -rf "$ROOT/ws.tmp"
+      echo "The Zephyr that was downloaded is not release $VERSION as this installer knows it (commit $got, expected $COMMIT). Nothing was installed."
+      exit 1
+    fi
     mv "$ROOT/ws.tmp" "$ROOT/ws"
   fi
   [ -f "$ROOT/ws/.west/config" ] || (cd "$ROOT/ws" && "$ROOT/venv/bin/west" init -l zephyr >/dev/null)

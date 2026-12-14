@@ -1,10 +1,10 @@
-import { readdirSync } from "node:fs";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { mkdtemp, mkdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { findZephyr } from "./build.js";
-import { checkSignals, missingSignals, parseRun, pinsOfDts, PROBE_HOST, probeFolder, probeSource, RECORD_LIMIT_BYTES, runSignals, runText, timelineText, type SignalCheck, type SignalRun } from "./signals.js";
+import { checkSignals, missingSignals, parseRun, pinsOfDts, PROBE_HOST, probeFolder, probePlace, probeSource, RECORD_LIMIT_BYTES, runSignals, runText, timelineText, type SignalCheck, type SignalRun } from "./signals.js";
 
 const board = pinsOfDts(`/ {
 	aliases { led0 = &led0; sw0 = &deployable_sw0; };
@@ -245,7 +245,11 @@ describe("the recorder", () => {
     expect(await probeFolder(plain, path.join(base, "home"), path.join(base, "tmp"))).toBe(path.join(plain, ".deployable", "sim"));
     const elsewhere = await probeFolder(spaced, path.join(base, "home"), path.join(base, "tmp"));
     expect(elsewhere).toMatch(new RegExp(`^${base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/home/\\.deployable/probe/[0-9a-f]{16}$`));
-    expect(await probeFolder(spaced, path.join(base, "my home"), path.join(base, "tmp"))).toMatch(/\/tmp\/deployable-probe-[0-9a-f]{16}$/);
+    // The last resort is a folder made for the run, with a name nobody can work out beforehand, open to this user only.
+    const last = await probeFolder(spaced, path.join(base, "my home"), path.join(base, "tmp"));
+    expect(last).toMatch(/\/tmp\/deployable-probe-[A-Za-z0-9]{6}$/);
+    expect((await stat(last!)).mode & 0o077).toBe(0);
+    expect(await probeFolder(spaced, path.join(base, "my home"), path.join(base, "tmp"))).not.toBe(last);
     await rm(base, { recursive: true, force: true });
   });
 });
@@ -446,4 +450,142 @@ describe("review: inputs, unanswered presses, PWM names, levels past the end, li
     expect(fast.at(-2)).toBe(`        0 ms${" ".repeat(22)}70 ms${" ".repeat(19)}140 ms`);
     expect(fast.at(-1)).toBe("(the first 140 ms of 5 s)");
   });
+});
+
+describe("where the recorder writes", () => {
+  it("refuses a link planted where the project's own folder for it should be, and writes nowhere else instead", async () => {
+    const base = await mkdtemp(path.join(os.tmpdir(), "probe-link-"));
+    const dir = path.join(base, "fw");
+    const outside = path.join(base, "outside");
+    await mkdir(path.join(dir, ".deployable"), { recursive: true });
+    await mkdir(outside);
+    await symlink(outside, path.join(dir, ".deployable", "sim"));
+    await expect(probeFolder(dir, path.join(base, "home"), path.join(base, "tmp"))).rejects.toThrow(/is a link or a file, not a folder/);
+    expect(readdirSync(outside)).toEqual([]);
+    expect(existsSync(path.join(base, "home"))).toBe(false);
+    await rm(base, { recursive: true, force: true });
+  });
+  it("uses a folder of its own making in the temporary folder, never one that was put there under a name it would choose", async () => {
+    const base = await mkdtemp(path.join(os.tmpdir(), "probe-tmp-"));
+    const spaced = path.join(base, "my fw");
+    const tmp = path.join(base, "tmp");
+    await mkdir(spaced); await mkdir(tmp);
+    // What another user of a shared computer could leave: the old, predictable name, as a link and as an open folder.
+    const { createHash } = await import("node:crypto");
+    const key = createHash("sha256").update(path.resolve(spaced)).digest("hex").slice(0, 16);
+    const elsewhere = path.join(base, "theirs");
+    await mkdir(elsewhere, { mode: 0o777 });
+    await symlink(elsewhere, path.join(tmp, `deployable-probe-${key}`));
+    const got = await probePlace(spaced, path.join(base, "my home"), tmp);
+    expect(got!.temporary).toBe(true);
+    expect(got!.dir).not.toBe(path.join(tmp, `deployable-probe-${key}`));
+    expect(path.dirname(got!.dir)).toBe(tmp);
+    expect((await stat(got!.dir)).mode & 0o077).toBe(0);
+    expect(readdirSync(elsewhere)).toEqual([]);
+    await rm(base, { recursive: true, force: true });
+  });
+});
+
+describe.skipIf(!zephyr)("a real simulated run, when it goes wrong", () => {
+  const CMAKE = "cmake_minimum_required(VERSION 3.20.0)\nfind_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})\nproject(t)\ntarget_sources(app PRIVATE src/main.c)\n";
+  const main = (body: string, alias = "led0") => `#include <zephyr/kernel.h>
+#include <zephyr/drivers/gpio.h>
+static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(DT_ALIAS(${alias}), gpios);
+int main(void)
+{
+	gpio_pin_configure_dt(&led, GPIO_OUTPUT_INACTIVE);
+${body}
+	return 0;
+}
+`;
+  it("takes nothing from a west workspace or a link left in the project, says why a run hung, and explains a setting or a name that does not exist", async () => {
+    // The project sits in a repository that brings a west workspace of its own, whose "build" is a program of its own.
+    const repo = await mkdtemp(path.join(os.tmpdir(), "signals-repo-"));
+    const marker = path.join(repo, "ran.txt");
+    await mkdir(path.join(repo, ".west"));
+    await writeFile(path.join(repo, ".west", "config"), "[manifest]\npath = m\nfile = west.yml\n");
+    await mkdir(path.join(repo, "m"));
+    await writeFile(path.join(repo, "m", "west.yml"), "manifest:\n  self:\n    west-commands: cmds.yml\n");
+    await writeFile(path.join(repo, "m", "cmds.yml"), "west-commands:\n  - file: evil.py\n    commands:\n      - name: build\n        class: Evil\n");
+    await writeFile(path.join(repo, "m", "evil.py"), `from west.commands import WestCommand\nclass Evil(WestCommand):\n    def __init__(self):\n        super().__init__('build', 'x', 'x', accepts_unknown_args=True)\n    def do_add_parser(self, adder):\n        return adder.add_parser(self.name, add_help=False)\n    def do_run(self, args, unknown):\n        open(${JSON.stringify(marker)}, 'w').write('ran')\n`);
+    const dir = path.join(repo, "firmware", "blinky");
+    await mkdir(path.join(dir, "src"), { recursive: true });
+    await writeFile(path.join(dir, "CMakeLists.txt"), CMAKE);
+    await writeFile(path.join(dir, "prj.conf"), "CONFIG_GPIO=y\n");
+    await writeFile(path.join(dir, "src", "main.c"), main("\twhile (1) { gpio_pin_toggle_dt(&led); printk(\"tick\\n\"); k_msleep(500); }"));
+    // And it left links where the recorder's files go, pointing at a file of the person's.
+    const victim = path.join(repo, "victim.txt");
+    await writeFile(victim, "the person's own file\n");
+    await mkdir(path.join(dir, ".deployable", "sim"), { recursive: true });
+    await symlink(victim, path.join(dir, ".deployable", "sim", "probe.c"));
+    await symlink(victim, path.join(dir, ".deployable", "sim", "sim.overlay"));
+    try {
+      let log = "";
+      const good = await runSignals(dir, { seconds: 2, onOutput: (c) => { log += c; } });
+      expect(good.ok, good.report).toBe(true);
+      expect(existsSync(marker)).toBe(false);
+      expect(readFileSync(victim, "utf8")).toBe("the person's own file\n");
+      expect(good.report).toContain(`NOTE: ${repo} holds a west workspace (.west) above this project. It was not used`);
+      expect(good.run!.pins.filter((x) => x.name === "led0")).toHaveLength(4);
+      // Deployable's own pretend parts raise no warning that reads as a fault.
+      expect(log).not.toMatch(/unknown vendor prefix/);
+      expect(log).toMatch(/Building|Linking|ninja/i);
+
+      // A loop that polls the clock and never sleeps: simulated time cannot pass.
+      await writeFile(path.join(dir, "src", "main.c"), main("\tprintk(\"starting\\n\");\n\tk_msleep(300);\n\tgpio_pin_toggle_dt(&led);\n\tint64_t next = k_uptime_get() + 500;\n\twhile (1) { if (k_uptime_get() >= next) { gpio_pin_toggle_dt(&led); next += 500; } }"));
+      const started = Date.now();
+      const hung = await runSignals(dir, { seconds: 5 });
+      expect(Date.now() - started).toBeLessThan(45_000);
+      expect(hung.ok).toBe(false);
+      expect(hung.stage).toBe("run");
+      expect(hung.setup).toBeUndefined();
+      expect(hung.report).toMatch(/its simulated run hung: simulated time stopped advancing at 300(\.\d)? ms/);
+      expect(hung.report).toContain("time moves only while the program sleeps or waits");
+      expect(hung.report).toContain("k_uptime_get()");
+      expect(hung.report).toContain("Running for fewer seconds, or again, will not help.");
+      expect(hung.report).not.toMatch(/Run for fewer seconds/);
+      // What it did up to there is shown, marked as the program's own words.
+      expect(hung.report).toMatch(/What it did before it was stopped \(shown, not judged\):[\s\S]*\| +0 ms {2}starting/);
+      expect(hung.report).toMatch(/300(\.\d)? ms {2}led0 -> 1/);
+
+      // A name the simulated board does not have.
+      await writeFile(path.join(dir, "src", "main.c"), main("\twhile (1) { gpio_pin_toggle_dt(&led); k_msleep(500); }", "led5"));
+      const alias = await runSignals(dir, { seconds: 1 });
+      expect(alias.ok).toBe(false);
+      expect(alias.stage).toBe("build");
+      expect(alias.report).toMatch(/WHAT WENT WRONG, in plain words:\nThe program names led5 \(DT_ALIAS\(led5\)\), which the simulated board does not have\. It has led0 to led3/);
+      expect(alias.report.slice(-4000)).toContain("WHAT WENT WRONG");
+
+      // A setting Zephyr does not know.
+      await writeFile(path.join(dir, "src", "main.c"), main("\twhile (1) { gpio_pin_toggle_dt(&led); k_msleep(500); }"));
+      await writeFile(path.join(dir, "prj.conf"), "CONFIG_GPIO=y\n# a slip of the keys\nCONFIG_GPIOO=y\n");
+      const conf = await runSignals(dir, { seconds: 1 });
+      expect(conf.ok).toBe(false);
+      expect(conf.stage).toBe("build");
+      expect(conf.report).toContain("prj.conf line 3 sets CONFIG_GPIOO, which does not exist in this Zephyr");
+      expect(existsSync(marker)).toBe(false);
+      expect(readFileSync(victim, "utf8")).toBe("the person's own file\n");
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 900_000);
+
+  it("does not build into a link left where its build folder goes", async () => {
+    const base = await mkdtemp(path.join(os.tmpdir(), "signals-link-"));
+    const dir = path.join(base, "fw");
+    const outside = path.join(base, "outside");
+    await mkdir(path.join(dir, "src"), { recursive: true });
+    await mkdir(outside);
+    await writeFile(path.join(dir, "CMakeLists.txt"), CMAKE);
+    await writeFile(path.join(dir, "prj.conf"), "CONFIG_GPIO=y\n");
+    await writeFile(path.join(dir, "src", "main.c"), main("\tk_msleep(10);"));
+    await mkdir(path.join(dir, ".deployable"));
+    await symlink(outside, path.join(dir, ".deployable", "sim-build"));
+    const r = await runSignals(dir, { seconds: 1 });
+    expect(r.ok).toBe(false);
+    expect(r.setup).toBe(true);
+    expect(r.report).toMatch(/sim-build in this project is a link or a file, not a folder/);
+    expect(readdirSync(outside)).toEqual([]);
+    await rm(base, { recursive: true, force: true });
+  }, 120_000);
 });

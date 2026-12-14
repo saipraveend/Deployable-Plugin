@@ -9,40 +9,103 @@
  * nothing it needs from elsewhere (fonts are optional), so it shows the same as a file in a browser and as an
  * artifact beside the chat in Claude, where an agent publishes it as it is.
  */
-import { readFile, readdir, writeFile, mkdir } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { lstat, readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { CANVAS_DIR, STEP_NAME, canvasState, readEvidenceOutput, readRequest, type Evidence, type EvidenceLevel, type Link, type RequestRecord, type RequirementStatus, type RequirementView } from "./canvas.js";
+import { STEP_NAME, canvasState, readEvidenceOutput, readRequest, type Evidence, type EvidenceLevel, type Link, type RequestRecord, type RequirementStatus, type RequirementView } from "./canvas.js";
+import { cleanDeep, cleanOutput, hasHidden, revealHidden } from "./clean.js";
 import { parseStated, refsOf, type Stated } from "./rules.js";
+import { canvasPath, canvasPathForRead, readRegular, writeWhole } from "./safefs.js";
 import { readTarget } from "./target.js";
 import type { BoardPins, CheckResult, SignalRun } from "./signals.js";
 import { lineText } from "./signals.js";
 
-const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+/**
+ * Text as it goes into the page. Much of it comes from outside (what a program printed, a build log, names in a
+ * recording, a file a repository brought with it), and the page is published for others to open: escape sequences
+ * and characters that hide or reorder text are taken out first, then it is escaped for HTML.
+ */
+const esc = (s: unknown): string => cleanOutput(String(s ?? "")).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+/** A figure as it goes into the page: a number, whatever was stored. */
+const num = (v: unknown): number => (Number.isFinite(Number(v)) ? Number(v) : 0);
 const reEsc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const WHERE: Record<EvidenceLevel, string> = { host: "on the build computer", simulated: "in a simulated run, not on hardware", traced: "in a traced run of the image, not on hardware", hardware: "on real hardware" };
-const STATUS: Record<RequirementStatus, [string, string]> = { verified: ["Passed", "ok"], failing: ["Failed", "bad"], inconclusive: ["Not decided", "todo"], stale: ["Out of date", "todo"], open: ["Not shown", "idle"] };
+const STATUS: Record<RequirementStatus, [string, string]> = { verified: ["Passed", "ok"], failing: ["Failed", "bad"], inconclusive: ["Not decided", "todo"], stale: ["Out of date", "todo"], open: ["Not shown", "idle"], "not-supported": ["Not checked", "idle"] };
 
 /**
- * Command output as the page shows it: the project's folder written as "." and the home folder as "~". A page is
- * published and may be shared, and a full path names the person's account (/Users/<name>/…).
+ * Text as the page shows it: the project's folder written as "." and the home folder as "~". A page is published
+ * and may be shared, and a full path names the person's account (/Users/<name>/…). A folder is known by more than
+ * one spelling (as given, made absolute, with its links resolved, and on Windows with either slash), and each is
+ * replaced, the longest first so the project's folder is not cut short to the home folder it is in.
  */
-export function tidyPaths(text: string, dir: string, home = os.homedir()): string {
-  let out = text;
-  for (const d of [...new Set([path.resolve(dir), dir])].filter((d) => d.length > 1)) out = out.split(d).join(".");
-  if (home && home.length > 1) out = out.split(home).join("~");
-  return out;
+function pathTidier(dir: string, home: string): (text: string) => string {
+  const real = (d: string): string => { try { return realpathSync(d); } catch { return d; } };
+  const spellings = (d: string): string[] => (d ? [d, path.resolve(d), real(d)] : []).flatMap((x) => (x.includes("\\") ? [x, x.replace(/\\/g, "/")] : [x])).map((x) => (x.length > 1 ? x.replace(/[\\/]+$/, "") : x));
+  const pairs = [...spellings(dir).map((d) => [d, "."] as const), ...spellings(home).map((d) => [d, "~"] as const)]
+    .filter(([d]) => d.length > 1)
+    .filter(([d], i, all) => all.findIndex(([x]) => x === d) === i)
+    .sort((a, b) => b[0].length - a[0].length)
+    // Not inside a longer name: /home/al is not the start of /home/alice.
+    .map(([d, to]) => [new RegExp(`${reEsc(d)}(?![A-Za-z0-9_-])`, process.platform === "win32" ? "gi" : "g"), to] as const);
+  return (text) => pairs.reduce((out, [re, to]) => out.replace(re, to), text);
 }
+export function tidyPaths(text: string, dir: string, home = os.homedir()): string {
+  return pathTidier(dir, home)(text);
+}
+
+/** A board that is itself a program on this computer (Zephyr's QEMU targets, native_sim): nothing to copy a file onto. */
+export const isEmulatedBoard = (board: string): boolean => /^(?:qemu_|native_|unit_testing)/i.test(board);
 
 export interface SavedSignals { evidence: string; run: SignalRun; board?: BoardPins; checks: CheckResult[] }
 
+const MAX_SIGNALS_BYTES = 48 * 1024 * 1024;
+/** The longest run the page plays: far above any simulated run, and long enough for a capture left on overnight. */
+const MAX_RUN_SECONDS = 1_000_000;
+const MAX_NAME = 64;
+const MAX_CHECK_TEXT = 4000;
+
+/**
+ * Whether a value read from signals.json has the shape Deployable writes, to the last field the page uses. The file
+ * can come with someone else's repository, and the page puts its figures into arithmetic and its words into HTML:
+ * a file that is off in any part is not used at all.
+ */
+function isSavedSignals(x: unknown): x is SavedSignals {
+  const obj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  const fin = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+  const time = (v: unknown): boolean => fin(v) && v >= 0;
+  const name = (v: unknown): boolean => typeof v === "string" && v.length > 0 && v.length <= MAX_NAME;
+  const list = (v: unknown, each: (e: Record<string, unknown>) => boolean): boolean => Array.isArray(v) && v.every((e) => obj(e) && each(e));
+  const maybe = (v: unknown, ok: (v: unknown) => boolean): boolean => v === undefined || ok(v);
+  if (!obj(x) || typeof x.evidence !== "string" || !/^E\d{1,9}$/.test(x.evidence)) return false;
+  const run = x.run;
+  if (!obj(run) || !fin(run.seconds) || !(run.seconds > 0) || run.seconds > MAX_RUN_SECONDS) return false;
+  const pin = (e: Record<string, unknown>) => name(e.name) && time(e.ms) && (e.level === 0 || e.level === 1) && maybe(e.waiting, (w) => typeof w === "boolean");
+  if (!list(run.pins, pin) || !list(run.inputs, pin)) return false;
+  if (!list(run.lines, (e) => typeof e.text === "string" && maybe(e.source, (s) => typeof s === "string") && maybe(e.ms, time))) return false;
+  if (!maybe(run.pwm, (v) => list(v, (e) => name(e.name) && time(e.ms) && fin(e.periodUs) && fin(e.pulseUs)))) return false;
+  if (!maybe(run.analog, (v) => list(v, (e) => name(e.name) && time(e.ms) && fin(e.mv)))) return false;
+  if (!maybe(run.names, (v) => Array.isArray(v) && v.every(name))) return false;
+  if (!list(x.checks, (e) => typeof e.text === "string" && e.text.length <= MAX_CHECK_TEXT && typeof e.pass === "boolean")) return false;
+  return maybe(x.board, (b) => obj(b) && list(b.pins, (e) => name(e.name) && maybe(e.label, (l) => typeof l === "string" && l.length <= 200)));
+}
+
+/**
+ * The last run as the page plays it. Undefined when there is none, when the file is not a regular file inside the
+ * project's own .deployable (a link is never read through), or when it is not in the shape writeSignals writes.
+ */
 export async function readSignals(dir: string): Promise<SavedSignals | undefined> {
-  try { return JSON.parse(await readFile(path.join(dir, CANVAS_DIR, "signals.json"), "utf8")) as SavedSignals; } catch { return undefined; }
+  try {
+    const at = await canvasPathForRead(dir, "signals.json");
+    const text = at ? await readRegular(at, MAX_SIGNALS_BYTES) : undefined;
+    if (text === undefined) return undefined;
+    const value: unknown = JSON.parse(text);
+    return isSavedSignals(value) ? value : undefined;
+  } catch { return undefined; }
 }
 export async function writeSignals(dir: string, s: SavedSignals): Promise<void> {
-  await mkdir(path.join(dir, CANVAS_DIR), { recursive: true });
-  await writeFile(path.join(dir, CANVAS_DIR, "signals.json"), JSON.stringify({ ...s, run: slimRun(s.run) }) + "\n");
+  await writeWhole(await canvasPath(dir, "signals.json"), JSON.stringify({ ...s, run: slimRun(s.run) }) + "\n");
 }
 
 /** A pin with more changes than this is kept for the page as its high time in each slice of the run (see slimRun). */
@@ -55,7 +118,7 @@ const KEEP_CHANGES = 20_000;
  */
 export function slimRun(run: SignalRun): SignalRun {
   const slices = BINS * 25; // at most 12,000 changes kept for a pin, fewer than KEEP_CHANGES
-  const total = Math.max(1, run.seconds * 1000);
+  const total = Math.max(1, runSeconds(run.seconds) * 1000);
   const w = total / slices;
   const slim = (events: SignalRun["pins"]): SignalRun["pins"] => {
     const byName = new Map<string, SignalRun["pins"]>();
@@ -95,6 +158,12 @@ export function slimRun(run: SignalRun): SignalRun {
   return { ...run, pins: slim(run.pins), inputs: slim(run.inputs) };
 }
 
+/**
+ * A run's length as the page reckons with it: a positive, finite number of seconds. The page divides by it and steps
+ * along it, so a length of 0, or one that is not a number, would never finish drawing.
+ */
+const runSeconds = (seconds: unknown): number => (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, 1e9) : 0.001);
+
 // ── The run, as the page plays it ───────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -116,7 +185,7 @@ function binary(events: { ms: number; level: number }[], seconds: number): Pick<
   const v0 = atStart ? atStart.level : ev[0] ? 1 - ev[0].level : 0;
   const t = ev.filter((e) => e.ms > 0).map((e) => Math.round(e.ms * 1000) / 1000);
   if (t.length <= DENSE) return { v0, t };
-  const total = Math.max(1, seconds * 1000);
+  const total = Math.max(1, runSeconds(seconds) * 1000);
   const w = total / BINS;
   const high = new Array<number>(BINS).fill(0);
   let level = v0;
@@ -135,8 +204,11 @@ function steps<T>(list: T[], max: number): T[] {
 /** The run as the page needs it: outputs, inputs, printed lines. Small enough to read before it is published. */
 export function benchData(s: SavedSignals, words: string): { s: number; x: Series[]; l: [number, string][]; untimed: number } {
   const run = s.run;
+  const seconds = runSeconds(run.seconds);
   const colour = (name: string, i: number): string => {
-    const label = s.board?.pins.find((p) => p.name === name)?.label?.toLowerCase() ?? "";
+    // A PWM output that drives an LED has no label of its own: pwm_led0 is the board's led0, lit by a timer.
+    const twin = /^pwm[-_]?(led\d+)$/i.exec(name)?.[1]?.toLowerCase();
+    const label = (s.board?.pins.find((p) => p.name === name)?.label ?? s.board?.pins.find((p) => twin !== undefined && p.name === twin)?.label ?? "").toLowerCase();
     const n = reEsc(name.toLowerCase());
     const names = Object.keys(COLOURS).join("|");
     const near = new RegExp(`\\b(${names})\\b[^.;]{0,30}\\b${n}\\b|\\b${n}\\b[^.;]{0,30}?\\b(${names})\\b`).exec(words);
@@ -145,51 +217,101 @@ export function benchData(s: SavedSignals, words: string): { s: number; x: Serie
   };
   const x: Series[] = [];
   const outs = [...new Set(run.pins.map((p) => p.name))];
-  outs.slice(0, 8).forEach((n, i) => x.push({ n, k: "led", c: colour(n, i), ...binary(run.pins.filter((p) => p.name === n), run.seconds) }));
+  outs.slice(0, 8).forEach((n, i) => x.push({ n, k: "led", c: colour(n, i), ...binary(run.pins.filter((p) => p.name === n), seconds) }));
   for (const [i, n] of [...new Set((run.pwm ?? []).map((p) => p.name))].slice(0, 4).entries()) {
     const own = (run.pwm ?? []).filter((p) => p.name === n).map((p) => [Math.round(p.ms * 10) / 10, p.periodUs ? Math.round((1000 * p.pulseUs) / p.periodUs) / 10 : 0] as [number, number]);
     x.push({ n, k: "pwm", c: colour(n, outs.length + i), p: steps(own.filter((e, j) => j === 0 || e[1] !== own[j - 1]![1]), 240) });
   }
   // A button is shown when the run pressed it; its resting level, set at the start, says nothing.
   const pressed = [...new Set(run.inputs.filter((p) => p.ms > 1).map((p) => p.name))].slice(0, 4);
-  for (const n of pressed) x.push({ n, k: "btn", ...binary(run.inputs.filter((p) => p.name === n), run.seconds) });
+  for (const n of pressed) x.push({ n, k: "btn", ...binary(run.inputs.filter((p) => p.name === n), seconds) });
   for (const n of [...new Set((run.analog ?? []).map((a) => a.name))].slice(0, 2)) x.push({ n, k: "ain", p: steps((run.analog ?? []).filter((a) => a.name === n).map((a) => [a.ms, a.mv] as [number, number]), 120) });
   const timed = run.lines.filter((l) => l.ms !== undefined);
-  return { s: run.seconds, x, l: timed.slice(0, 200).map((l) => [l.ms!, lineText(l).slice(0, 160)]), untimed: run.lines.length - timed.length };
+  return { s: seconds, x, l: timed.slice(0, 200).map((l) => [l.ms!, lineText(l).slice(0, 160)]), untimed: run.lines.length - timed.length };
 }
 
 // ── The code ────────────────────────────────────────────────────────────────────────────────────────────────────
 
-const CODE_EXT = new Set([".c", ".h", ".cpp", ".hpp", ".cc", ".conf", ".overlay", ".dts", ".dtsi", ".txt", ".ini", ".s", ".ld", ".yml", ".yaml"]);
-const CODE_NAMES = /^(CMakeLists\.txt|prj\.conf|Kconfig.*|Makefile|platformio\.ini|app\.overlay|.*\.(c|h|cpp|hpp|cc|conf|overlay|dtsi?|s|ld))$/i;
+const CODE_EXT = new Set([".c", ".h", ".cpp", ".hpp", ".cc", ".ino", ".rs", ".py", ".toml", ".conf", ".defaults", ".overlay", ".dts", ".dtsi", ".txt", ".ini", ".s", ".ld", ".yml", ".yaml"]);
+const CODE_NAMES = /^(CMakeLists\.txt|prj\.conf|Kconfig.*|Makefile|platformio\.ini|Cargo\.toml|sdkconfig\.defaults|app\.overlay|.*\.(c|h|cpp|hpp|cc|ino|rs|py|conf|overlay|dtsi?|s|ld))$/i;
+/** The file a person would open first: the program's entry, by the names the frameworks give it. */
+const MAIN_FILE = /(^|\/)(main\.(c|cpp|cc|rs|py)|code\.py|[^/]+\.ino)$/i;
 
-/** The firmware's own files, main first, within a size the page can carry. */
-async function sources(dir: string): Promise<{ rel: string; text: string }[]> {
+/** A file whose name says it holds secrets (secrets.h, credentials.conf, private_key.c) is not put on the page at all. */
+const SECRET_FILE = /secret|credential|passw|token|private|(?:^|[._-])(?:api[._-]?)?keys?(?:[._-]|$)/i;
+/** A setting's name that says its value is a password, a key or a token: any value it is given is hidden. */
+const SECRET_SURE = /(?<!BY|LOW|HIGH|BAND|ALL)PASS(?!IVE|THROUGH|ED|ES)|PWD|PSK|SECRET|TOKEN|API_?KEY|PRIVATE|CREDENTIAL/i;
+/** A name that often holds a secret and often does not (a key of a keypad): hidden when its value is written out as text or bytes. */
+const SECRET_MAYBE = /KEY(?!MAP|CODE|BOARD|PAD|S?_?(?:UP|DOWN|LEFT|RIGHT|PRESS|RELEASE))|AUTH|CERT/i;
+export const HIDDEN_VALUE = '"(hidden)"';
+
+/**
+ * A source file as the page shows it: the values of settings named like passwords, keys or tokens replaced by
+ * "(hidden)". The page is published and can be shared, and a Wi-Fi password in prj.conf is no part of what it is
+ * for. Only the page is changed: the file on disk, and what is compiled, are not. Returns how many values were hidden.
+ */
+export function hideSecrets(rel: string, source: string): { text: string; hidden: number } {
+  let hidden = 0;
+  const hide = (keep: string): string => { hidden++; return `${keep}${HIDDEN_VALUE}`; };
+  const sure = (name: string) => SECRET_SURE.test(name);
+  const maybe = (name: string) => SECRET_MAYBE.test(name);
+  const settings = /\.(conf|ini|defaults|toml)$/i.test(rel);
+  const literal = (v: string) => /^["'<{]|^[+-]?\d/.test(v);
+  const written = (v: string) => /^["'{]|^0x[0-9a-f]{8,}/i.test(v);
+  let text = source
+    // Bytes written out in braces, over as many lines as they take: uint8_t aes_key[16] = { 0x01, … };
+    .replace(/((?<![\w-])([A-Za-z_]\w*)\s*\[[^\]\n]*\]\s*=\s*)\{[^}]*\}/g, (all: string, keep: string, name: string) => (sure(name) || maybe(name) ? hide(keep) : all))
+    // #define NAME value, with the lines a value is carried over.
+    .replace(/^([ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+)((?:[^\n]*\\\n)*[^\n]+)$/gm, (all: string, keep: string, name: string, value: string) => (sure(name) || (maybe(name) && written(value)) ? hide(keep) : all))
+    // name = value. In a settings file any value of such a name; in code only one written out, so `token = next(p)` stays.
+    .replace(/((?<![\w-])([A-Za-z_][\w-]*)(?:\s*\[[^\]\n]*\])?\s*(?<![=!<>+\-*/|&^%])=(?!=)\s*)("(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|<[^>\n]*>|[^\s;,)]+)/g, (all: string, keep: string, name: string, value: string) => {
+      if (value === HIDDEN_VALUE || (/^CONFIG_/.test(name) && /^[ynm]$/.test(value))) return all;
+      if (sure(name) ? settings || literal(value) : maybe(name) && /^["']/.test(value)) return hide(keep);
+      return all;
+    });
+  if (/\.ya?ml$/i.test(rel)) text = text.replace(/^(\s*(?:-\s+)?["']?([A-Za-z_][\w-]*)["']?\s*:[ \t]+)(\S.*)$/gm, (all: string, keep: string, name: string, value: string) => (sure(name) || (maybe(name) && (/^["']/.test(value) || value.length >= 16)) ? hide(keep) : all));
+  return { text, hidden };
+}
+
+interface SourceFile { rel: string; text: string; hidden: number; marked: boolean }
+
+/**
+ * The firmware's own files, main first, within a size the page can carry. Only regular files inside the project are
+ * read: a link is never read through, so a file from outside the project cannot be copied into a page that is then
+ * published. `leftOut` counts the files not shown because their names say they hold secrets.
+ */
+async function sources(dir: string): Promise<{ files: SourceFile[]; leftOut: number }> {
   const found: string[] = [];
+  let leftOut = 0;
   const walk = async (rel: string, depth: number) => {
     let items;
     try { items = await readdir(path.join(dir, rel), { withFileTypes: true }); } catch { return; }
     for (const it of items.sort((a, b) => a.name.localeCompare(b.name))) {
       const r = rel ? `${rel}/${it.name}` : it.name;
-      if (it.isDirectory() && depth < 3 && !it.name.startsWith(".") && !/^(build|out|dist|node_modules|twister-out)$/.test(it.name)) await walk(r, depth + 1);
-      else if (it.isFile() && CODE_NAMES.test(it.name) && CODE_EXT.has(path.extname(it.name).toLowerCase())) found.push(r);
+      // A folder or file that is a link reads as neither here, so the walk never leaves the project.
+      if (it.isDirectory() && depth < 3 && !it.name.startsWith(".") && !/^(build|out|dist|target|node_modules|twister-out)$/.test(it.name)) await walk(r, depth + 1);
+      else if (it.isFile() && CODE_NAMES.test(it.name) && CODE_EXT.has(path.extname(it.name).toLowerCase())) {
+        if (SECRET_FILE.test(it.name)) leftOut++;
+        else found.push(r);
+      }
     }
   };
   await walk("", 0);
-  const rank = (r: string) => (/(^|\/)main\.(c|cpp|cc)$/.test(r) ? 0 : /^src\//.test(r) ? 1 : /^include\//.test(r) ? 2 : r === "prj.conf" ? 3 : r === "CMakeLists.txt" ? 4 : 5);
-  const out: { rel: string; text: string }[] = [];
+  const rank = (r: string) => (MAIN_FILE.test(r) ? 0 : /^src\//.test(r) ? 1 : /^include\//.test(r) ? 2 : r === "prj.conf" ? 3 : r === "CMakeLists.txt" ? 4 : 5);
+  const files: SourceFile[] = [];
   let budget = 30_000;
   for (const rel of found.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b)).slice(0, 10)) {
     if (budget <= 0) break;
-    let text: string;
-    try { text = await readFile(path.join(dir, rel), "utf8"); } catch { continue; }
-    if (text.includes("\0")) continue;
+    const raw = await readRegular(path.join(dir, rel), 2 * 1024 * 1024).catch(() => undefined);
+    if (raw === undefined || raw.includes("\0")) continue;
     const cap = Math.min(12_000, budget);
-    const shown = text.length > cap ? `${text.slice(0, cap)}\n… (the file goes on)` : text;
-    budget -= shown.length;
-    out.push({ rel, text: shown.replace(/\s+$/, "") });
+    const cut = raw.length > cap ? `${raw.slice(0, cap)}\n… (the file goes on)` : raw;
+    const { text, hidden } = hideSecrets(rel, cut);
+    budget -= text.length;
+    // Characters that hide or reorder text are shown as what they are, so the code read here is the code compiled.
+    files.push({ rel, text: revealHidden(text).replace(/\s+$/, ""), hidden, marked: hasHidden(cut) });
   }
-  return out;
+  return { files, leftOut };
 }
 
 // ── Reading the record for a person ─────────────────────────────────────────────────────────────────────────────
@@ -221,69 +343,165 @@ function checkItems(link: Link | undefined): { text: string; pass: boolean | und
   return items;
 }
 
+/** What an emulator is called on the page. */
+const ENGINE_NAME: Record<string, string> = { qemu: "QEMU", renode: "Renode" };
+/** The emulator of a run that was not on Zephyr's pretend pins ("QEMU (olimex-stm32-h405)"), or undefined for one that was. */
+function emulatorOf(ev: Evidence | undefined): string | undefined {
+  const engine = ev?.kind === "simulate" && typeof ev.detail.engine === "string" ? ev.detail.engine : "";
+  if (!engine || engine === "native_sim") return undefined;
+  const machine = typeof ev!.detail.machine === "string" && ev!.detail.machine ? ` (${ev!.detail.machine})` : "";
+  return `${ENGINE_NAME[engine] ?? engine}${machine}`;
+}
+
+/** What kind of run a record is, in the words the page uses for it. A run of the program on an emulated chip is not called pretend pins. */
+function runWords(ev: Evidence): string {
+  const emulator = emulatorOf(ev);
+  if (emulator) return `an emulated run of the program on ${emulator}, not on hardware`;
+  if (ev.kind === "simulate" && ev.level === "simulated") return "a simulated run on pretend pins, not on hardware";
+  const step = STEP_NAME[ev.kind];
+  return `${/^[aeiou]/i.test(step) ? "an" : "a"} ${step} ${WHERE[ev.level]}`;
+}
+
 function howShown(r: RequirementView, last: Link | undefined, ev: Evidence | undefined): string {
   if (!last || !ev) return r.method === "manual" ? "Only you can check this, at the board. Tell Claude what you see." : "No run has shown this yet.";
   if (last.by === "user") return `You checked this at the board: ${last.verdict === "pass" ? "it works" : last.verdict === "fail" ? "it does not work" : "it could not be told"}${last.note ? ` (“${last.note}”)` : ""}.`;
   const by = last.by === "check" ? "Decided by a rule from the run's own figures" : "Decided by the agent's judgement, not by a rule";
-  const step = STEP_NAME[ev.kind];
-  const what = ev.kind === "simulate" && ev.level === "simulated" ? "a simulated run on pretend pins, not on hardware" : `${/^[aeiou]/i.test(step) ? "an" : "a"} ${step} ${WHERE[ev.level]}`;
-  return `Shown by ${ev.id}, ${what}. ${by}.${r.status === "stale" ? " The code has changed since, so it needs running again." : ""}`;
+  return `Shown by ${ev.id}, ${runWords(ev)}. ${by}.${r.status === "stale" ? " The code has changed since, so it needs running again." : ""}`;
 }
+
+/** How a framework other than Zephyr is written on the page. */
+const FRAMEWORK_NAME: Record<string, string> = { arduino: "Arduino", espidf: "ESP-IDF", platformio: "PlatformIO", stm32cube: "STM32Cube HAL", freertos: "FreeRTOS", mbed: "Mbed", rust: "Rust", micropython: "MicroPython", circuitpython: "CircuitPython", picosdk: "Pico SDK", baremetal: "bare metal", linux: "Linux" };
+
+/**
+ * What the page is told that is not in the project's record. `boardBuildBlocked`: why a build for the planned board
+ * is not possible on this computer (no compiler for its chip), in a sentence; nothing is recorded for a build that
+ * was never run, so the caller says it.
+ */
+export interface PageFacts { boardBuildBlocked?: string }
 
 // ── The page ────────────────────────────────────────────────────────────────────────────────────────────────────
 
-export async function writeResultPage(dir: string, projectName: string, checked: boolean): Promise<{ path: string; summary: string; title: string; bytes: number }> {
-  const [state, request, saved, target, files] = await Promise.all([canvasState(dir), readRequest(dir), readSignals(dir), readTarget(dir), sources(dir)]);
-  const ledger = new Map(state.evidence.map((e) => [e.id, e]));
-  const reqs = state.requirements;
+/** Whether the build left a file a person can put on a board (not only the .elf an emulator or a debugger takes). */
+async function hasFirmware(dir: string): Promise<boolean> {
+  for (const ext of ["uf2", "hex", "bin"]) if ((await lstat(path.join(dir, "build", "zephyr", `zephyr.${ext}`)).catch(() => undefined))?.isFile()) return true;
+  return false;
+}
+
+/** The last lines of a step's output, as a console on the page shows them. */
+const lastLines = (text: string, n: number): string => text.trim().split("\n").filter((l) => l.trim() && l.length < 300).slice(-n).join("\n");
+
+export async function writeResultPage(dir: string, projectName: string, checked: boolean, facts: PageFacts = {}): Promise<{ path: string; summary: string; title: string; bytes: number }> {
+  const [state, request, savedFile, target, code] = await Promise.all([canvasState(dir), readRequest(dir), readSignals(dir), readTarget(dir), sources(dir)]);
+  const files = code.files;
+  const tidy = pathTidier(dir, os.homedir());
+  /** Any text of the record, as it goes into the page: paths shortened, hidden characters out, escaped. */
+  const show = (text: unknown): string => esc(tidy(String(text ?? "")));
+  // One name for the project however the caller spelled it ("fw/blinky", "fw-blinky"): its folder's own name.
+  const name = path.basename(path.resolve(dir)) || projectName;
+  // Only what was recorded on this computer decides anything on the page. The rest is listed in the log, marked.
+  const here = state.evidence.filter((e) => !e.foreign);
+  const apart = state.notCounted ? num(state.notCounted.evidence) + num(state.notCounted.results) : state.evidence.length - here.length;
+  const ledger = new Map(here.map((e) => [e.id, e]));
+  // A requirement Deployable cannot check is shown in a group of its own and is in none of the counts.
+  const outOfReach = (r: RequirementView) => String(r.method) === "unsupported" || String(r.status) === "not-supported";
+  const notChecked = state.requirements.filter(outOfReach);
+  const reqs = state.requirements.filter((r) => !outOfReach(r));
   const total = reqs.length;
-  const { verified: passed, failing: failed, stale, open, inconclusive } = state.counts;
+  const count = (st: RequirementStatus) => reqs.filter((r) => r.status === st).length;
+  const [passed, failed, stale, open, inconclusive] = [count("verified"), count("failing"), count("stale"), count("open"), count("inconclusive")];
   const lastOf = (r: RequirementView) => r.decided ?? r.links.at(-1);
   const seen = reqs.filter((r) => r.status === "verified" && lastOf(r)?.by === "user").length;
   const recorded = reqs.filter((r) => r.status === "verified" && r.level === "hardware" && lastOf(r)?.by !== "user").length;
   const onHardware = reqs.filter((r) => r.status === "verified" && r.level === "hardware").length;
   // A quote inside the quoted words is often written escaped (\"pressed\"): the person wrote it plain.
   const stated = (request ? parseStated(request.stated.map((x) => (/^STATED\s*:/i.test(x) ? x : `STATED: ${x}`)).join("\n")) : []).map((x) => ({ ...x, quote: x.quote.replace(/\\(["'])/g, "$1") }));
-  const run = saved ? ledger.get(saved.evidence) : undefined;
-  const mainFile = files.find((f) => /(^|\/)main\.(c|cpp|cc)$/.test(f.rel));
+  // The saved run is played only when this computer's ledger holds the run it says it is: a signals file alone,
+  // such as one that came with a repository, draws nothing.
+  const savedRun = savedFile ? ledger.get(savedFile.evidence) : undefined;
+  const run = savedRun && (savedRun.kind === "simulate" || savedRun.kind === "measure") ? savedRun : undefined;
+  const saved = run ? savedFile : undefined;
+  const secs = saved ? num(saved.run.seconds) : 0;
+  const mainFile = files.find((f) => MAIN_FILE.test(f.rel));
   const manualOpen = reqs.filter((r) => r.method === "manual" && r.status !== "verified" && r.status !== "failing");
+  // Another framework than Zephyr: nothing is simulated, so there is no pretend-pins stage and no pretend bench.
+  const framework = target.framework && target.framework !== "zephyr" ? (FRAMEWORK_NAME[target.framework] ?? target.framework) : undefined;
+  // A program run on an emulated chip (QEMU, Renode) prints, and that is all that is read from it: no pin is seen.
+  const lastSim = here.findLast((e) => e.kind === "simulate");
+  const emuRun = !saved && emulatorOf(lastSim) ? lastSim : undefined;
+  const emulator = emulatorOf(emuRun);
 
   // ── The stages. The last two belong to a real board: shown once one is named or built for. ──
-  const boardBuilds = state.evidence.filter((e) => e.kind === "build" && typeof e.detail.board === "string" && !/^native_/.test(String(e.detail.board)));
+  const boardBuilds = here.filter((e) => e.kind === "build" && typeof e.detail.board === "string" && !/^native_/.test(String(e.detail.board)));
   const boardBuild = boardBuilds.at(-1);
   const boardName = boardBuild ? String(boardBuild.detail.board) : target.board;
-  const buildFresh = boardBuild?.ok && boardBuild.fingerprint === state.fingerprint;
-  type Stage = { name: string; state: "done" | "now" | "bad" | "wait"; note: string };
+  const emulatedBoard = boardName ? isEmulatedBoard(boardName) : false;
+  const buildFresh = Boolean(boardBuild?.ok && boardBuild.fingerprint === state.fingerprint);
+  const firmware = buildFresh && !emulatedBoard ? await hasFirmware(dir) : false;
+  // Why the board's build cannot be made on this computer, in one sentence, when the caller knows of a reason.
+  const blocked = !buildFresh && boardName && boardName === target.board && facts.boardBuildBlocked ? (tidy(cleanOutput(facts.boardBuildBlocked)).trim().split(/(?<=[.!?])\s+/)[0] ?? "").slice(0, 300) : "";
+  const unsupportedBoard = (target as { unsupportedBoard?: unknown }).unsupportedBoard;
+  type Stage = { name: string; state: "done" | "now" | "bad" | "wait" | "na"; note: string };
   const stages: Stage[] = [
     { name: "Request", state: request ? "done" : "now", note: request ? (request.answers.length ? `with ${plural(request.answers.length, "answer")}` : "in your words") : "not recorded" },
     { name: "Requirements", state: !total ? (request ? "now" : "wait") : checked ? "done" : "now", note: !total ? "none yet" : checked ? `${total}, held to your words` : `${total}, not yet checked` },
     { name: "Code", state: mainFile ? "done" : total && checked ? "now" : "wait", note: mainFile ? `${plural(mainFile.text.split("\n").length, "line")} in ${mainFile.rel}` : "not written" },
-    { name: "Run", state: saved ? (failed ? "bad" : stale && !passed ? "now" : "done") : mainFile ? "now" : "wait", note: saved ? (failed ? `${failed} failing` : run?.level === "hardware" ? "recorded on the board" : `${saved.run.seconds} s on pretend pins`) : "not run" },
   ];
-  if (boardName) {
-    stages.push({ name: "Board build", state: !boardBuild ? "wait" : !boardBuild.ok ? "bad" : buildFresh ? "done" : "now", note: !boardBuild ? `${boardName}, after the run` : !boardBuild.ok ? `${boardName}: failed` : buildFresh ? `${boardName}, file ready` : `${boardName}, out of date` });
-    stages.push({ name: "On your board", state: onHardware ? "done" : buildFresh ? "now" : "wait", note: recorded ? `${recorded} shown by a recording` : seen ? `${seen} seen by you` : buildFresh ? "copy the file on, then say what you see" : "after the build" });
+  // The last attempt at a simulated run, where it decided nothing (its build failed, or it did not finish): said as
+  // that, whatever an earlier run of other code showed.
+  const stopped = !framework && lastSim && !lastSim.ok && !emulatorOf(lastSim) ? lastSim : undefined;
+  if (stopped) stages.push({ name: "Run", state: stopped.fingerprint !== state.fingerprint ? "now" : "bad", note: stopped.fingerprint !== state.fingerprint ? "did not finish; the code has changed since" : stopped.detail.stage === "build" ? "the build failed" : "did not finish" });
+  else if (saved) stages.push({ name: "Run", state: failed ? "bad" : stale && !passed ? "now" : "done", note: failed ? `${failed} failing` : run?.level === "hardware" ? "recorded on the board" : run?.kind === "measure" ? `${secs} s from a recording` : `${secs} s on pretend pins` });
+  else if (emuRun) stages.push({ name: "Run", state: !emuRun.ok || failed ? "bad" : emuRun.fingerprint !== state.fingerprint ? "now" : "done", note: !emuRun.ok ? `the run on ${emulator} failed` : failed ? `${failed} failing` : `emulated on ${emulator}${emuRun.fingerprint !== state.fingerprint ? ", out of date" : ""}` });
+  // A run in the ledger whose signals are not there to play (the file is gone, or is not one Deployable wrote) is still a run.
+  else if (!framework && lastSim) stages.push({ name: "Run", state: failed ? "bad" : lastSim.fingerprint !== state.fingerprint ? "now" : "done", note: failed ? `${failed} failing` : lastSim.fingerprint !== state.fingerprint ? "on pretend pins, out of date" : "on pretend pins" });
+  else if (!framework) stages.push({ name: "Run", state: mainFile ? "now" : "wait", note: "not run" });
+  if (framework) {
+    const build = here.findLast((e) => e.kind === "build");
+    const fresh = Boolean(build?.ok && build.fingerprint === state.fingerprint);
+    const read = here.findLast((e) => e.kind === "serial");
+    const programmed = here.findLast((e) => e.kind === "flash" && e.ok);
+    stages.push({ name: "Build", state: !build ? (mainFile ? "now" : "wait") : !build.ok ? "bad" : fresh ? "done" : "now", note: !build ? "not built yet" : !build.ok ? "failed" : fresh ? `built${typeof build.detail.system === "string" ? ` with ${build.detail.system}` : ""}` : "out of date" });
+    stages.push({ name: "On your board", state: onHardware ? "done" : fresh || programmed || read ? "now" : "wait", note: recorded ? `${recorded} shown by what the board did` : seen ? `${seen} seen by you` : read ? "its serial output was read" : programmed ? "programmed: say what you see" : "after the build" });
+  } else if (boardName) {
+    stages.push(blocked
+      ? { name: "Board build", state: "na", note: `${boardName}: not possible on this computer yet` }
+      : { name: "Board build", state: !boardBuild ? "wait" : !boardBuild.ok ? "bad" : buildFresh ? "done" : "now", note: !boardBuild ? `${boardName}, after the run` : !boardBuild.ok ? `${boardName}: failed` : !buildFresh ? `${boardName}, out of date` : emulatedBoard ? `${boardName}, an emulated board` : firmware ? `${boardName}, file ready` : `${boardName}, built` });
+    // An emulated board is a program on this computer: there is no board to carry a file to.
+    if (!emulatedBoard) stages.push({ name: "On your board", state: onHardware ? "done" : buildFresh ? "now" : "wait", note: recorded ? `${recorded} shown by a recording` : seen ? `${seen} seen by you` : firmware ? "copy the file on, then say what you see" : buildFresh ? "program it, then say what you see" : blocked ? "after a build on a computer that can make it" : "after the build" });
   }
 
-  const ran = Boolean(saved) || reqs.some((r) => r.links.length);
+  const ran = Boolean(saved) || Boolean(emuRun) || reqs.some((r) => r.links.length);
+  const asked = (n: number) => plural(n, notChecked.length ? "checkable requirement" : "requirement");
   const headline = !request ? "Waiting for a request"
     : !total ? "Request recorded"
-    : !ran ? (checked ? `${plural(total, "requirement")} ready for your approval` : `${plural(total, "requirement")} not yet checked against your request`)
-    : failed ? `${failed} of ${plural(total, "requirement")} failing`
-    : `${passed} of ${plural(total, "requirement")} passed`;
-  const where = !ran ? (request ? "Nothing has been run yet." : "")
-    : onHardware ? `${onHardware} shown on real hardware (${[recorded ? `${recorded} by a recording` : "", seen ? `${seen} seen by you` : ""].filter(Boolean).join(", ")}); the rest in a simulated run.`
-    : "Shown in a simulated run on pretend pins, not on real hardware.";
-  const extra = [stale ? `${stale} out of date: the code changed after ${stale === 1 ? "it was" : "they were"} shown.` : "", open + inconclusive && ran ? `${open + inconclusive} not shown yet.` : ""].filter(Boolean).join(" ");
+    : !ran ? (checked ? `${asked(total)} ready for your approval` : `${asked(total)} not yet checked against your request`)
+    : failed ? `${failed} of ${asked(total)} failing`
+    : `${passed} of ${asked(total)} passed`;
+  // Where the results come from, said as what it was: pretend pins, an emulated chip, or neither.
+  const offBoard = reqs.filter((r) => r.status === "verified" || r.status === "failing").map((r) => lastOf(r)).filter((l): l is Link => Boolean(l) && l!.by !== "user").map((l) => ledger.get(l.evidence)).filter((e): e is Evidence => Boolean(e) && e!.level !== "hardware");
+  const emulators = [...new Set(offBoard.map(emulatorOf))];
+  const off = offBoard.length
+    ? emulators.every((x): x is string => Boolean(x)) ? `in an emulated run on ${emulators.join(" and ")}` : offBoard.every((e) => e.kind === "simulate" || e.kind === "measure") ? "in a simulated run on pretend pins" : "in runs that are not on hardware"
+    : emulator ? `in an emulated run on ${emulator}` : saved && run?.level !== "hardware" ? "in a simulated run on pretend pins" : "";
+  const where = stopped && !passed && !failed ? `${stopped.detail.stage === "build" ? "The code did not build for the simulated run" : "The simulated run did not finish"}, so nothing is decided yet (${stopped.id}: ${tidy(cleanOutput(stopped.summary))}).`
+    : !ran ? (request ? "Nothing has been run yet." : "")
+    : onHardware ? `${onHardware} shown on real hardware (${[recorded ? `${recorded} read from the board` : "", seen ? `${seen} seen by you` : ""].filter(Boolean).join(", ")})${passed > onHardware && off ? `; the rest ${off}` : ""}.`
+    : off ? `Shown ${off}, not on real hardware.`
+    : "Nothing has been shown on real hardware yet.";
+  const extra = [stale ? `${stale} out of date: the code changed after ${stale === 1 ? "it was" : "they were"} shown.` : "", open + inconclusive && ran ? `${open + inconclusive} not shown yet.` : "", notChecked.length ? `${notChecked.length} not checked by Deployable.` : ""].filter(Boolean).join(" ");
   const next = !request ? "" : !total || !checked ? "Claude is drawing up the requirements from your request."
     : !mainFile && !ran ? "Read the requirements below and tell Claude whether they say what you want. The code comes next."
-    : !ran ? "Claude is writing the code and will run it next."
+    : stopped && !passed && !failed ? (stopped.fingerprint === state.fingerprint ? "Claude is fixing what stopped the run. This page updates after the next one." : "The code changed after the last attempt, so it needs running again.")
+    : !ran ? (framework ? `Claude is writing the code in ${framework}. Nothing is decided until it has run on your board.` : "Claude is writing the code and will run it next.")
     : failed ? "Claude is fixing what failed. This page updates after the next run."
     : stale ? "The code changed after the last run, so it needs running again."
+    : blocked ? `${blocked} Nothing in the code needs changing for it.`
+    // With no board named there is no firmware to try: the person is told what it takes, not sent to a board.
+    : manualOpen.length && !boardName && !framework ? `${manualOpen.map((r) => r.id).join(", ")} can only be checked on a real board. Tell Claude which board you have to get a firmware file for it, then check ${manualOpen.length === 1 ? "it" : "them"} there.`
     : manualOpen.length ? `Check ${manualOpen.map((r) => r.id).join(", ")} at the board yourself, and tell Claude what you see.`
     : boardBuild && !boardBuild.ok ? `The build for ${boardName} failed; Claude is looking at why.`
-    : buildFresh && !onHardware ? `Copy the firmware file onto ${boardName}, then tell Claude what you see.`
-    : !boardName && passed === total ? "Everything asked for was shown in simulation. Name your board to get a firmware file for it."
+    : buildFresh && !emulatedBoard && !onHardware ? (firmware ? `Copy the firmware file onto ${boardName}, then tell Claude what you see.` : `Program ${boardName} with this build, then tell Claude what you see.`)
+    : !framework && !emuRun && !boardName && total > 0 && passed === total ? "Everything asked for was shown in simulation. Name your board to get a firmware file for it."
     : "";
   const summary = `${passed} of ${total} requirements passed${total ? `; ${onHardware} shown on real hardware` : ""}.`;
 
@@ -291,59 +509,107 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   const card = (r: RequirementView) => {
     const last = lastOf(r);
     const ev = last ? ledger.get(last.evidence) : undefined;
-    const [word, cls] = STATUS[r.status];
-    const items = checkItems(last).map((c) => `<li class="${c.pass === true ? "ok" : c.pass === false ? "bad" : ""}">${esc(c.text)}</li>`).join("");
+    const [word, cls] = STATUS[r.status] ?? ["Not checked", "idle"];
+    const items = checkItems(last).map((c) => `<li class="${c.pass === true ? "ok" : c.pass === false ? "bad" : ""}">${show(c.text)}</li>`).join("");
     const src = sourceText(r.from, request, stated);
-    return `<article class="req ${cls}"><header><span class="id">${esc(r.id)}</span><h3>${esc(r.title)}</h3><span class="pill ${cls}">${word}</span></header><p>${esc(r.statement)}</p>${src ? `<p class="from">From ${esc(src)}</p>` : `<p class="from none">No words of the request were given as its source.</p>`}${items ? `<ul class="checks">${items}</ul>` : ""}<p class="how">${esc(howShown(r, last, ev))}</p></article>`;
+    const elsewhere = r.notCounted?.length ? `<p class="how">${plural(r.notCounted.length, "earlier result")} of this ${r.notCounted.length === 1 ? "was" : "were"} not made on this computer and ${r.notCounted.length === 1 ? "is" : "are"} not counted.</p>` : "";
+    return `<article class="req ${cls}"><header><span class="id">${esc(r.id)}</span><h3>${show(r.title)}</h3><span class="pill ${cls}">${word}</span></header><p>${show(r.statement)}</p>${src ? `<p class="from">From ${show(src)}</p>` : `<p class="from none">No words of the request were given as its source.</p>`}${items ? `<ul class="checks">${items}</ul>` : ""}<p class="how">${show(howShown(r, last, ev))}</p>${elsewhere}</article>`;
   };
-  const asked = request ? `<blockquote>${esc(request.request)}</blockquote>${request.answers.length ? `<dl class="answers">${request.answers.map((a, i) => `<div><dt>A${i + 1}. ${esc(a.question)}</dt><dd>${esc(a.answer)}</dd></div>`).join("")}</dl>` : ""}` : `<p class="quiet">No request has been recorded.</p>`;
+  // Not checked by Deployable: each with why, and whether a rule or Claude set it apart. The person's own word at the board still shows.
+  const apartCard = (r: RequirementView) => {
+    const x = r as RequirementView & { why?: unknown; by?: unknown };
+    const last = lastOf(r);
+    const why = typeof x.why === "string" && x.why ? x.why : "Deployable has no way to run or measure this";
+    const said = last?.by === "user" ? ` You said at the board: ${last.verdict === "pass" ? "it works" : last.verdict === "fail" ? "it does not work" : "it could not be told"}${last.note ? ` (“${last.note}”)` : ""}.` : "";
+    return `<article class="req"><header><span class="id">${esc(r.id)}</span><h3>${show(r.title)}</h3><span class="pill">Not checked</span></header><p>${show(r.statement)}</p><p class="how">${show(`${x.by === "agent" ? "Claude marked it" : "By rule"}: ${why}.${said}`)}</p></article>`;
+  };
+  const askedView = request ? `<blockquote>${show(request.request)}</blockquote>${request.answers.length ? `<dl class="answers">${request.answers.map((a, i) => `<div><dt>A${i + 1}. ${show(a.question)}</dt><dd>${show(a.answer)}</dd></div>`).join("")}</dl>` : ""}` : `<p class="quiet">No request has been recorded.</p>`;
   const contexts = stated.filter((s) => s.context);
   // What the image built for the board really wrote to the chip, from the latest register trace: on the page beside
-  // the requirements, marked when the code has changed since, and never presented as a run on the board.
-  const trace = [...state.evidence].reverse().find((e) => e.kind === "trace" && e.ok);
+  // the requirements, marked when the code has changed since, and never presented as a run on the board. A trace
+  // that was asked for and could not be made is said here too, with why, not left to the log alone.
+  const trace = here.findLast((e) => e.kind === "trace");
   const account = trace ? ((await readEvidenceOutput(dir, trace.id)) ?? "").trim() : "";
   const chipLines = account.split("\n").map((l) => l.trim()).filter(Boolean);
   const chipHead = /^ON THE CHIP \((.*)\):?$/.exec(chipLines[0] ?? "");
-  const chipView = trace && chipLines.length ? `<h2>On the chip</h2><div class="onchip${trace.fingerprint !== state.fingerprint ? " old" : ""}"><p class="quiet">${esc(((h) => h.charAt(0).toUpperCase() + h.slice(1))(chipHead ? chipHead[1]! : "a register trace of the image built for the board, on a bare processor core; not a run on the board"))} (${esc(trace.id)}).${trace.fingerprint !== state.fingerprint ? " <em>The code has changed since this trace.</em>" : ""}</p><ul>${chipLines.slice(chipHead ? 1 : 0, 14).map((l) => `<li>${esc(l)}</li>`).join("")}</ul></div>` : "";
-  const reqView = `<h2>What you asked</h2>${asked}${contexts.length ? `<p class="quiet">Set aside as context, with nothing to build: ${contexts.map((s) => `“${esc(s.quote)}”`).join(", ")}${/[.!?]$/.test(contexts[contexts.length - 1]!.quote.trim()) ? "" : "."}</p>` : ""}<h2>Requirements</h2>${total && !checked ? `<p class="warn">Not yet checked against your request.</p>` : ""}${total ? `<div class="cards">${reqs.map(card).join("")}</div>` : `<p class="quiet">No requirements yet.</p>`}${chipView}`;
+  const traceOld = trace ? trace.fingerprint !== state.fingerprint : false;
+  const notTraced = trace && !trace.ok ? (chipLines.map((l) => /^Not traced: (.*)$/.exec(l)?.[1]).find(Boolean) ?? /not traced \((.*)\)\s*$/.exec(trace.summary)?.[1] ?? "no reason was recorded").replace(/\.$/, "").slice(0, 400) : "";
+  const chipView = !trace ? ""
+    : !trace.ok ? `<h2>On the chip</h2><div class="onchip${traceOld ? " old" : ""}"><p class="quiet">The image built for the board was not traced (${esc(trace.id)}): ${show(notTraced)}.</p></div>`
+    : chipLines.length ? `<h2>On the chip</h2><div class="onchip${traceOld ? " old" : ""}"><p class="quiet">${show(((h) => h.charAt(0).toUpperCase() + h.slice(1))(chipHead ? chipHead[1]! : "a register trace of the image built for the board, on a bare processor core; not a run on the board"))} (${esc(trace.id)}).${traceOld ? " <em>The code has changed since this trace.</em>" : ""}</p><ul>${chipLines.slice(chipHead ? 1 : 0, 14).map((l) => `<li>${show(l)}</li>`).join("")}</ul></div>`
+    : "";
+  const notCheckedView = notChecked.length ? `<h2>Not checked by Deployable</h2><p class="quiet">Deployable cannot run or measure these, so it gives no result for them.</p><div class="cards">${notChecked.map(apartCard).join("")}</div>` : "";
+  const reqView = `<h2>What you asked</h2>${askedView}${contexts.length ? `<p class="quiet">Set aside as context, with nothing to build: ${contexts.map((s) => `“${show(s.quote)}”`).join(", ")}${/[.!?]$/.test(contexts[contexts.length - 1]!.quote.trim()) ? "" : "."}</p>` : ""}<h2>Requirements</h2>${total && !checked ? `<p class="warn">Not yet checked against your request.</p>` : ""}${total ? `<div class="cards">${reqs.map(card).join("")}</div>` : `<p class="quiet">No requirements yet.</p>`}${notCheckedView}${chipView}`;
 
   // ── The bench ──
   const words = `${request?.request ?? ""} ${reqs.map((r) => `${r.title} ${r.statement}`).join(" ")}`.toLowerCase();
-  const data = saved ? benchData(saved, words) : undefined;
-  // Before any run, the board shows the parts the requirements speak of, unlit, so the person sees what is coming.
-  const named = [...new Set([...words.matchAll(/\b(led[0-3]|sw[01]|ain[01]|pwm_led[0-3])\b/g)].map((m) => m[1]!))];
-  const idle: Series[] = (named.length || !total ? named : ["led0"]).map((n, i) => ({ n, k: /^sw/.test(n) ? "btn" : /^ain/.test(n) ? "ain" : /^pwm/.test(n) ? "pwm" : "led", c: Object.values(COLOURS)[i % 4] }));
-  const shown = data?.x ?? idle;
-  const part = (x: Series) => `<div class="part ${x.k}" data-n="${esc(x.n)}"${x.c ? ` style="--c:${x.c}"` : ""}><i></i><small>${esc(x.n)}</small><b class="v"></b></div>`;
-  const ins = shown.filter((x) => x.k === "btn" || x.k === "ain").map((x) => `<div class="lane">${part(x)}<span class="tr" data-n="${esc(x.n)}"></span></div>`).join("");
-  const outs = shown.filter((x) => x.k === "led" || x.k === "pwm").map((x) => `<div class="lane"><span class="tr" data-n="${esc(x.n)}"></span>${part(x)}</div>`).join("");
-  const chip = boardBuild?.ok ? boardName! : "your program";
-  const results = saved?.checks.length ? `<ul class="checks measured">${saved.checks.map((c) => `<li class="${c.pass ? "ok" : "bad"}">${esc(c.text.replace(/^(PASS|FAIL) /, ""))}</li>`).join("")}</ul>` : "";
-  const runNote = run?.kind === "measure" ? esc(run.summary) : saved ? `${saved.run.seconds} s of simulated time on Zephyr's native_sim board. Times are exact to 0.1 ms; nothing electrical is modelled.` : "";
-  const bench = `<section class="band pcbband" aria-label="The bench"><div class="bench${data ? "" : " idle"}">
-<div class="board"><span class="silk">${esc(run?.level === "hardware" ? "recorded on the real board" : "native_sim · pretend pins")}</span>
-<div class="pcb${ins ? "" : " noin"}">${ins ? `<div class="col">${ins}</div>` : ""}<div class="mcu"><div class="chip"><b>${esc(chip)}</b><small>${data ? "simulated" : "waiting for a run"}</small></div></div>${outs ? `<div class="col">${outs}</div>` : `<div class="col"><p class="silk-note">${data ? "This run changed no pin." : "The run plays here once the code is written and verified."}</p></div>`}</div>${data ? "" : `<p class="silk-note">The run plays here once the code is written and verified.</p>`}
-${data ? `<div class="term"><div class="termhead"><span>Serial console</span><span>${plural(data.l.length + data.untimed, "line")}${data.untimed ? `, ${data.untimed} without a time` : ""}</span></div><pre id="con" aria-live="off"></pre></div>` : ""}
+  // The run goes into the page as data a script reads: cleaned like every other text, and its paths shortened.
+  const bench0 = saved ? benchData(saved, words) : undefined;
+  const data = bench0 ? cleanDeep({ ...bench0, l: bench0.l.map(([ms, text]) => [ms, tidy(text)] as [number, string]) }) : undefined;
+  const termOf = async (ev: Evidence, title: string, n: number): Promise<string> => {
+    const text = lastLines(tidy((await readEvidenceOutput(dir, ev.id)) ?? ""), n);
+    return `<div class="term"><div class="termhead"><span>${title}</span><span>${esc(ev.id)}${ev.fingerprint !== state.fingerprint ? ", older code" : ""}</span></div><pre class="con">${text ? esc(text) : "<i>nothing was printed</i>"}</pre></div>`;
+  };
+  let bench: string;
+  if (emuRun) {
+    // A run of the program on an emulated chip: what it printed, and nothing drawn that was not seen.
+    bench = `<section class="band pcbband" aria-label="The emulated run"><div class="bench idle">
+<div class="board"><span class="silk">${esc(`${emulator} · an emulated chip, not hardware`)}</span>
+${await termOf(emuRun, "What the program printed", 14)}
+<p class="silk-note">Only what the program printed is read from this run. No pin is seen, and the lines carry no time.</p>
+</div></div></section>`;
+  } else if (framework && !saved) {
+    // Nothing is simulated for this framework: the bench is the person's own board, and what was read from it.
+    const read = here.findLast((e) => e.kind === "serial");
+    bench = `<section class="band pcbband" aria-label="Your board"><div class="bench idle">
+<div class="board"><span class="silk">${esc(`your board${boardName ? ` · ${boardName}` : ""} · ${framework}`)}</span>
+${read ? await termOf(read, "Serial output read from the board", 14) : ""}
+<p class="silk-note">${read ? "This is what the board itself sent. Nothing here was simulated." : `Deployable does not simulate ${esc(framework)} code. What the board prints, a capture of its pins and what you see there are shown here once the code is on it.`}</p>
+</div></div></section>`;
+  } else {
+    // Before any run, the board shows the parts the requirements speak of, unlit, so the person sees what is coming.
+    const named = [...new Set([...words.matchAll(/\b(led[0-3]|sw[01]|ain[01]|pwm_led[0-3])\b/g)].map((m) => m[1]!))];
+    const idle: Series[] = (named.length || !total ? named : ["led0"]).map((n, i) => ({ n, k: /^sw/.test(n) ? "btn" : /^ain/.test(n) ? "ain" : /^pwm/.test(n) ? "pwm" : "led", c: Object.values(COLOURS)[i % 4] }));
+    const shown = data?.x ?? idle;
+    const part = (x: Series) => `<div class="part ${x.k}" data-n="${esc(x.n)}"${x.c && /^#[0-9a-f]{3,8}$/i.test(x.c) ? ` style="--c:${x.c}"` : ""}><i></i><small>${esc(x.n)}</small><b class="v"></b></div>`;
+    const ins = shown.filter((x) => x.k === "btn" || x.k === "ain").map((x) => `<div class="lane">${part(x)}<span class="tr" data-n="${esc(x.n)}"></span></div>`).join("");
+    const outs = shown.filter((x) => x.k === "led" || x.k === "pwm").map((x) => `<div class="lane"><span class="tr" data-n="${esc(x.n)}"></span>${part(x)}</div>`).join("");
+    // The chip is the planned board's, whether or not it has been built for yet.
+    const chip = boardName ?? "your program";
+    const onBoard = run?.level === "hardware";
+    const recording = run?.kind === "measure";
+    const results = saved?.checks.length ? `<ul class="checks measured">${saved.checks.map((c) => `<li class="${c.pass === true ? "ok" : "bad"}">${show(c.text.replace(/^(PASS|FAIL) /, ""))}</li>`).join("")}</ul>` : "";
+    const runNote = recording && run ? show(run.summary) : saved ? esc(`${secs} s of simulated time on Zephyr's native_sim board. Times are exact to 0.1 ms; nothing electrical is modelled.`) : "";
+    bench = `<section class="band pcbband" aria-label="The bench"><div class="bench${data ? "" : " idle"}">
+<div class="board"><span class="silk">${esc(onBoard ? "recorded on the real board" : recording ? "a recording · not said to be from the board" : "native_sim · pretend pins")}</span>
+<div class="pcb${ins ? "" : " noin"}">${ins ? `<div class="col">${ins}</div>` : ""}<div class="mcu"><div class="chip"><b>${esc(chip)}</b><small>${data ? (onBoard ? "recorded" : recording ? "from a recording" : "simulated") : "waiting for a run"}</small></div></div>${outs ? `<div class="col">${outs}</div>` : `<div class="col"><p class="silk-note">${data ? "This run changed no pin." : "The run plays here once the code is written and verified."}</p></div>`}</div>${data ? "" : `<p class="silk-note">The run plays here once the code is written and verified.</p>`}
+${data ? `<div class="term"><div class="termhead"><span>Serial console</span><span>${plural(data.l.length + data.untimed, "line")}${data.untimed ? `, ${data.untimed} without a time` : ""}</span></div><pre id="con" class="con" aria-live="off"></pre></div>` : ""}
 </div>
 ${data ? `<div class="scope"><div class="controls"><button type="button" id="play" aria-label="Pause">❚❚</button><input type="range" id="seek" min="0" max="1000" value="0" aria-label="Moment in the run"><span id="clock"></span></div><svg id="tl" role="img" aria-label="Timeline of the pins and printed lines"></svg><p class="note">${runNote}</p>${results}</div>` : ""}
 </div></section>`;
+  }
 
   // ── The code and the log ──
-  const codeView = files.length ? `<div class="files" role="tablist">${files.map((f, i) => `<button type="button" class="file" data-f="${i}" aria-pressed="${i === 0}">${esc(f.rel)}</button>`).join("")}</div>${files.map((f, i) => `<pre class="code" data-f="${i}" data-ext="${esc(path.extname(f.rel).toLowerCase() || path.basename(f.rel))}"${i ? " hidden" : ""}>${esc(f.text)}</pre>`).join("")}` : `<p class="quiet">The firmware's files appear here once they are written.</p>`;
-  const lastBuild = state.evidence.findLast((e) => e.kind === "build");
-  const tail = lastBuild ? tidyPaths(((await readEvidenceOutput(dir, lastBuild.id)) ?? "").trim().split("\n").filter((l) => l.length < 300).slice(-14).join("\n"), dir) : "";
-  const logView = state.evidence.length ? `<ol class="log">${state.evidence.slice(-30).reverse().map((e) => `<li class="${e.ok ? "ok" : "bad"}"><span class="id">${esc(e.id)}</span><b>${esc(STEP_NAME[e.kind])}</b><span>${esc(e.summary)}${e.fingerprint !== state.fingerprint ? ` <em>older code</em>` : ""}</span><time datetime="${esc(e.at)}">${esc(e.at.slice(11, 16))}</time></li>`).join("")}</ol>${tail ? `<h2>Last build${lastBuild?.ok ? "" : " (failed)"}, final lines</h2><pre class="out">${esc(tail)}</pre>` : ""}` : `<p class="quiet">Every build and run is listed here with its time and result.</p>`;
+  const marked = files.filter((f) => f.marked);
+  const hiddenValues = files.reduce((n, f) => n + f.hidden, 0);
+  const codeNotes = `${marked.length ? `<p class="warn">${esc(marked.map((f) => f.rel).join(", "))} ${marked.length === 1 ? "holds" : "hold"} characters that draw nothing or change the order text is read in. They are shown here as marks such as ⟪U+202E⟫, so what you read is what is compiled.</p>` : ""}<p class="quiet codenote">Values of settings named like passwords, keys or tokens are shown as “(hidden)”${hiddenValues ? ` (${plural(hiddenValues, "value")} here)` : ""}, and files named like secrets are left out${code.leftOut ? ` (${plural(code.leftOut, "file")} here)` : ""}. The files on disk are unchanged.</p>`;
+  const codeView = files.length ? `<div class="files" role="tablist">${files.map((f, i) => `<button type="button" class="file" data-f="${i}" aria-pressed="${i === 0}">${esc(f.rel)}</button>`).join("")}</div>${files.map((f, i) => `<pre class="code" data-f="${i}" data-ext="${esc(path.extname(f.rel).toLowerCase() || path.basename(f.rel))}"${i ? " hidden" : ""}>${esc(f.text)}</pre>`).join("")}${codeNotes}` : `<p class="quiet">The firmware's files appear here once they are written.</p>${code.leftOut ? codeNotes : ""}`;
+  const lastBuild = here.findLast((e) => e.kind === "build");
+  const tail = lastBuild ? lastLines(tidy((await readEvidenceOutput(dir, lastBuild.id)) ?? ""), 14) : "";
+  const apartNote = apart ? `<p class="quiet apart">${plural(apart, "record")} in this folder ${apart === 1 ? "was" : "were"} not made on this computer and ${apart === 1 ? "is" : "are"} not counted. Run verify again here.</p>` : "";
+  const logRow = (e: Evidence) => `<li class="${e.foreign ? "far" : e.ok ? "ok" : "bad"}"><span class="id">${esc(e.id)}</span><b>${esc(STEP_NAME[e.kind] ?? e.kind)}</b><span>${show(e.summary)}${e.foreign ? ` <em class="far">from another computer</em>` : e.fingerprint !== state.fingerprint ? ` <em>older code</em>` : ""}</span><time datetime="${esc(e.at)}">${esc(String(e.at ?? "").slice(11, 16))}</time></li>`;
+  const logView = state.evidence.length ? `${apartNote}<ol class="log">${state.evidence.slice(-30).reverse().map(logRow).join("")}</ol>${tail ? `<h2>Last build${lastBuild?.ok ? "" : " (failed)"}, final lines</h2><pre class="out">${esc(tail)}</pre>` : ""}` : `<p class="quiet">Every build and run is listed here with its time and result.</p>`;
 
   const tally = total && ran ? [[passed, "ok", "passed"], [failed, "bad", "failing"], [stale, "todo", "out of date"], [open + inconclusive, "idle", "not shown"]].filter(([n]) => n) as [number, string, string][] : [];
   const tab = (id: string, label: string, count: number, on: boolean) => `<button type="button" role="tab" id="t-${id}" aria-controls="v-${id}" aria-selected="${on}">${label}${count ? ` <span>${count}</span>` : ""}</button>`;
   const writtenAt = new Date().toISOString();
-  const search = `A firmware workbench for the ${projectName} project: what was asked for, each requirement with its result and the words it comes from, and the simulated run played back on a drawn development board beside a logic-analyser timeline and a serial console. Also shows the code and a log of every build and run. Also called a verification report, test dashboard or hardware bench.`;
+  const search = `A firmware workbench for the ${name} project: what was asked for, each requirement with its result and the words it comes from, and the run played back on a drawn development board beside a logic-analyser timeline and a serial console. Also shows the code and a log of every build and run. Also called a verification report, test dashboard or hardware bench.`;
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${esc(projectName)} workbench</title>
+<title>${esc(name)} workbench</title>
 <meta name="claude:search" content="${esc(search.slice(0, 590))}">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
@@ -370,6 +636,7 @@ p{margin:0}
 .rail{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(var(--n,4),minmax(0,1fr));gap:6px}
 .rail li{border-top:3px solid var(--line);padding:7px 2px 0;display:grid;gap:0}
 .rail b{font-size:14px}.rail small{font-size:13px;color:var(--mute);line-height:1.35}
+.rail .na{border-top-style:dashed}.rail .na b{color:var(--mute);font-weight:500}
 .rail .done{border-color:var(--ok)}.rail .bad{border-color:var(--bad)}.rail .now{border-color:var(--acc)}.rail .wait b{color:var(--mute);font-weight:500}
 .rail .done b::before{content:"✓ ";color:var(--ok)}.rail .bad b::before{content:"! ";color:var(--bad)}
 .rail .now b::after{content:"";display:inline-block;width:8px;height:8px;margin-left:7px;border-radius:50%;background:var(--acc);animation:pulse 1.4s ease-in-out infinite}
@@ -405,8 +672,8 @@ p{margin:0}
 .ain i::after{content:"";position:absolute;left:50%;top:3px;width:3px;height:12px;margin-left:-1.5px;border-radius:2px;background:var(--silk);transform-origin:50% 12px;transform:rotate(calc(-135deg + var(--on,0)*270deg))}
 .term{background:#07100c;border-radius:8px;box-shadow:inset 0 0 0 1px #ffffff14;overflow:hidden}
 .termhead{display:flex;justify-content:space-between;gap:10px;padding:6px 10px;font:12px var(--mono);color:#93b8a6;background:#0c1a14}
-#con{margin:0;padding:8px 10px;min-height:7em;font:13px/1.6 var(--mono);color:#b9f6d2;white-space:pre;overflow-x:auto}
-#con i{font-style:normal;color:#5f8b75}
+.con{margin:0;padding:8px 10px;min-height:7em;font:13px/1.6 var(--mono);color:#b9f6d2;white-space:pre;overflow-x:auto}
+.con i{font-style:normal;color:#5f8b75}
 .scope{background:#071009;border-radius:14px;padding:12px 14px 14px;box-shadow:inset 0 0 0 1px #ffffff1a,0 10px 30px #0006;display:grid;gap:10px}
 .controls{display:flex;align-items:center;gap:12px}
 #play{flex:none;width:44px;height:44px;border-radius:50%;border:0;background:#47c98d;color:#04140c;font:700 14px var(--sans);cursor:pointer}
@@ -447,6 +714,8 @@ blockquote{margin:0;padding:4px 0 4px 16px;border-left:4px solid var(--acc);font
 .log{list-style:none;margin:0;padding:0;border:1px solid var(--line);border-radius:12px}
 .log li{display:grid;grid-template-columns:3.2em 9.5em minmax(0,1fr) auto;gap:12px;align-items:baseline;padding:9px 14px;border-top:1px solid var(--line);font-size:14px}
 .log li:first-child{border-top:0}.log li.bad b{color:var(--bad)}.log li.ok b::before{content:"✓ ";color:var(--ok)}.log li.bad b::before{content:"✗ "}
+.log li.far b,.log li.far>span{color:var(--mute)}.log em.far{color:var(--mute);background:var(--soft)}.apart{margin:6px 0}.codenote{margin-top:10px;font-size:13px}
+blockquote,h3,.req p,.answers dt,.answers dd,.checks li,.onchip li,.onchip p,.log li>span,.code,.out,.con,.note,.next,.sub,.file,.part small,.chip b,.rail small{unicode-bidi:isolate}
 .log time{color:var(--mute);font-size:13px;white-space:nowrap}.log em{font-style:normal;font-size:12px;color:var(--todo);background:var(--todob);border-radius:999px;padding:0 7px}
 footer{color:var(--mute);font-size:13px;padding-block:0 32px}
 @media (max-width:900px){.bench{grid-template-columns:minmax(0,1fr)}.rail.six{grid-template-columns:repeat(3,minmax(0,1fr))}}
@@ -456,30 +725,45 @@ footer{color:var(--mute);font-size:13px;padding-block:0 32px}
 </head>
 <body>
 <header class="wrap top">
-<p class="kicker">${esc(projectName)} · firmware workbench</p>
-<div><h1>${esc(headline)}</h1>${where || extra ? `<p class="sub">${esc(where)}${extra ? ` <em>${esc(extra)}</em>` : ""}</p>` : ""}</div>
-${tally.length ? `<div><div class="tally" role="img" aria-label="${esc(tally.map(([n, , w]) => `${n} ${w}`).join(", "))}">${tally.map(([n, c]) => `<i class="${c}" style="width:${((100 * n) / total).toFixed(2)}%"></i>`).join("")}</div><p class="legend">${tally.map(([n, c, w]) => `<span class="${c}"><b>${n}</b> ${w}</span>`).join("")}</p></div>` : ""}
-<ol class="rail${stages.length > 4 ? " six" : ""}" style="--n:${stages.length}">${stages.map((s) => `<li class="${s.state}"><b>${s.name}</b><small>${esc(s.note)}</small></li>`).join("")}</ol>
-${next ? `<p class="next"><b>Next</b> · ${esc(next)}</p>` : ""}
+<p class="kicker">${esc(name)} · ${framework ? `${esc(framework)} ` : ""}firmware workbench</p>
+<div><h1>${esc(headline)}</h1>${where || extra ? `<p class="sub">${esc(where)}${extra ? ` <em>${esc(extra)}</em>` : ""}</p>` : ""}${typeof unsupportedBoard === "string" && unsupportedBoard ? `<p class="quiet">Board: ${show(unsupportedBoard.slice(0, 128))}. Not supported by Deployable; simulated run only.</p>` : ""}${apartNote}</div>
+${tally.length ? `<div><div class="tally" role="img" aria-label="${esc(tally.map(([n, , w]) => `${n} ${w}`).join(", "))}">${tally.map(([n, c]) => `<i class="${c}" style="width:${((100 * n) / total).toFixed(2)}%"></i>`).join("")}</div><p class="legend">${tally.map(([n, c, w]) => `<span class="${c}"><b>${n}</b> ${w}</span>`).join("")}${notChecked.length ? `<span class="idle apart"><b>${notChecked.length}</b> not checked by Deployable</span>` : ""}</p></div>` : notChecked.length ? `<p class="legend"><span class="idle apart"><b>${notChecked.length}</b> not checked by Deployable</span></p>` : ""}
+<ol class="rail${stages.length > 4 ? " six" : ""}" style="--n:${stages.length}">${stages.map((s) => `<li class="${s.state}"><b>${s.name}</b><small>${show(s.note)}</small></li>`).join("")}</ol>
+${next ? `<p class="next"><b>Next</b> · ${show(next)}</p>` : ""}
 </header>
 ${bench}
 <main class="wrap">
-<div class="tabs" role="tablist">${tab("reqs", "Requirements", total, true)}${tab("code", "Code", files.length, false)}${tab("log", "Log", state.evidence.length, false)}</div>
+<div class="tabs" role="tablist">${tab("reqs", "Requirements", total + notChecked.length, true)}${tab("code", "Code", files.length, false)}${tab("log", "Log", state.evidence.length, false)}</div>
 <section class="view" id="v-reqs" role="tabpanel" aria-labelledby="t-reqs">${reqView}</section>
 <section class="view" id="v-code" role="tabpanel" aria-labelledby="t-code" hidden>${codeView}</section>
 <section class="view" id="v-log" role="tabpanel" aria-labelledby="t-log" hidden>${logView}</section>
 </main>
 <footer class="wrap">Written by Deployable from its record of builds and runs at <time datetime="${writtenAt}">${writtenAt.slice(0, 16).replace("T", " ")} UTC</time>. “Passed” means the named run showed it, not that the firmware is proved correct.</footer>
-${data ? `<script type="application/json" id="run">${JSON.stringify(data).replace(/</g, "\\u003c")}</script>` : ""}
+${data ? `<script type="application/json" id="run">${jsonForPage(data)}</script>` : ""}
 <script>${PAGE_SCRIPT}</script>
 </body>
 </html>
 `;
-  const out = path.join(dir, CANVAS_DIR, "result.html");
-  await mkdir(path.dirname(out), { recursive: true });
-  await writeFile(out, html);
-  return { path: out, summary, title: `${projectName} workbench`, bytes: Buffer.byteLength(html) };
+  // Written whole beside its name and moved into place: a link left at result.html is replaced, never written through.
+  const out = await canvasPath(dir, "result.html");
+  await writeWhole(out, html);
+  return { path: out, summary, title: `${name} workbench`, bytes: Buffer.byteLength(html) };
 }
+
+/**
+ * The run as the page's script reads it, inside a <script> block: no "<", ">" or "&" is left as itself, so no text of
+ * the run (a printed line saying </script> or <!--) can end the block or start another.
+ */
+const jsonForPage = (value: unknown): string => JSON.stringify(value).replace(/[<>&\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+
+/**
+ * The times the timeline's axis is marked at, for a run of T ms drawn W wide. Kept as source text because the page
+ * runs it: the same text is tested here and put into the page. It never yields more than 60 marks, whatever T is: a
+ * run length of 0, or one that is not a number, gives none, where a loop stepping by it would never end.
+ */
+const AXIS_TICKS = "if(!(T>0)||!isFinite(T))return[];var want=Math.max(2,Math.floor((W-66)/95));if(!isFinite(want))want=2;var raw0=T/want,p10=Math.pow(10,Math.floor(Math.log10(raw0))),st=0,ks=[1,2,5,10],i,k,out=[];for(i=0;i<4;i++)if(ks[i]*p10>=raw0){st=ks[i]*p10;break}if(!(st>0)||!isFinite(st))st=T;for(k=0;k<60;k++){if(k*st>T+1e-6)break;out.push(k*st)}return out";
+// A constant of this file, never text from outside: made a function here so the tests run what the page runs.
+export const axisTicks = new Function("T", "W", AXIS_TICKS) as (T: number, W: number) => number[];
 
 /** The page's own script: tabs, code colouring, local times, and the run played back on the bench and the timeline. */
 const PAGE_SCRIPT = String.raw`{
@@ -489,33 +773,37 @@ for(const t of $$('[role=tab]'))t.addEventListener('click',()=>{for(const x of $
 for(const f of $$('.file'))f.addEventListener('click',()=>{for(const x of $$('.file'))x.setAttribute('aria-pressed',x===f);for(const c of $$('.code'))c.hidden=c.dataset.f!==f.dataset.f});
 for(const t of $$('time[datetime]')){const d=new Date(t.getAttribute('datetime'));if(!isNaN(d))t.textContent=t.closest('footer')?d.toLocaleString([],{dateStyle:'medium',timeStyle:'short'}):d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'})}
 const KW=/^(if|else|for|while|do|switch|case|default|break|continue|return|static|const|volatile|struct|enum|union|typedef|void|int|char|bool|true|false|unsigned|signed|long|short|float|double|sizeof|extern|inline|goto|NULL|u?int(8|16|32|64)_t|size_t)$/;
-for(const pre of $$('.code')){const src=pre.textContent,c=/\.(c|h|cpp|hpp|cc)$/.test(pre.dataset.ext);let out='';
+for(const pre of $$('.code')){const src=pre.textContent,c=/\.(c|h|cpp|hpp|cc|ino)$/.test(pre.dataset.ext);let out='';
 const re=c?/(\/\*[\s\S]*?\*\/|\/\/[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(^[ \t]*#[^\n]*)|\b(0x[\da-fA-F]+|\d[\w.]*)\b|\b([A-Za-z_]\w*)\b/gm:/(#[^\n]*)|("[^"\n]*")|()\b(\d[\w.]*)\b|\b(CONFIG_\w+|[A-Za-z_]\w*(?=\())/gm;let last=0,m;
-while((m=re.exec(src))){out+=E(src.slice(last,m.index));const w=m[0],cls=m[1]?'c':m[2]?'s':m[3]?'p':m[4]?'n':c&&!KW.test(w)?'':'k';out+=cls?'<span class="'+cls+'">'+E(w)+'</span>':E(w);last=re.lastIndex}
+while((m=re.exec(src))){if(re.lastIndex===m.index){re.lastIndex++;continue}out+=E(src.slice(last,m.index));const w=m[0],cls=m[1]?'c':m[2]?'s':m[3]?'p':m[4]?'n':c&&!KW.test(w)?'':'k';out+=cls?'<span class="'+cls+'">'+E(w)+'</span>':E(w);last=re.lastIndex}
 out+=E(src.slice(last));const n=src.split('\n').length;pre.innerHTML='<span class="g">'+Array.from({length:n},(_,i)=>i+1).join('\n')+'</span>'+out}
-const raw=$('#run');if(raw){
-const D=JSON.parse(raw.textContent),T=D.s*1000,speed=T>20000?T/20000:1,S=D.x;
-const lv=(x,t)=>{if(x.b)return x.b[Math.min(x.b.length-1,Math.floor(t/x.w))]/100;if(x.t){let lo=0,hi=x.t.length;while(lo<hi){const m=(lo+hi)>>1;if(x.t[m]<=t)lo=m+1;else hi=m}return(x.v0+lo)%2}let v=0;for(const p of x.p){if(p[0]<=t)v=p[1];else break}return v};
+const raw=$('#run');let D=null;try{D=raw?JSON.parse(raw.textContent):null}catch(e){D=null}
+if(D&&Array.isArray(D.x)&&$('#tl')&&$('#seek')&&$('#play')){
+function axisTicks(T,W){${AXIS_TICKS}}
+if(!Array.isArray(D.l))D.l=[];
+let T=(+D.s||0)*1000;if(!(T>=1)||!isFinite(T))T=1;
+const N=v=>isFinite(v)?+v:0,speed=T>20000?T/20000:1,S=D.x.filter(x=>x&&typeof x==='object');
+const lv=(x,t)=>{if(x.b)return N(x.b[Math.min(x.b.length-1,Math.floor(t/x.w))]/100);if(x.t){let lo=0,hi=x.t.length;while(lo<hi){const m=(lo+hi)>>1;if(x.t[m]<=t)lo=m+1;else hi=m}return(N(x.v0)+lo)%2}let v=0;for(const p of x.p||[]){if(p[0]<=t)v=p[1];else break}return N(v)};
 const parts=$$('.part[data-n]').map(el=>({el,x:S.find(s=>s.n===el.dataset.n),tr:$$('.tr').filter(t=>t.dataset.n===el.dataset.n),v:$('.v',el)}));
 const con=$('#con'),clock=$('#clock'),seek=$('#seek'),btn=$('#play'),svg=$('#tl');let t=0,playing=!matchMedia('(prefers-reduced-motion: reduce)').matches,prev=null,ph=null,X=()=>0;
 const fmt=ms=>ms>=1000?(+(ms/1000).toFixed(ms%1000?2:0))+' s':Math.round(ms)+' ms';
-function draw(){const W=Math.max(280,svg.clientWidth||600),L=66,R=10,rh=34,rows=S.length+(D.l.length?1:0),H=rows*rh+30;X=ms=>L+(W-L-R)*Math.min(Math.max(ms,0),T)/T;
-let g='';const want=Math.max(2,Math.floor((W-L)/95)),raw0=T/want,p10=Math.pow(10,Math.floor(Math.log10(raw0))),st=[1,2,5,10].map(k=>k*p10).find(k=>k>=raw0)||raw0;
-for(let ms=0;ms<=T+1e-6;ms+=st)g+='<line x1="'+X(ms)+'" x2="'+X(ms)+'" y1="0" y2="'+(H-22)+'" stroke="#1d3328"/><text x="'+X(ms)+'" y="'+(H-6)+'" text-anchor="'+(ms===0?'start':ms+st>T+1e-6?'end':'middle')+'">'+fmt(ms)+'</text>';
-S.forEach((x,i)=>{const y0=i*rh+4,hi=y0+5,lo=y0+rh-9,col=x.c||'#c9d6cf';let d='';
-if(x.t){let l=x.v0;d='M'+X(0)+' '+(l?hi:lo);for(const ms of x.t){l=1-l;d+=' H'+X(ms)+' V'+(l?hi:lo)}d+=' H'+X(T);g+='<path d="'+d+'" fill="none" stroke="'+col+'" stroke-width="2"/>'}
-else{const pts=x.b?x.b.map((v,k)=>[k*x.w,v/100]):x.p.map(p=>[p[0],x.k==='ain'?p[1]:p[1]/100]);const top=x.k==='ain'?Math.max(1,...pts.map(p=>p[1])):1,Y=v=>lo-(lo-hi)*v/top;
+function draw(){const W=Math.max(280,svg.clientWidth||600),L=66,R=10,rh=34,rows=S.length+(D.l.length?1:0),H=rows*rh+30;X=ms=>L+(W-L-R)*Math.min(Math.max(N(ms),0),T)/T;
+let g='';const ticks=axisTicks(T,W);
+ticks.forEach((ms,i)=>{g+='<line x1="'+X(ms)+'" x2="'+X(ms)+'" y1="0" y2="'+(H-22)+'" stroke="#1d3328"/><text x="'+X(ms)+'" y="'+(H-6)+'" text-anchor="'+(i===0?'start':i===ticks.length-1?'end':'middle')+'">'+fmt(ms)+'</text>'});
+S.forEach((x,i)=>{const y0=i*rh+4,hi=y0+5,lo=y0+rh-9,col=E(x.c||'#c9d6cf');let d='';
+if(x.t){let l=N(x.v0);d='M'+X(0)+' '+(l?hi:lo);for(const ms of x.t){l=1-l;d+=' H'+X(ms)+' V'+(l?hi:lo)}d+=' H'+X(T);g+='<path d="'+d+'" fill="none" stroke="'+col+'" stroke-width="2"/>'}
+else{const pts=x.b?x.b.map((v,k)=>[k*x.w,v/100]):(x.p||[]).map(p=>[p[0],x.k==='ain'?p[1]:p[1]/100]);const top=x.k==='ain'?Math.max(1,...pts.map(p=>N(p[1]))):1,Y=v=>lo-(lo-hi)*N(v)/top;
 d='M'+X(0)+' '+lo;for(const [ms,v] of pts)d+=' H'+X(ms)+' V'+Y(v);d+=' H'+X(T)+' V'+lo+' Z';g+='<path d="'+d+'" fill="'+col+'" fill-opacity=".28" stroke="'+col+'" stroke-width="1.6"/>'}
 g+='<text class="nm" x="0" y="'+(lo-2)+'" fill="'+col+'">'+E(x.n)+'</text>'+(x.b?'<text x="'+(W-R)+'" y="'+(hi+9)+'" text-anchor="end">fast: average level</text>':'')});
-if(D.l.length){const y=S.length*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">printed</text>';for(const l of D.l)g+='<rect x="'+X(l[0])+'" y="'+y+'" width="3" height="18" rx="1" fill="#63e6be"><title>'+E(fmt(l[0])+'  '+l[1])+'</title></rect>'}
+if(D.l.length){const y=S.length*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">printed</text>';for(const l of D.l)g+='<rect x="'+X(l[0])+'" y="'+y+'" width="3" height="18" rx="1" fill="#63e6be"><title>'+E(fmt(N(l[0]))+'  '+l[1])+'</title></rect>'}
 g+='<line id="ph" y1="0" y2="'+(H-22)+'" stroke="#fff" stroke-width="1.5" opacity=".85"/>';svg.setAttribute('viewBox','0 0 '+W+' '+H);svg.setAttribute('height',H);svg.innerHTML=g;ph=$('#ph',svg);show()}
-function show(){for(const p of parts){if(!p.x)continue;const r=lv(p.x,t),k=p.x.k,on=k==='pwm'?r/100:k==='ain'?r/3300:r;p.el.style.setProperty('--on',on.toFixed(3));for(const w of p.tr)w.style.setProperty('--on',on.toFixed(3));p.el.classList.toggle('on',on>.5);
+function show(){for(const p of parts){if(!p.x)continue;const r=lv(p.x,t),k=p.x.k,on=N(k==='pwm'?r/100:k==='ain'?r/3300:r);p.el.style.setProperty('--on',on.toFixed(3));for(const w of p.tr)w.style.setProperty('--on',on.toFixed(3));p.el.classList.toggle('on',on>.5);
 p.v.textContent=k==='btn'?(on?'pressed':'released'):k==='ain'?Math.round(r)+' mV':k==='pwm'||p.x.b?Math.round(on*100)+' %':on?'on':'off'}
-if(con){let lo=0,hi=D.l.length;while(lo<hi){const m=(lo+hi)>>1;if(D.l[m][0]<=t)lo=m+1;else hi=m}con.innerHTML=D.l.slice(Math.max(0,lo-7),lo).map(l=>'<i>'+E(fmt(l[0]).padStart(8))+'</i>  '+E(l[1])).join('\n')||'<i>nothing printed yet</i>'}
+if(con){let lo=0,hi=D.l.length;while(lo<hi){const m=(lo+hi)>>1;if(D.l[m][0]<=t)lo=m+1;else hi=m}con.innerHTML=D.l.slice(Math.max(0,lo-7),lo).map(l=>'<i>'+E(fmt(N(l[0])).padStart(8))+'</i>  '+E(l[1])).join('\n')||'<i>nothing printed yet</i>'}
 if(ph){const x=X(t);ph.setAttribute('x1',x);ph.setAttribute('x2',x)}
-if(document.activeElement!==seek)seek.value=String(Math.round(1000*t/T));clock.textContent=fmt(t)+' of '+fmt(T)+(speed>1?' · '+Math.round(speed)+'× speed':'')}
-function tick(now){if(playing){if(prev!==null)t=(t+(now-prev)*speed)%T;prev=now;show()}else prev=null;requestAnimationFrame(tick)}
-function hold(f){t=Math.max(0,Math.min(.9999,f))*T;setPlay(false);show()}
+if(document.activeElement!==seek)seek.value=String(Math.round(1000*t/T));if(clock)clock.textContent=fmt(t)+' of '+fmt(T)+(speed>1?' · '+Math.round(speed)+'× speed':'')}
+function tick(now){if(playing){if(prev!==null)t=N((t+(now-prev)*speed)%T);prev=now;show()}else prev=null;requestAnimationFrame(tick)}
+function hold(f){t=Math.max(0,Math.min(.9999,N(f)))*T;setPlay(false);show()}
 function setPlay(p){playing=p;btn.textContent=p?'❚❚':'▶';btn.setAttribute('aria-label',p?'Pause':'Play')}
 seek.addEventListener('input',()=>hold(seek.value/1000));btn.addEventListener('click',()=>setPlay(!playing));
 const at=e=>{const b=svg.getBoundingClientRect(),W=b.width,L=66*W/(svg.viewBox.baseVal.width||W);hold((e.clientX-b.left-L)/(W-L-10*W/(svg.viewBox.baseVal.width||W)))};

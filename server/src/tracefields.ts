@@ -25,6 +25,12 @@ export interface TraceFields {
    * vendor data describes: the trace shows the number, and nothing here says what the number selects.
    */
   undescribed?: string[];
+  /**
+   * Of the fields asked about, those in a register the image wrote right after reading one it never writes and the
+   * SVD does not describe in full (see readsAtReset in trace.ts): the value traced rests on the SVD's reset value of
+   * that other register, and may differ on hardware. Each with the register that was read.
+   */
+  mayDiffer?: { field: string; after: string }[];
 }
 
 const mask = (width: number) => (width >= 32 ? 0xFFFF_FFFF : ((1 << width) - 1) >>> 0);
@@ -93,10 +99,14 @@ export function undescribedSelections(choosing: string[], held: Record<string, n
  * @param irqs every interrupt the SVD names, with its number; one number may have several names
  * @param asked names to report on beside what was written: "PERIPHERAL.REGISTER.FIELD", or "IRQ name" / "IRQ number"
  */
-export function traceFields(report: Pick<TraceReport, "written" | "irqsEnabled">, registers: TraceRegister[], irqs: { name: string; value: number }[] = [], asked: string[] = []): TraceFields {
+export function traceFields(report: Pick<TraceReport, "written" | "irqsEnabled"> & Partial<Pick<TraceReport, "readAtReset">>, registers: TraceRegister[], irqs: { name: string; value: number }[] = [], asked: string[] = []): TraceFields {
   const fields: Record<string, number> = {};
   const notWritten: string[] = [];
   const unknown: string[] = [];
+  const mayDiffer: { field: string; after: string }[] = [];
+  // The registers written right after a read whose value is only the SVD's word for it, with the register read.
+  const doubt = new Map<string, string>();
+  for (const r of report.readAtReset ?? []) for (const n of r.next) if (!doubt.has(n)) doubt.set(n, r.name);
   // What each address holds at the end: what the image last wrote there, under whichever of the register's names
   // the trace logged it (an SVD may describe one address as several registers, one per use of it).
   const final = new Map<number, number>();
@@ -123,7 +133,9 @@ export function traceFields(report: Pick<TraceReport, "written" | "irqsEnabled">
     const { view, field: f } = hit;
     fields[key(raw)] = valueOf(view, f.offset!, f.width);
     if (!final.has(view.address)) notWritten.push(key(raw));
+    const after = doubt.get(`${view.peripheral}.${view.register}`);
+    if (after && !mayDiffer.some((m) => m.field === key(raw))) mayDiffer.push({ field: key(raw), after });
   }
   const enabled = new Set(report.irqsEnabled);
-  return { fields, notWritten, unknown, irqNamesEnabled: [...new Set(irqs.filter((i) => enabled.has(i.value)).map((i) => i.name))] };
+  return { fields, notWritten, unknown, irqNamesEnabled: [...new Set(irqs.filter((i) => enabled.has(i.value)).map((i) => i.name))], ...(mayDiffer.length ? { mayDiffer } : {}) };
 }

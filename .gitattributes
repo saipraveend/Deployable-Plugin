@@ -1,0 +1,4 @@
+# The bundle is built from server/src with `npm run bundle`. It is never edited by hand, and a pull request does not
+# change it: a maintainer rebuilds it. Marked generated and binary so a diff does not show (or hide a change in) 1 MB of minified code.
+plugin/deployable-connector.cjs linguist-generated=true -diff -merge
+plugin/THIRD_PARTY_NOTICES.md linguist-generated=true

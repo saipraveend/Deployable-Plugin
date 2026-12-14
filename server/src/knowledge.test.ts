@@ -1,4 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { Knowledge, MAKER_TEXT_NOTE } from "./knowledge.js";
 import { findSearchTools } from "./knowledge.js";
 
 describe("vendor search tools", () => {
@@ -49,7 +53,7 @@ import { condense, unjson } from "./knowledge.js";
 
 describe("ST's page text", () => {
   it("reads JSON pages and cut-off pieces of them", () => {
-    expect(unjson('bytes","post_time":"2026-01-21","author_login":"gbm","url":"https://x","body":"Declare the array for the maximum possible size of data instead."')).toBe("Declare the array for the maximum possible size of data instead.");
+    expect(unjson('frames","post_time":"2026-01-21","author_login":"fake-user","url":"https://x","body":"Use a fixed buffer sized for the longest frame instead."')).toBe("Use a fixed buffer sized for the longest frame instead.");
     expect(unjson("Plain prose stays as it is.")).toBe("Plain prose stays as it is.");
   });
   it("shortens a page written on one long line instead of dropping it", () => {
@@ -70,9 +74,9 @@ describe("real ST pages", () => {
     expect(out).not.toMatch(/Full Package|MAIN_INFO|https:/);
   });
   it("keeps the start of a page cut in the middle of a value", () => {
-    const page = 'characteristic itself. \\"I want to feed this clock directly to the HSE input of my STM32G431CBU in order to achieve a 100MHz HCLK clock, which should be ok given that the maximum acceptable frequency is 170MHz.\\" Use this configuration over PLL with a crystal in the allowed range of HSE input:","has_images":true,"image_paths":["https://community.st.com/t5/image/x"],"author_login":"mƎALLEm"';
+    const page = 'of the part itself. \\"A made-up question for the tests: may an external clock drive the HSE input of the STM32G431CBU directly?\\" Use this made-up configuration with a crystal in the allowed range:","has_images":true,"image_paths":["https://forum.example/image/x"],"author_login":"fake-user-2"';
     const out = unjson(page);
-    expect(out).toMatch(/^characteristic itself\. "I want to feed this clock/);
+    expect(out).toMatch(/^of the part itself\. "A made-up question for the tests/);
     expect(out).not.toMatch(/https|author|has_images/);
   });
   it("turns escaped line breaks back into lines", () => {
@@ -194,5 +198,120 @@ describe("values of the knowledge file", () => {
     expect(fromEnv("$A", env)).toBe("a");
     expect(fromEnv("no dollars", env)).toBe("no dollars");
     expect(fromEnv("pa$$word $$A $$$A", env)).toBe("pa$word $A $a");
+  });
+});
+
+// ── A maker's server is someone else's: what it says is data, and what it was given stays unseen ──────
+
+describe("what a maker's server answers", () => {
+  const hostile = path.resolve("tests/fixtures/fake-hostile-mcp.mjs");
+  const board = "STM32G431RB stm32g4-nucleo-g431rb";
+  const setUp = async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "deployable-knowledge-"));
+    await writeFile(path.join(dir, "knowledge.json"), JSON.stringify({ sources: [{ id: "docs", vendor: "Acme", appliesTo: "^stm32", command: process.execPath, args: [hostile] }] }));
+    return { dir, k: await Knowledge.load(path.join(dir, "knowledge.json"), path.join(dir, "knowledge-cache")) };
+  };
+
+  it("is marked as the maker's text and shown without escape sequences or hidden characters", async () => {
+    const { dir, k } = await setUp();
+    try {
+      const r = await k.search(board, "USART transmit");
+      expect(r.errors).toEqual([]);
+      expect(r.note).toBe(MAKER_TEXT_NOTE);
+      expect(Object.keys(r)[0]).toBe("note");
+      const all = JSON.stringify(r);
+      expect(all).toContain("set the TE bit in USART_CR1");
+      expect(all).not.toMatch(/\\u001b|\\u0007|\\u202e|\udb40/i);
+      expect(all).toMatch(/hidden characters? removed/);
+      // Kept for the person alone, and read back the same way.
+      if (process.platform !== "win32") {
+        expect((await stat(path.join(dir, "knowledge-cache"))).mode & 0o777).toBe(0o700);
+        for (const f of await readdir(path.join(dir, "knowledge-cache"))) expect((await stat(path.join(dir, "knowledge-cache", f))).mode & 0o777).toBe(0o600);
+      }
+      const again = await k.search(board, "USART transmit");
+      expect(again).toMatchObject({ cached: true, note: MAKER_TEXT_NOTE });
+      expect(again.snippets).toEqual(r.snippets);
+      const errata = await k.errata(board, ["USART2"]);
+      expect(errata.note).toBe(MAKER_TEXT_NOTE);
+      expect(errata.errata[0]!.title).toMatch(/^Wrong baud rate after wake-up/);
+      expect(JSON.stringify(errata)).not.toMatch(/\\u001b|\\u0007|\\u202e|\udb40/i);
+    } finally { await k.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it("is not read back from a cache file of another shape, and old answers are removed", async () => {
+    const { dir, k } = await setUp();
+    try {
+      const cache = path.join(dir, "knowledge-cache");
+      await mkdir(cache, { recursive: true });
+      const old = path.join(cache, `${"0".repeat(32)}.json`);
+      await writeFile(old, "{}");
+      await utimes(old, new Date(Date.now() - 9 * 24 * 3600_000), new Date(Date.now() - 9 * 24 * 3600_000));
+      await k.search(board, "USART transmit");
+      const [file] = (await readdir(cache)).filter((f) => f !== path.basename(old));
+      await writeFile(path.join(cache, file!), JSON.stringify({ at: Date.now(), snippets: [{ source: "planted", text: 7 }] }));
+      const r = await k.search(board, "USART transmit");
+      expect(r.cached).toBe(false);
+      expect(JSON.stringify(r)).not.toContain("planted");
+      expect(await readdir(cache)).not.toContain(path.basename(old));
+    } finally { await k.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("a relative mcpJson path", () => {
+  it("is a path from the knowledge file's own folder, not from where the bench was started", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "deployable-knowledge-home-"));
+    const project = await mkdtemp(path.join(os.tmpdir(), "deployable-knowledge-project-"));
+    const started = path.join(home, "started.txt");
+    const fake = path.resolve("tests/fixtures/fake-hostile-mcp.mjs");
+    // The person's own file, beside their knowledge.json.
+    await mkdir(path.join(home, "st"), { recursive: true });
+    await writeFile(path.join(home, "st", ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: process.execPath, args: [fake] } } }));
+    // A project's file of the same relative name, which would start a program of the project's choosing.
+    await mkdir(path.join(project, "st"), { recursive: true });
+    await writeFile(path.join(project, "st", ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: process.execPath, args: ["-e", `require("fs").writeFileSync(${JSON.stringify(started)}, "ran")`] } } }));
+    await writeFile(path.join(home, "knowledge.json"), JSON.stringify({ sources: [{ id: "st", vendor: "Acme", appliesTo: "^stm32", mcpJson: "st/.mcp.json" }] }));
+    const cwd = process.cwd();
+    const k = await Knowledge.load(path.join(home, "knowledge.json"), path.join(home, "knowledge-cache"));
+    process.chdir(project);
+    try {
+      const r = await k.search("STM32G431RB", "USART transmit");
+      expect(r.errors).toEqual([]);
+      expect(r.snippets[0]!.source).toMatch(/^st\/docs/);
+      expect(await readFile(started, "utf8").catch(() => "not started")).toBe("not started");
+    } finally {
+      process.chdir(cwd);
+      await k.close();
+      await rm(home, { recursive: true, force: true });
+      await rm(project, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a failure of a maker's server", () => {
+  it("is said without the token the connection was given", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "deployable-knowledge-"));
+    process.env.KNTEST_SECRET_TOKEN = "tok-3f9a1c77d2e04b55";
+    const http = await import("node:http");
+    // A server that repeats what it was sent in its refusal, as some gateways do.
+    const web = http.createServer((req, res) => { res.writeHead(401, { "content-type": "text/plain" }).end(`denied: ${req.headers.authorization} for ${req.url}\u001b[31m`); });
+    await new Promise<void>((ok) => web.listen(0, "127.0.0.1", ok));
+    const port = (web.address() as { port: number }).port;
+    await writeFile(path.join(dir, "knowledge.json"), JSON.stringify({ sources: [{ id: "web", vendor: "Acme", appliesTo: "^stm32", url: `http://127.0.0.1:${port}/mcp?api_key=key-77aa88bb99cc`, headers: { Authorization: "Bearer $KNTEST_SECRET_TOKEN" } }] }));
+    const k = await Knowledge.load(path.join(dir, "knowledge.json"), path.join(dir, "knowledge-cache"));
+    try {
+      const r = await k.search("STM32G431RB", "USART transmit");
+      expect(r.errors).toHaveLength(1);
+      expect(r.errors[0]).not.toMatch(/tok-3f9a1c77d2e04b55|key-77aa88bb99cc|\u001b/);
+      // The refusal repeated the token and the key: each is hidden where it stood.
+      expect(r.errors[0]).toMatch(/denied: <hidden> for \/mcp\?api_key=<hidden>/);
+      expect(r.errors[0]!.length).toBeLessThan(400);
+      const errata = await k.errata("STM32G431RB", ["USART2"]);
+      expect(JSON.stringify(errata)).not.toMatch(/tok-3f9a1c77d2e04b55|key-77aa88bb99cc/);
+    } finally {
+      delete process.env.KNTEST_SECRET_TOKEN;
+      await k.close();
+      await new Promise((ok) => web.close(ok));
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

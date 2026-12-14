@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { cleanOutput } from "./clean.js";
 import { run, tail, type RunResult } from "./exec.js";
 
 export const BUILD_SYSTEMS = ["platformio", "zephyr", "espidf", "cmake", "make", "cargo"] as const;
@@ -20,8 +21,12 @@ export interface BuildParams {
   pristine?: boolean;
 }
 
-/** A command to run; an optional one (a clean before a build) may fail without failing the steps. */
-type Step = { cmd: string; args: string[]; optional?: boolean; env?: Record<string, string> } | { removeDir: string };
+/**
+ * A command to run; an optional one (a clean before a build) may fail without failing the steps. `cwd` is where it
+ * runs when that is not the project folder: west looks for its workspace upward from where it is started, so it is
+ * started in the Zephyr tree that was chosen, never in a project folder that could bring a workspace of its own.
+ */
+export type Step = { cmd: string; args: string[]; optional?: boolean; env?: Record<string, string>; cwd?: string } | { removeDir: string };
 
 /** Recognises the build system from the files a project of that kind always has. */
 export function detectBuildSystem(dir: string): BuildSystem | undefined {
@@ -40,6 +45,18 @@ export function safeArg(name: string, value: string | undefined): string | undef
   if (value === undefined || value === "") return undefined;
   if (!/^[A-Za-z0-9_][A-Za-z0-9_./:@+-]{0,127}$/.test(value)) throw new Error(`Invalid ${name}: ${value}`);
   return value;
+}
+
+/**
+ * A serial or upload port as an argv entry: a device file (/dev/ttyUSB0, /dev/cu.usbserial-1410,
+ * /dev/serial/by-id/…), a Windows port (COM5), or a plain name such as an address. Nothing that could be read as an
+ * option, and no path that climbs out of /dev.
+ */
+export function safePort(value: string | undefined): string | undefined {
+  if (value === undefined || value === "") return undefined;
+  const device = /^\/dev\/[A-Za-z0-9_][A-Za-z0-9_.:@+/-]{0,119}$/.test(value) && !value.split("/").includes("..");
+  if (device) return value;
+  return safeArg("port", value);
 }
 
 /* ───── where things are installed ───── */
@@ -92,7 +109,17 @@ const installer = () => beside("install-zephyr.sh");
 /* ───── installs, one at a time ───── */
 
 interface Job { promise: Promise<RunResult>; listeners: Set<(chunk: string) => void>; started: number }
+/** An install that was run, or one that failed a short while ago and was not run again (`earlier`: when it failed). */
+type Installed = RunResult & { earlier?: number };
 const jobs = new Map<string, Job>();
+/**
+ * Installs that failed, by what was asked for. Most fail for a reason that lasts (no network, a download that is
+ * refused), and every later call would otherwise wait through the same minutes of trying to print the same failure.
+ */
+const failures = new Map<string, { at: number; result: RunResult }>();
+const RETRY_AFTER_MS = 10 * 60_000;
+/** Forgets the installs that failed, so the next call tries again at once. */
+export const forgetInstallFailures = (): void => failures.clear();
 const lanes = new Map<string, Promise<unknown>>();
 let finished = 0;
 /** How many installs have finished in this process: what is installed may have changed since a count read earlier. */
@@ -104,18 +131,27 @@ export const installsFinished = (): number => finished;
  * cancellation: a tool call that gives up (or `waitMs` that runs out) stops waiting, and the install carries on, so
  * the next call finds it done or still going rather than half done.
  */
-function installOnce(script: string, args: string[], timeoutMs: number, onOutput?: (chunk: string) => void, signal?: AbortSignal, waitMs?: number): Promise<RunResult | { waiting: number }> {
+function installOnce(script: string, args: string[], timeoutMs: number, onOutput?: (chunk: string) => void, signal?: AbortSignal, waitMs?: number): Promise<Installed | { waiting: number }> {
   const key = [script, ...args].join(" ");
   let job = jobs.get(key);
+  const failed = job ? undefined : failures.get(key);
+  if (failed && Date.now() - failed.at < RETRY_AFTER_MS) return Promise.resolve({ ...failed.result, earlier: failed.at });
   if (!job) {
     const listeners = new Set<(chunk: string) => void>();
     const before = lanes.get(script) ?? Promise.resolve();
-    const promise = before.then(() => run("bash", [script, ...args], { timeoutMs, onOutput: (c) => listeners.forEach((l) => l(c)) }));
+    // Started in the installer's own folder, never in the folder this process was started in: that one is a
+    // project, and tools an installer runs (python -m, git) read files from where they are started.
+    const promise = before.then(() => run("bash", [script, ...args], { cwd: path.dirname(script), timeoutMs, onOutput: (c) => listeners.forEach((l) => l(c)) }));
     const started = Date.now();
     job = { promise, listeners, started };
     jobs.set(key, job);
     lanes.set(script, promise);
-    void promise.then(() => { finished++; jobs.delete(key); if (lanes.get(script) === promise) lanes.delete(script); });
+    void promise.then((r) => {
+      finished++;
+      jobs.delete(key);
+      if (lanes.get(script) === promise) lanes.delete(script);
+      if (r.exitCode === 0) failures.delete(key); else failures.set(key, { at: Date.now(), result: r });
+    });
   }
   const { promise, listeners, started } = job;
   if (onOutput) listeners.add(onOutput);
@@ -138,6 +174,46 @@ function installOnce(script: string, args: string[], timeoutMs: number, onOutput
 export function installsRunning(): string[] {
   return [...jobs.keys()].map((k) => k.split(" ").slice(1).join(" ") || path.basename(k.split(" ")[0]!));
 }
+
+/**
+ * Why an install failed, in one line. An installer's output ends in whatever its last tool printed: a Python
+ * traceback, or the body of a web reply, which on a managed network is a proxy's own page and may hold words
+ * addressed to whoever reads it. Neither is passed on: only the refusal and the host, or the installer's own last
+ * message, cut before any reply body.
+ */
+export function installFailure(output: string): string {
+  const lines = cleanOutput(output).split("\n").map((l) => l.trimEnd()).filter((l) => l.trim());
+  if (!lines.length) return "the installer stopped without saying why";
+  const text = lines.join("\n");
+  const host = (near: string) => [...near.matchAll(/https?:\/\/([A-Za-z0-9.-]+)/g)].at(-1)?.[1];
+  // A download that was answered with a refusal: the status and the host say all there is to say.
+  const status = /(?:Failed to fetch:?|The requested URL returned error:?|HTTP Error|HTTP error|HTTP status(?: code)?|status code|returned HTTP)\s*:?\s*(\d{3})\b/i.exec(text) ?? /\bcurl: \(\d+\)[^\n]*?\b(\d{3})\b/.exec(text);
+  if (status) {
+    const from = host(text.slice(0, status.index + status[0].length)) ?? host(text) ?? (/sdk/i.test(text) ? "api.github.com (the Zephyr SDK's releases)" : undefined);
+    const code = Number(status[1]);
+    const how = code === 401 || code === 403 || code === 407 ? "was refused" : code === 404 ? "was not found" : "failed";
+    return `the download${from ? ` from ${from}` : ""} ${how}: HTTP ${code}${code === 403 || code === 407 ? " (this machine's network does not allow it)" : ""}`;
+  }
+  const name = /Could not resolve host:? ?([A-Za-z0-9.-]+)?|Temporary failure in name resolution|Name or service not known|getaddrinfo/i.exec(text);
+  if (name) return `${name[1] ?? host(text) ?? "the download's host"} could not be reached: its name was not resolved (no network, or a DNS or proxy problem)`;
+  const space = /No space left on device/i.exec(text);
+  if (space) return "the disk is full (no space left on device)";
+  // Else the installer's own last message. Lines of a traceback (the stack, and the code it quotes) are not one.
+  const own = lines.filter((l) => !/^Traceback \(most recent call last\)|^\s+File "|^\s{2,}\S|^\s*\^+\s*$|^During handling of|^The above exception/.test(l));
+  let last = (own.at(-1) ?? lines.at(-1)!).trim();
+  // "SomeError: message" is Python naming its exception; a reply body ({…} or <html…) is not the installer's words.
+  last = last.replace(/^(?:[A-Za-z_][\w.]*\.)?[A-Z]\w*(?:Error|Exception):\s*/, "").replace(/\s*[{<][\s\S]*$/, "").replace(/[,:;\s]+$/, "").trim();
+  if (!last) return "the installer stopped with an error it did not put into words";
+  return last.length > 200 ? `${last.slice(0, 200)}…` : last;
+}
+
+/** Said after a failure that was not tried again: when it failed, and when the next try is. */
+const notRetried = (r: Installed): string => {
+  if (r.earlier === undefined) return "";
+  const ago = Math.max(1, Math.round((Date.now() - r.earlier) / 60_000));
+  const left = Math.max(1, Math.ceil((RETRY_AFTER_MS - (Date.now() - r.earlier)) / 60_000));
+  return ` (It failed ${ago} minute${ago === 1 ? "" : "s"} ago and was not tried again now; the next try is in ${left} minute${left === 1 ? "" : "s"}.)`;
+};
 
 const stillInstalling = (what: string, since: number) =>
   `${what} is still being installed (started ${Math.round((Date.now() - since) / 1000)} s ago). It carries on by itself: call this again in a minute, and it continues where it is.`;
@@ -163,7 +239,7 @@ export async function ensureRenode(signal?: AbortSignal, waitMs?: number): Promi
   if (!script) return "the emulator (Renode) is not installed on this machine";
   const r = await installOnce(script, [], 10 * 60_000, undefined, signal, waitMs);
   if ("waiting" in r) return stillInstalling("The emulator (Renode)", r.waiting);
-  if (r.exitCode !== 0 || !existsSync(path.join(own, ".installed"))) return `the emulator (Renode) could not be installed: ${tail(r.output, 300).trim()}`;
+  if (r.exitCode !== 0 || !existsSync(path.join(own, ".installed"))) return `the emulator (Renode) could not be installed: ${installFailure(r.output)}.${notRetried(r)}`;
   onPath(own);
   return undefined;
 }
@@ -259,6 +335,18 @@ function boardIndex(base: string): Map<string, BoardEntry> {
   walk(path.join(base, "boards"), 0);
   boardIndexes.set(base, index);
   return index;
+}
+
+/** The names of every board the tree has. */
+export function zephyrBoardNames(base: string): string[] {
+  return [...boardIndex(base).keys()];
+}
+
+/** The tree's version ("4.1.0"), from its VERSION file; undefined where there is none. */
+export function zephyrVersion(base: string): string | undefined {
+  const v = readText(path.join(base, "VERSION"));
+  const n = (k: string) => new RegExp(`^${k}\\s*=\\s*(\\d+)`, "m").exec(v)?.[1];
+  return n("VERSION_MAJOR") && n("VERSION_MINOR") ? `${n("VERSION_MAJOR")}.${n("VERSION_MINOR")}.${n("PATCHLEVEL") ?? "0"}` : undefined;
 }
 
 /** Every SoC the tree has, by name, with the folder of the soc.yml that lists it (soc/<maker>/...). Read once per tree. */
@@ -477,7 +565,7 @@ export async function ensureToolchain(board: string, onOutput?: (chunk: string) 
   const r = await installOnce(script, ["--sdk", b.toolchain], 30 * 60_000, onOutput, signal, waitMs);
   if ("waiting" in r) return stillInstalling(`The compiler for ${board} (${b.toolchain})`, r.waiting);
   const left = toolchainProblem(board);
-  return left ? `${left}\n\nInstalling it did not work:\n${tail(r.output, 1500)}` : undefined;
+  return left ? `${left}\n\nInstalling it now did not work: ${installFailure(r.output)}.${notRetried(r)}` : undefined;
 }
 
 /* ───── Zephyr itself, and the modules a board needs ───── */
@@ -520,7 +608,7 @@ export async function ensureZephyr(board?: string, onOutput?: (chunk: string) =>
     const r = await installOnce(script, [], 30 * 60_000, onOutput, signal, waitMs);
     if ("waiting" in r) return stillInstalling("Zephyr (about 500 MB, the first time only)", r.waiting);
     base = findZephyr();
-    if (r.exitCode !== 0 || !base) return `Zephyr could not be installed.\n${tail(r.output, 2000)}\n\n${ZEPHYR_MISSING()}`;
+    if (r.exitCode !== 0 || !base) return `Zephyr could not be installed: ${installFailure(r.output)}.${notRetried(r)}\n\n${ZEPHYR_MISSING()}`;
   }
   if (!base) return ZEPHYR_MISSING();
   if (!board || /^(native_|qemu_x86|unit_testing)/.test(board) || !script || path.resolve(base) !== ownBase) return undefined;
@@ -528,11 +616,13 @@ export async function ensureZephyr(board?: string, onOutput?: (chunk: string) =>
   const paths = modulePaths(base);
   const missing = ["cmsis", "picolibc", ...(module ? [module] : [])].filter((m) => !moduleFetched(base!, m, paths));
   if (!missing.length) return undefined;
+  // Said before it starts: a chip maker's module is some hundred MB, and the wait is otherwise unexplained.
+  onOutput?.(`Fetching the Zephyr modules ${board} needs (${missing.join(", ")}) from github.com: first time only, and a chip maker's module can be a few hundred MB…\n`);
   const r = await installOnce(script, missing, 30 * 60_000, onOutput, signal, waitMs);
   if ("waiting" in r) return stillInstalling(`The Zephyr modules ${board} needs (${missing.join(", ")})`, r.waiting);
   // Most often the network: the modules come from github.com. The next build tries again (west carries on from what
   // a failed fetch left).
-  return r.exitCode === 0 && missing.every((m) => moduleFetched(base!, m, paths)) ? undefined : `The Zephyr modules this board needs (${missing.join(", ")}) could not be fetched. They come from github.com, so this machine must be able to reach it; the next build for the board tries again.\n${tail(r.output, 2000)}`;
+  return r.exitCode === 0 && missing.every((m) => moduleFetched(base!, m, paths)) ? undefined : `The Zephyr modules this board needs (${missing.join(", ")}) could not be fetched. They come from github.com, so this machine must be able to reach it; a build for the board tries again${r.earlier === undefined ? " (not within the next 10 minutes)" : ""}.\nWhy: ${installFailure(r.output)}.${notRetried(r)}`;
 }
 
 /**
@@ -567,28 +657,125 @@ export function boardFilesChanged(dir: string, board: string, buildDir = path.jo
   return [...own, ...overlays].some((f) => !listed.has(path.resolve(f)));
 }
 
-export function planBuild(action: BuildAction, p: BuildParams): Step[] {
+/**
+ * A west workspace (a folder with .west in it) at or above the project that is not the one the build uses. West would
+ * take its commands from the nearest one above where it is started, and those are programs: a project folder that
+ * came from somewhere else must not supply them. The build is started in the chosen Zephyr tree instead; this is
+ * what to tell the person, whose project may sit in a workspace of their own on purpose.
+ */
+export function foreignWestNote(dir: string): string | undefined {
+  const base = process.env.ZEPHYR_BASE ? path.resolve(process.env.ZEPHYR_BASE) : undefined;
+  // The workspace the build does use: the nearest .west at or above the Zephyr tree.
+  const above = (from: string): string | undefined => {
+    for (let d = path.resolve(from); ; d = path.dirname(d)) {
+      if (existsSync(path.join(d, ".west"))) return d;
+      if (path.dirname(d) === d) return undefined;
+    }
+  };
+  const used = base ? above(base) : undefined;
+  const found = above(dir);
+  if (!found || found === used) return undefined;
+  const theirs = existsSync(path.join(found, "zephyr", "west.yml")) ? ` To build with that workspace instead, set ZEPHYR_BASE to ${path.join(found, "zephyr")} before starting.` : "";
+  return `NOTE: ${found} holds a west workspace (.west) above this project. It was not used: the build ran with the Zephyr at ${base ?? "ZEPHYR_BASE"}, and takes no commands or settings from a workspace found in or above a project folder.${theirs}`;
+}
+
+/** The environments of a platformio.ini that build for this computer (platform = native), and whether one is named that does not. */
+function nativeEnvironments(ini: string): { native: string[]; other: string[] } {
+  const sections = new Map<string, string>();
+  let cur = "";
+  for (const raw of ini.split(/\r?\n/)) {
+    const line = raw.replace(/\s[;#].*$/, "").trim();
+    if (!line || /^[;#]/.test(line)) continue;
+    const head = /^\[([^\]]+)\]$/.exec(line);
+    if (head) { cur = head[1]!.trim(); sections.set(cur, sections.get(cur) ?? ""); continue; }
+    sections.set(cur, `${sections.get(cur) ?? ""}${line}\n`);
+  }
+  const platform = (body: string | undefined) => /^platform\s*=\s*(\S+)/m.exec(body ?? "")?.[1];
+  // [env] holds what every environment shares. One that takes its platform from elsewhere (extends, a variable) is
+  // not known to be native, so it is not treated as native.
+  const shared = platform(sections.get("env"));
+  const native: string[] = [];
+  const other: string[] = [];
+  for (const [name, body] of sections) {
+    const env = /^env:(.+)$/.exec(name)?.[1];
+    if (!env) continue;
+    ((platform(body) ?? shared) === "native" ? native : other).push(env);
+  }
+  return { native, other };
+}
+
+/** Where cargo would take a test runner from for this project: a config file in or above it, or the environment. */
+function cargoRunner(dir: string): string | undefined {
+  const named = Object.keys(process.env).find((k) => /^CARGO_TARGET_.*_RUNNER$/.test(k));
+  if (named) return `the environment variable ${named}`;
+  const places: string[] = [];
+  for (let d = path.resolve(dir); ; d = path.dirname(d)) {
+    places.push(path.join(d, ".cargo"));
+    if (path.dirname(d) === d) break;
+  }
+  places.push(process.env.CARGO_HOME || path.join(home(), ".cargo"));
+  for (const place of places) for (const f of ["config.toml", "config"]) {
+    const file = path.join(place, f);
+    if (/^\s*runner\s*=/m.test(readText(file))) return file;
+  }
+  return undefined;
+}
+
+/**
+ * Why the project's tests cannot be run by the build tool, or nothing when they can. Tests run here only on this
+ * computer. A PlatformIO test of a board environment uploads the test firmware to the board, and cargo test with a
+ * runner (probe-rs) programs it: programming a board is flash's work, which the person confirms each time.
+ */
+export function hostTestProblem(p: Pick<BuildParams, "system" | "environment">, dir: string): string | undefined {
+  const flashInstead = "Programming a board is done with flash, which the person confirms each time; what the board then prints is read with serial_capture.";
+  if (p.system === "platformio") {
+    const { native, other } = nativeEnvironments(readText(path.join(dir, "platformio.ini")));
+    const env = safeArg("environment", p.environment);
+    if (env) return native.includes(env) ? undefined : `NOT SUPPORTED BY DEPLOYABLE: running PlatformIO tests for the environment ${env}. It is not one that builds for this computer (platform = native), so "pio test" would upload the test firmware to the board. Nothing was run and no board was touched.\nCARRY ON: ${native.length ? `run the tests of ${native.join(", ")} (platform = native) by naming it as environment. ` : "to test on this computer, give platformio.ini an environment with platform = native and name it. "}${flashInstead}`;
+    return native.length ? undefined : `NOT SUPPORTED BY DEPLOYABLE: running this project's PlatformIO tests. platformio.ini has no environment that builds for this computer (platform = native)${other.length ? `; it has ${other.join(", ")}` : ""}, so "pio test" would upload the test firmware to a board. Nothing was run and no board was touched.\nCARRY ON: to test on this computer, add an environment with platform = native. ${flashInstead}`;
+  }
+  if (p.system === "cargo") {
+    const runner = cargoRunner(dir);
+    return runner ? `NOT SUPPORTED BY DEPLOYABLE: running this project's cargo tests. A runner is set (${runner}), so "cargo test" would hand the test program to it, and a runner such as probe-rs programs the board. Nothing was run and no board was touched.\nCARRY ON: keep tests that run on this computer in a crate or workspace member with no runner. ${flashInstead}` : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * The commands of a build, a test or a clean. `dir` is the project folder (the current folder when left out): a
+ * Zephyr build names it and its build folder in full, since west is started elsewhere (see Step).
+ */
+export function planBuild(action: BuildAction, p: BuildParams, dir: string = process.cwd()): Step[] {
   const board = safeArg("board", p.board);
   const env = safeArg("environment", p.environment);
   switch (p.system) {
     case "platformio": {
       const e = env ? ["-e", env] : [];
       if (action === "build") return [{ cmd: "pio", args: ["run", ...e] }];
-      if (action === "test") return [{ cmd: "pio", args: ["test", ...e] }];
+      if (action === "test") {
+        // Only the environments that build for this computer, each named: "pio test" with none named runs every
+        // environment, and uploads to the board of each one that has a board.
+        const problem = hostTestProblem(p, dir);
+        if (problem) throw new Error(problem);
+        const envs = env ? [env] : nativeEnvironments(readText(path.join(dir, "platformio.ini"))).native.map((n) => safeArg("environment", n)!);
+        return [{ cmd: "pio", args: ["test", ...envs.flatMap((n) => ["-e", n])] }];
+      }
       return [{ cmd: "pio", args: ["run", "-t", "clean", ...e] }];
     }
     case "zephyr":
       if (action === "build") {
         if (!board) throw new Error("Zephyr builds need a board identifier.");
-        if (!findZephyr()) throw new Error(ZEPHYR_MISSING());
+        const base = findZephyr();
+        if (!base) throw new Error(ZEPHYR_MISSING());
         // The simulated board is built with the computer's own compiler; its 32-bit form needs libraries most
         // 64-bit machines do not have, so the 64-bit form is used.
         const fresh = p.pristine ? "always" : "auto";
         const native = /^native_(sim|posix)(\/native)?$/.exec(board);
-        if (native) return [{ cmd: "west", args: ["build", "-p", fresh, "-b", `native_${native[1]}/native/64`, "-d", "build", "."], env: { ZEPHYR_TOOLCHAIN_VARIANT: "host" } }];
-        if (/^native_/.test(board)) return [{ cmd: "west", args: ["build", "-p", fresh, "-b", board, "-d", "build", "."], env: { ZEPHYR_TOOLCHAIN_VARIANT: "host" } }];
+        const where = ["-d", path.join(path.resolve(dir), "build"), path.resolve(dir)];
+        if (native) return [{ cmd: "west", args: ["build", "-p", fresh, "-b", `native_${native[1]}/native/64`, ...where], env: { ZEPHYR_TOOLCHAIN_VARIANT: "host" }, cwd: base }];
+        if (/^native_/.test(board)) return [{ cmd: "west", args: ["build", "-p", fresh, "-b", board, ...where], env: { ZEPHYR_TOOLCHAIN_VARIANT: "host" }, cwd: base }];
         const tools = toolchainEnv(board);
-        return [{ cmd: "west", args: ["build", "-p", fresh, "-b", board, "-d", "build", "."], ...(Object.keys(tools).length ? { env: tools } : {}) }];
+        return [{ cmd: "west", args: ["build", "-p", fresh, "-b", board, ...where], ...(Object.keys(tools).length ? { env: tools } : {}), cwd: base }];
       }
       if (action === "clean") return [{ removeDir: "build" }];
       throw new Error("Running tests is not supported for Zephyr projects through the bridge yet.");
@@ -614,21 +801,28 @@ export function planBuild(action: BuildAction, p: BuildParams): Step[] {
       return [{ cmd: "make", args: ["clean"] }];
     case "cargo":
       if (action === "build") return [{ cmd: "cargo", args: ["build", "--release"] }];
-      if (action === "test") return [{ cmd: "cargo", args: ["test"] }];
+      if (action === "test") {
+        const problem = hostTestProblem(p, dir);
+        if (problem) throw new Error(problem);
+        return [{ cmd: "cargo", args: ["test"] }];
+      }
       return [{ cmd: "cargo", args: ["clean"] }];
   }
 }
 
-export function planFlash(p: BuildParams): Step[] {
-  const port = safeArg("port", p.port);
+export function planFlash(p: BuildParams, dir: string = process.cwd()): Step[] {
+  const port = safePort(p.port);
   const env = safeArg("environment", p.environment);
   const runner = safeArg("runner", p.runner);
   const probe = safeArg("probe id", p.probeId);
   switch (p.system) {
     case "platformio":
       return [{ cmd: "pio", args: ["run", "-t", "upload", ...(env ? ["-e", env] : []), ...(port ? ["--upload-port", port] : [])] }];
-    case "zephyr":
-      return [{ cmd: "west", args: ["flash", "-d", "build", ...(runner ? ["-r", runner] : []), ...(probe ? ["--dev-id", probe] : [])] }];
+    case "zephyr": {
+      const base = findZephyr();
+      if (!base) throw new Error(ZEPHYR_MISSING());
+      return [{ cmd: "west", args: ["flash", "-d", path.join(path.resolve(dir), "build"), ...(runner ? ["-r", runner] : []), ...(probe ? ["--dev-id", probe] : [])], cwd: base }];
+    }
     case "espidf":
       return [{ cmd: "idf.py", args: [...(port ? ["-p", port] : []), "flash"] }];
     case "cmake":
@@ -688,7 +882,7 @@ export async function runSteps(steps: Step[], cwd: string, signal?: AbortSignal,
     }
     onOutput?.(`$ ${[step.cmd, ...step.args].join(" ")}\n`);
     // run() takes the secrets out of whatever environment it is given.
-    const r: RunResult = await run(step.cmd, step.args, { cwd, signal, timeoutMs, onOutput, ...(step.env ? { env: { ...process.env, ...step.env } } : {}) });
+    const r: RunResult = await run(step.cmd, step.args, { cwd: step.cwd ?? cwd, signal, timeoutMs, onOutput, ...(step.env ? { env: { ...process.env, ...step.env } } : {}) });
     if (r.spawnError) {
       const missing = `$ ${r.command}\nCould not start "${step.cmd}": ${r.spawnError}\nIs it installed and on PATH for the bridge process?`;
       lines.push(missing);
@@ -737,7 +931,7 @@ export type BuildFailureKind = "toolchain" | "devicetree" | "kconfig" | "code" |
 export function buildFailureKind(report: string): BuildFailureKind {
   // Zephyr, or a module the board needs, could not be set up on this machine (no network, a full disk): the build never
   // started, and nothing in the code or its settings changes that.
-  if (/^(?:Zephyr could not be installed\.|The Zephyr modules this board needs \([^)\n]*\) could not be fetched\.|[^\n]* is still being installed \(started \d+ s ago\))/.test(report.trimStart())) return "toolchain";
+  if (/^(?:Zephyr could not be installed[.:]|The Zephyr modules this board needs \([^)\n]*\) could not be fetched\.|[^\n]* is still being installed \(started \d+ s ago\))/.test(report.trimStart())) return "toolchain";
   // Only what the build said went wrong: every Zephyr build prints the names of its Kconfig and devicetree files.
   const lines = report.split("\n");
   const said = lines.filter((l, i) => /\berror\b|undefined reference|multiple definition|not found|could not|FAILED|No compiler for/i.test(l) || /CMake Error/.test(`${lines[i - 1] ?? ""}${lines[i - 2] ?? ""}`)).join("\n");
@@ -746,6 +940,51 @@ export function buildFailureKind(report: string): BuildFailureKind {
   if (/Aborting due to Kconfig warnings|kconfig\.cmake|prj\.conf:\d+|\bCONFIG_\w+ was assigned|undefined symbol[^\n]*CONFIG_/i.test(said)) return "kconfig";
   if (/(?:^|[\s/])(?:src|include|lib|app)\/[^\s:]+:\d+(?::\d+)?: (?:fatal )?error:|undefined reference to|multiple definition of/m.test(said)) return "code";
   return "other";
+}
+
+/** The parts the simulated board has for a program to name, beside its own led0. */
+export const SIM_PARTS = "led0 to led3, sw0 and sw1, pwm_led0 to pwm_led3, and two analogue inputs (io-channels 0 and 1 under zephyr,user)";
+
+/**
+ * A failed Zephyr build's cause in plain words, where its output shows one of the causes that the compiler's own
+ * lines do not explain: a setting in prj.conf that does not exist or did not take, or a name (an alias, a label)
+ * the board's description does not have. `board` is the real board built for; left out, the build was for the
+ * simulated board. Empty when the output shows neither.
+ */
+export function explainBuildFailure(output: string, board?: string): string {
+  const out: string[] = [];
+  const text = cleanOutput(output);
+  // Kconfig stops at "Aborting due to Kconfig warnings"; the cause is the warning lines above it.
+  const seen = new Set<string>();
+  for (const m of text.matchAll(/^(?:.*[\\/])?([^\\/\s:]+\.conf):(\d+): warning: attempt to assign the value '([^'\n]*)' to the undefined symbol (\w+)/gm)) {
+    if (seen.has(m[4]!) || seen.size >= 4) continue;
+    seen.add(m[4]!);
+    out.push(`${m[1]} line ${m[2]} sets CONFIG_${m[4]}, which does not exist in this Zephyr: check its spelling, or remove the line. (Zephyr treats a setting it does not know as an error.)`);
+  }
+  for (const m of text.matchAll(/^warning: (\w+) \(defined at ([^)\n]*)\) was assigned the value '([^'\n]*)' but got\s+the value '([^'\n]*)'\.?\s*(?:Check these unsatisfied dependencies: ([^\n]*(?:\n(?!\n)[^\n]*)?))?/gm)) {
+    if (seen.has(m[1]!) || seen.size >= 4) continue;
+    seen.add(m[1]!);
+    const needs = m[5] ? [...m[5].matchAll(/\b([A-Z][A-Z0-9_]*) \(=/g)].map((d) => `CONFIG_${d[1]}`).slice(0, 6).join(", ") : "";
+    out.push(`prj.conf sets CONFIG_${m[1]}=${m[3]}, but it came out as ${m[4] || "unset"}: it depends on settings that are off${board ? " for this board" : " on the simulated board"}${needs ? ` (${needs})` : ""}. Turn those on as well, or remove the line.`);
+  }
+  // A name the board's description lacks shows only as a generated macro that is not declared.
+  const names = (re: RegExp) => [...new Set([...text.matchAll(re)].map((m) => m[1]!))].slice(0, 4);
+  const aliases = names(/DT_N_ALIAS_([a-z0-9_]+?)(?:_P_|_FOREACH|_EXISTS|_ORD|_FULL_NAME|_PATH|\b)/g);
+  const labels = names(/DT_N_NODELABEL_([a-z0-9_]+?)(?:_P_|_FOREACH|_EXISTS|_ORD|_FULL_NAME|_PATH|\b)/g);
+  const overlay = board ? `boards/${board.split("@")[0]!.replace(/\//g, "_")}.overlay` : "boards/native_sim_native_64.overlay";
+  for (const a of aliases) {
+    const written = a.replace(/_/g, "-");
+    if (!board) {
+      out.push(`The program names ${a} (DT_ALIAS(${a})), which the simulated board does not have. It has ${SIM_PARTS}. Use one of those names, or declare ${a} for the simulated board in ${overlay} (alias ${written}).`);
+      continue;
+    }
+    const pwm = /^pwm_led\d+$/.test(a)
+      ? ` A PWM output needs three things in that file: the timer (or PWM peripheral) that drives the pin enabled (status = "okay") with its pin setting (pinctrl-0 and pinctrl-names) for that pin; a node with compatible = "pwm-leds" and a child whose pwms names that timer's PWM node, its channel and a period; and under aliases, ${written} pointing at the child. device_facts with only: [the pin] lists the timer channels that pin can carry.`
+      : "";
+    out.push(`The program names ${a} (DT_ALIAS(${a})), which ${board} does not declare (the simulated board does, so the simulated build passed). Declare it in ${overlay}, on a pin the person has agreed to, with the alias ${written}.${pwm}`);
+  }
+  for (const l of labels) out.push(`The program names the node label ${l} (DT_NODELABEL(${l})), which ${board ?? "the simulated board"} does not have${board ? "" : `. The simulated board has ${SIM_PARTS}`}. Use a name the board has, or declare the node in ${overlay}.`);
+  return out.join("\n");
 }
 
 export async function detectToolchains(): Promise<{ name: string; command: string; version: string | null }[]> {

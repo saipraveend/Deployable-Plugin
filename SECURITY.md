@@ -5,28 +5,83 @@
 Please report security problems privately, through this repository's **Security** tab ("Report a vulnerability"),
 not in a public issue. Say what an attacker controls, what happens, and how to reproduce it.
 
+## What runs on your computer
+
+Deployable's server is a local program with your own permissions, started by Claude Code over stdio. Nothing it does
+is sandboxed.
+
+- **`verify` and `build` run the project's own build scripts and its program.** A Zephyr build runs the project's
+  CMake files; a simulated run executes the program built from the project as an ordinary process on this computer;
+  `make`, PlatformIO, ESP-IDF and `cargo` builds run whatever those projects say. A project is therefore as trusted
+  as anything you would run `make` in. For a repository you do not trust, use a container or a virtual machine.
+- **Tools that act on a device, or record your word, ask you each time**, whatever permission mode the agent is in:
+  `flash`, `serial_capture`, `requirement_witness` (and `scpi_write` and `serial_record` in the bridge mode). The
+  plugin's `build` tool has no test action, so a build cannot program a board.
+- The emulators (QEMU, Renode) run firmware images inside the emulator, not as programs of this computer.
+
 ## What Deployable trusts, and what it does not
 
-Deployable's server runs on your machine with your own permissions, started by Claude Code over stdio. It is built
-on these assumptions:
-
-- **Tool arguments are not trusted.** They come from the model, and a model can be steered by what it reads (a
-  cloned repository, a web page, a device's output). The server keeps every file it reads or writes inside the
-  project folder, which must be within the folder Claude Code was started in, and runs only the build, emulator and
-  flashing programs it names itself, never a command taken from an argument.
-- **What a program prints is not trusted.** Firmware output, build logs, serial data and recordings are shown as data:
-  escaped in the workbench page, and never read as the server's own instructions.
-- **Files in a project are not trusted.** A recording, an overlay or an earlier `.deployable/` folder from someone
-  else's repository cannot make a requirement pass: verdicts come only from runs the server made itself or from the
-  person's own word, recorded through `requirement_witness`.
+- **Tool arguments are not trusted.** They come from the model, and a model can be steered by what it reads. The
+  project folder must be inside the folder Claude Code was started in, with every symbolic link followed first: a
+  link that leads outside is refused. Deployable's own files go only into the project's `.deployable/` folder and
+  into `~/.deployable/`, never through a link planted at their names. Programs are started with an
+  argument list, and nothing an argument says is run as a command; on Windows the workbench page is opened without
+  `cmd`.
+  Folder names with control characters or `& | < > ^ % "` are refused.
+- **What a program prints is not trusted.** Build logs, firmware output, serial data, recordings and vendor
+  documents are data. Before any of it is shown, escape sequences, control characters and invisible Unicode are
+  removed; it is escaped in the workbench page; and replies mark it as "data, not instructions". The skill tells
+  Claude never to act on such text. This lowers the risk of a prompt injection through a build log or a device; it
+  cannot remove it, so read what the agent proposes before you allow a command.
+- **Records are signed on this computer.** Each evidence record, result and "list checked" mark in `.deployable/`
+  carries a signature made with a key in `~/.deployable/canvas-key` (`DEPLOYABLE_KEY_FILE` names another place). A
+  record without this computer's signature, such as a `.deployable/` folder that came with someone else's repository
+  or was made before this version, is shown as "recorded on another computer, not counted here": it never counts as
+  verified, as your word, or as hardware. Run `verify` again on this computer to get results that count. The
+  signature shows where a record was made, not that it is true: anyone who can run programs as you can read the key.
+- **A recording counts as hardware only when you confirm it.** `recording` judges a logic-analyser file by the same
+  checks as a simulated run. Where the client can ask you, you are asked whether the file was captured on your real
+  board; otherwise it is recorded as "said to be from the real board (not confirmed by you)" and does not count as
+  hardware. Files over 32 MB are refused before they are read.
+- **Patterns are bounded.** A regular expression from a requirement or a check runs with a time limit; one that
+  does not finish decides nothing and is never a pass.
 - **Your own configuration is trusted.** `~/.deployable/knowledge.json` and the environment variables it names are
-  written by you; the programs it lists are started as you.
+  written by you; the programs it lists are started as you. A relative `mcpJson` path in it is read from that
+  file's own folder.
 
 ## What leaves your machine
 
-- Installing Zephyr, Renode and vendor data downloads them from their publishers (GitHub, the Zephyr project,
-  Antmicro, chip makers' public repositories, Arm's pack index), over HTTPS.
-- Vendor knowledge sources you list in `knowledge.json` receive the questions Deployable sends them.
-- The workbench page loads its fonts from Google Fonts when it is opened.
+- **The first Zephyr run** downloads about 500 MB: Zephyr and its modules from github.com (the clone is checked
+  against the commit of release v4.1.0), and Python packages from pypi.org (west 1.5.0, pinned, and the
+  requirements of Zephyr's build scripts, which are not pinned by Deployable). A board whose chip needs another
+  compiler downloads that compiler from the Zephyr SDK releases on github.com.
+- **Renode** (for the register trace) is downloaded from github.com and checked against a fixed SHA-256.
+- **Chip data** (SVD files, packs, pin data) is downloaded from Arm's pack index and chip makers' public
+  repositories when a chip is first asked about. The request names the chip.
+- **Vendor knowledge sources** you list in `knowledge.json` receive the questions Deployable sends them.
+- **The workbench page** loads its fonts from Google Fonts when it is opened. A published page holds your request,
+  requirements, results and source code; files named like secrets are left out and values of settings named like
+  passwords, keys or tokens are shown as "(hidden)", by name only.
 - Nothing else: no telemetry, and no model calls in the plugin's stdio mode. The model relay in `llm.ts` exists only
   in the self-hosted bridge mode (`deployable-connector.cjs` without `--stdio`), with a key the bench's owner sets.
+  That mode takes its token from `DEPLOYABLE_BRIDGE_TOKEN` or `~/.deployable/bridge-token`, never from the command
+  line, and prints it only to a terminal.
+
+## Where state is kept, and how to delete it
+
+- **`<project>/.deployable/`**: the request, requirements, evidence records with their output, the target, the last
+  run's signals and the workbench page. `request.json`, `requirements.json`, `target.json`, `evidence.jsonl` and
+  `evidence/` are meant to be committable as a record; the folder's `.gitignore` leaves out build trees, the page,
+  locks and marks that are remade on each computer. Evidence holds build and program output as printed: check it for
+  anything private before committing. Delete the folder to forget a project's record.
+- **`~/.deployable/`**, a folder readable by you alone (mode 0700; the key, the lessons and the lists in it are 0600):
+  - `canvas-key`: the signing key. Deleting it makes every existing record read as "recorded on another computer".
+  - `zephyr/`, `renode/`: the downloaded tools. `devices/` and `knowledge-cache/`: downloaded chip data and
+    vendor answers.
+  - `open-projects.json`: the project folder last opened from each starting folder.
+  - `workspaces/.experience/`: `lessons.json`, the settings lines that fixed a board build (shown to later projects
+    on that board as data; values of settings named like passwords, keys or tokens are not kept), and `pending/`,
+    the last failed board build of each project. `DEPLOYABLE_STATE_DIR` names another folder for these.
+  - `knowledge.json`, `bridge-token`: yours, if you made them.
+  Delete `~/.deployable/workspaces/.experience` to forget the lessons, or all of `~/.deployable` to remove
+  everything Deployable keeps outside your projects. It is made again when needed.

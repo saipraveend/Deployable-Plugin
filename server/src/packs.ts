@@ -637,10 +637,10 @@ const NRF51_IRQS: Record<number, string> = {
   24: "SWI4_IRQHandler", 25: "SWI5_IRQHandler",
 };
 
-/** ST's CMSIS headers for a chip family, where the bench has them (see deploy/bench/Dockerfile). */
+/** ST's CMSIS headers for a chip family: fetched by the first build that needs them, at a pinned commit. */
 interface Cmsis {
   family: string; device: string; header: string;
-  /** ST's cmsis-device-<family> release, the same one the bench installs. */
+  /** ST's cmsis-device-<family> release. */
   version: string;
   /** The commit that release's tag names. A tag can be moved; a fetch that lands on any other commit is refused. */
   commit: string;
@@ -733,8 +733,8 @@ ${PINNED("cmsis.tmp/core", CMSIS_CORE_COMMIT, `CMSIS_6 ${CMSIS_CORE_VERSION}`)}
 \t@rm -rf cmsis.tmp && touch $@
 
 # Arm's CMSIS-DSP library (Apache-2.0): optimized math, filters, transforms and control loops for this core. It is
-# linked only when the code includes arm_math.h, and only the functions used end up in the image. The bench has it
-# built in /opt/cmsis/dsp; elsewhere the first build that needs it fetches and builds the same release into cmsis/dsp/.
+# linked only when the code includes arm_math.h, and only the functions used end up in the image. A copy already
+# built in /opt/cmsis/dsp is used; without one, the first build that needs it fetches and builds it into cmsis/dsp/.
 ifneq ($(shell grep -lsE 'arm_math\\.h|dsp/[a-z_]+\\.h' src/*.c src/*.h),)
 DSP_VARIANT = ${dspVariant(cpu)}
 DSP    ?= /opt/cmsis/dsp
@@ -1774,6 +1774,35 @@ export function starterList(): string {
   ].join("\n");
 }
 
+/**
+ * What Deployable can and cannot decide for a bare-metal starter project, said plainly with the files, so nobody
+ * expects the pin checks a Zephyr project gets: it is built with build and run with simulate, what it prints can
+ * decide a requirement, and pin timing is not something Deployable checks for it. Empty for a Zephyr starter.
+ */
+export function bareMetalChecks(p: BoardPack): string {
+  if (p.buildSystem !== "make") return "";
+  const emulated = runsOn(p);
+  return [
+    `HOW THIS IS CHECKED: bare-metal starter projects are built with build and ${emulated ? "run with simulate" : "run on the board only (read the console with serial_capture)"}; verify is for Zephyr projects. Printed output can be decided: give the requirement an expect pattern.`,
+    `NOT SUPPORTED BY DEPLOYABLE: pin timing for bare-metal code (${emulated ? "the emulated run reports the console, not the pins" : "no emulator runs this chip"}).`,
+    "CARRY ON: for a pin-timing requirement use Zephyr with verify, a capture with recording, or the person at the board with requirement_witness. Record no timing result from build or simulate, and tell the person Deployable did not check it.",
+  ].join("\n");
+}
+
+/**
+ * The reply to a request for a starter that does not exist: said in the one form every unsupported thing is said
+ * in, with what does exist, so the caller picks one or goes on without.
+ */
+export function unknownStarterReply(asked: string): string {
+  const name = asked.replace(/[^\x20-\x7e]/g, "?").replace(/\s+/g, " ").trim().slice(0, 60);
+  const ids = (kind: BoardPack["buildSystem"]) => BOARD_PACKS.filter((p) => p.buildSystem === kind).map((p) => p.id).join(", ");
+  return [
+    `NOT SUPPORTED BY DEPLOYABLE: starter code called "${name}" (there is no starter by that name).`,
+    `Deployable has these. Bare-metal: ${ids("make")}. Zephyr project files: ${ids("zephyr")}. Nothing was written.`,
+    "CARRY ON: call starter without a board to see what each one is, and use one that fits the person's chip. If none fits, write the project's own start-up files or use the framework the person asked for, and tell the person Deployable had no checked starter for it.",
+  ].join("\n");
+}
+
 /** Files that only the other kind of starter writes. Left in a folder, they make it look like the other kind of project (prj.conf makes it a Zephyr one). */
 export function otherStarterFiles(p: BoardPack): string[] {
   const mine = new Set(Object.keys(p.files));
@@ -1804,6 +1833,7 @@ export function starterReply(p: BoardPack, opts: { installed?: (command: string)
   return [
     `Wrote ${Object.keys(p.files).join(", ")}.`,
     leanBrief(p),
+    bareMetalChecks(p),
     missing.length ? `Not installed on this computer: ${missing.map((t) => `${t.command} (${t.why})`).join(", ")}. On macOS: ${uniq(missing.map((t) => t.mac)).join("; ")}. On Debian or Ubuntu: sudo apt install ${uniq(missing.map((t) => t.apt)).join(" ")}. Ask the person before installing anything.` : "",
     opts.leftover?.length ? `The folder also holds ${opts.leftover.join(", ")}, from the other kind of starter, which this one does not use${opts.leftover.includes("prj.conf") ? ": with prj.conf there, a build that does not name system make takes the project for a Zephyr one" : ""}. Delete ${opts.leftover.length === 1 ? "it" : "them"} if the person agrees.` : "",
     opts.full ? `\n${p.brief}` : "",

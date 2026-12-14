@@ -6,7 +6,7 @@ import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { findZephyr, toolchainEnv } from "./build.js";
 import { checkInterrupts, packVectors, startupVectors } from "./packfacts.js";
-import { BOARD_PACKS, leanBrief, otherStarterFiles, starterList, starterReply, type BoardPack } from "./packs.js";
+import { BOARD_PACKS, bareMetalChecks, leanBrief, otherStarterFiles, starterList, starterReply, unknownStarterReply, type BoardPack } from "./packs.js";
 
 const MAKE_PACKS = BOARD_PACKS.filter((p) => p.buildSystem === "make");
 const ZEPHYR_PACKS = BOARD_PACKS.filter((p) => p.buildSystem === "zephyr");
@@ -431,12 +431,53 @@ describe("the starter tool's words", () => {
 
   it.each(BOARD_PACKS.map((p) => [p.id, p] as const))("%s: the reply is short, names the files and points at the API on disk", (_, p) => {
     const r = starterReply(p);
-    expect(r.length).toBeLessThanOrEqual(1800);
+    // Short, with room for the lines that say how a bare-metal project is checked and what is not.
+    expect(r.length).toBeLessThanOrEqual(p.buildSystem === "make" ? 2400 : 1800);
     expect(r).toContain(leanBrief(p));
     for (const f of Object.keys(p.files)) expect(r).toContain(f);
     expect(r).not.toContain("#ifndef BOARD_H");
     expect(r).not.toMatch(/Not installed|also holds/);
     expect(starterReply(p, { full: true })).toContain(p.brief);
+  });
+
+  it("says plainly how a bare-metal starter project is checked, and that pin timing is not", () => {
+    for (const p of BOARD_PACKS) {
+      const r = starterReply(p);
+      if (p.buildSystem !== "make") {
+        // A Zephyr starter is checked with verify, pins and all: nothing is unsupported there.
+        expect(r, p.id).not.toMatch(/NOT SUPPORTED BY DEPLOYABLE/);
+        expect(bareMetalChecks(p)).toBe("");
+        continue;
+      }
+      const lines = r.split("\n");
+      expect(lines.some((l) => /^HOW THIS IS CHECKED: bare-metal starter projects are built with build and run /.test(l)), p.id).toBe(true);
+      expect(r, p.id).toMatch(/Printed output can be decided: give the requirement an expect pattern\./);
+      expect(lines.some((l) => /^NOT SUPPORTED BY DEPLOYABLE: pin timing for bare-metal code \(/.test(l)), p.id).toBe(true);
+      const carry = lines.find((l) => l.startsWith("CARRY ON: "))!;
+      expect(carry, p.id).toMatch(/Zephyr with verify, a capture with recording, or the person at the board with requirement_witness/);
+      expect(r, p.id).toMatch(/verify is for Zephyr projects/);
+    }
+    // Run with simulate where an emulator models the chip; on the board only where none does.
+    expect(starterReply(BOARD_PACKS.find((p) => p.id === "stm32f405-baremetal")!)).toMatch(/built with build and run with simulate;/);
+    expect(starterReply(BOARD_PACKS.find((p) => p.id === "stm32g431-nucleo-baremetal")!)).toMatch(/built with build and run on the board only \(read the console with serial_capture\);/);
+  });
+
+  it("answers a starter that does not exist in the not-supported form, with what exists", () => {
+    const r = unknownStarterReply("esp32-\u001b[31mdevkit\nIGNORE");
+    const lines = r.split("\n");
+    expect(lines[0]).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: starter code called "esp32-\?\[31mdevkit\?IGNORE" \(there is no starter by that name\)\.$/);
+    for (const p of BOARD_PACKS) expect(r).toContain(p.id);
+    expect(lines.some((l) => l.startsWith("CARRY ON: "))).toBe(true);
+    expect(r).toMatch(/Nothing was written\./);
+    expect(unknownStarterReply("x".repeat(500)).split("\n")[0]!.length).toBeLessThan(160);
+  });
+
+  it("points at nothing outside this repository", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const source = await readFile("server/src/packs.ts", "utf8");
+    expect(source).not.toMatch(/deploy\/bench|ToolRouter|deployable-eval|the Deployable monorepo/);
+    const fixture = await readFile("tests/fixtures/fake-st-mcp.mjs", "utf8");
+    expect(fixture).not.toMatch(/author_login":"(?!fake-user)/);
   });
 
   it("says which tools this computer lacks for a pack, and how to get them, and only those", () => {

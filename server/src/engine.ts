@@ -1,9 +1,12 @@
 import path from "node:path";
+import { noSerialPortText, notSupportedText, zephyrInstallLimit } from "./support.js";
 import { analyze, pickAnalyzer, type Analyzer } from "./analyze.js";
-import { boardFilesChanged, detectBuildSystem, detectToolchains, ensureToolchain, ensureZephyr, installsFinished, planBuild, planFlash, renodeOnPath, runSteps, safeArg, type BuildAction, type BuildSystem } from "./build.js";
+import { boardFilesChanged, detectBuildSystem, detectToolchains, ensureToolchain, ensureZephyr, explainBuildFailure, foreignWestNote, hostTestProblem, installsFinished, planBuild, planFlash, renodeOnPath, runSteps, safeArg, type BuildAction, type BuildSystem } from "./build.js";
+import { cleanOutput } from "./clean.js";
 import { STEP_NAME, recordEvidence, type Actor, type Evidence, type EvidenceKind, type EvidenceLevel } from "./canvas.js";
 import { scpiExchange, type Instrument } from "./scpi.js";
 import { captureSerial } from "./serial.js";
+import { DATA_NOTE, shownData } from "./signals.js";
 import { simulate, type SimEngine } from "./simulate.js";
 import { readTarget } from "./target.js";
 import { artifactsIn, insideProject } from "./workspace.js";
@@ -182,12 +185,18 @@ export class Engine {
     summary: string,
     command: string,
     detail: Evidence["detail"],
+    /**
+     * What the program or the device itself wrote, apart from this bench's words around it (the command line, the
+     * settings). A requirement's output pattern is matched against this alone, so that it cannot pass on the
+     * bench's own text: a baud rate in the heading is not a baud rate the device printed.
+     */
+    own?: string,
   ): Promise<ActionResult> {
     // The caller gets the short form; the ledger keeps everything, so requirement patterns match the full output.
     const shown = result.brief ?? result.report;
     if (!dir) return { ok: result.ok, report: shown };
     const tools = await this.toolVersions(kind, detail).catch(() => "");
-    const evidence = await recordEvidence(dir, { kind, level, ok: result.ok, summary, command, actor: ctx.actor ?? "agent", ...(ctx.fingerprint ? { fingerprint: ctx.fingerprint } : {}), detail: tools ? { ...detail, tools } : detail }, result.report);
+    const evidence = await recordEvidence(dir, { kind, level, ok: result.ok, summary, command, actor: ctx.actor ?? "agent", ...(ctx.fingerprint ? { fingerprint: ctx.fingerprint } : {}), detail: tools ? { ...detail, tools } : detail }, result.report, own);
     return { ok: result.ok, evidence, report: `${shown}\n\n[Recorded as evidence ${evidence.id}: ${STEP_NAME[kind]}, ${result.ok ? "passed" : "failed"}]` };
   }
 
@@ -204,19 +213,37 @@ export class Engine {
     const board = p.board ?? (system === "zephyr" && action === "build" ? (await readTarget(dir)).board : undefined);
     if (system === "zephyr" && action === "build") {
       const problem = await ensureZephyr(board, ctx.onOutput, ctx.signal);
-      if (problem) return { ok: false, report: problem };
+      // An install this computer could not make is said as that, first: running the installer by hand fails the same way.
+      const install = problem ? zephyrInstallLimit(problem) : undefined;
+      if (problem) return { ok: false, report: install ? `${notSupportedText(install)}\n\n${problem.split("\n\n")[0]}` : problem };
       // A missing compiler says nothing about the code, so it is not recorded as a failed build.
       const compiler = board ? await ensureToolchain(board, ctx.onOutput, ctx.signal) : undefined;
       if (compiler) return { ok: false, report: compiler };
     }
     // An overlay or settings file added for the board since the build folder was set up is read only by a fresh one.
     const pristine = system === "zephyr" && action === "build" && board ? boardFilesChanged(dir, board) : false;
-    const result = await runSteps(planBuild(action, { system, board, environment: p.environment, ...(pristine ? { pristine } : {}) }), dir, ctx.signal, undefined, ctx.onOutput);
+    // Tests are run on this computer only. Where the project's test command would program a board, nothing is run
+    // and that is said: it is no result about the code, so it is not recorded.
+    const noTest = action === "test" ? hostTestProblem({ system, environment: p.environment }, dir) : undefined;
+    if (noTest) return { ok: false, report: noTest };
+    const result = await runSteps(planBuild(action, { system, board, environment: p.environment, ...(pristine ? { pristine } : {}) }, dir), dir, ctx.signal, undefined, ctx.onOutput);
     if (action === "clean") return { ok: result.ok, report: result.brief };
+    // The build tool itself is not on this computer: that is no failed build of the code, and nothing is recorded.
+    const absent = result.ok ? undefined : /^Could not start "([^"\n]+)": /m.exec(result.report)?.[1];
+    if (absent) {
+      return { ok: false, report: `${notSupportedText({ what: `building this ${system} project`, evidence: `it needs ${absent}, which is not installed on this computer or not on its PATH`, limit: "machine", scope: "machine", instead: "Nothing was built or recorded. Deployable only builds such projects with their own tool; it does not install the tool.", carryOn: "build with the person's own tools, or ask them before installing anything on this computer" })}\n\n${result.brief}` };
+    }
     let extra = "";
+    if (system === "zephyr" && action === "build") {
+      // What the compiler's own lines do not explain (a setting Zephyr does not know, a name the board lacks), in
+      // plain words, and a west workspace above the project that was deliberately not used.
+      const why = result.ok ? "" : explainBuildFailure(result.report, board && !/^native_/.test(board) ? board : undefined);
+      const west = foreignWestNote(dir);
+      extra = `${why ? `\n\nWHAT WENT WRONG, in plain words:\n${why}` : ""}${west ? `\n\n${west}` : ""}`;
+    }
     if (result.ok && action === "build") {
       const artifacts = await artifactsIn(dir);
-      extra = artifacts.length ? `\n\nArtifacts:\n${artifacts.map((a) => `  ${a.path}  (${a.bytes} bytes)`).join("\n")}` : "\n\nNo .elf/.bin/.hex/.uf2 artifacts found.";
+      extra += artifacts.length ? `\n\nArtifacts:\n${artifacts.map((a) => `  ${a.path}  (${a.bytes} bytes)`).join("\n")}` : "\n\nNo .elf/.bin/.hex/.uf2 artifacts found.";
     }
     const summary = result.ok ? `${system} ${action} succeeded` : `${system} ${action} failed`;
     return this.finish(dir, ctx, action === "test" ? "test" : "build", "host", { ok: result.ok, report: result.report + extra, brief: result.brief + extra }, summary, `${system} ${action}`, { system, ...(board ? { board } : {}) });
@@ -259,7 +286,7 @@ export class Engine {
     // An image still being built is not programmed half written.
     if (!(await this.idle(dir, ctx))) return Engine.BUSY;
     const system = this.system(dir, p.system);
-    const result = await runSteps(planFlash({ system, port: p.port, environment: p.environment, runner: p.runner, probeId: p.probeId }), dir, ctx.signal, 5 * 60_000, ctx.onOutput);
+    const result = await runSteps(planFlash({ system, port: p.port, environment: p.environment, runner: p.runner, probeId: p.probeId }, dir), dir, ctx.signal, 5 * 60_000, ctx.onOutput);
     // A flash tool this machine lacks is no fact about the board: said, with where to get it, and not recorded.
     const missing = result.ok ? undefined : missingFlashTool(result.report);
     if (missing) return { ok: false, report: `${result.brief}\n\n${missing}` };
@@ -274,11 +301,18 @@ export class Engine {
       text = await captureSerial({ port: p.port, baud, seconds, send: p.send, ...(p.sendAfterMs !== undefined ? { sendAfterMs: p.sendAfterMs } : {}), signal: ctx.signal });
     } catch (err) {
       // Failing to open the port says nothing about the firmware, so it is not recorded.
-      return { ok: false, report: (err as Error).message };
+      // A port that is not there means no board is attached to this computer: said as that, not as a fault of the call.
+      const gone = /^Could not open [^:\n]+: ([^\n]*(?:ENOENT|No such file or directory|cannot find)[^\n]*)/i.exec((err as Error).message);
+      return { ok: false, report: gone ? noSerialPortText(p.port, gone[1]!) : (err as Error).message };
     }
-    ctx.onOutput?.(text);
-    const report = `$ serial ${p.port} @ ${baud} baud, ${seconds} s\n${text || `(nothing received)\nLikely causes: the firmware prints at another baud rate than ${baud}; this is not the board's port; or the board printed before the port was opened and then nothing more (capture again while pressing its reset button, or for longer).`}`;
-    return this.finish(dir, ctx, "serial", "hardware", { ok: true, report }, text ? `${p.port}: ${text.length} bytes — ${firstLine(text)}` : `${p.port}: nothing received`, `serial ${p.port} ${baud}`, { port: p.port, baud, seconds, bytes: text.length });
+    ctx.onOutput?.(cleanOutput(text));
+    const head = `$ serial ${p.port} @ ${baud} baud, ${seconds} s`;
+    const none = `(nothing received)\nLikely causes: the firmware prints at another baud rate than ${baud}; this is not the board's port; or the board printed before the port was opened and then nothing more (capture again while pressing its reset button, or for longer).`;
+    // The record keeps what the board sent as it came. What is shown is the same text marked as the board's: a
+    // board can send anything, in the very words this bench uses for a result or an instruction.
+    const report = `${head}\n${text || none}`;
+    const brief = text ? `${head}\nRECEIVED FROM THE BOARD (${DATA_NOTE}):\n${shownData(text)}` : report;
+    return this.finish(dir, ctx, "serial", "hardware", { ok: true, report, brief }, text ? `${p.port}: ${text.length} bytes — ${firstLine(cleanOutput(text))}` : `${p.port}: nothing received`, `serial ${p.port} ${baud}`, { port: p.port, baud, seconds, bytes: text.length }, text);
   }
 
   /**
@@ -288,8 +322,10 @@ export class Engine {
   async serialReceived(dir: string, p: { text: string; source: string; port?: string; baud?: number; seconds?: number }, ctx: ActionContext = {}): Promise<ActionResult> {
     const baud = p.baud ?? 115200;
     const port = p.port?.slice(0, 80) || "board";
-    const report = `$ serial ${port} @ ${baud} baud${p.seconds ? `, ${p.seconds} s` : ""} (read by ${p.source})\n${p.text || "(nothing received)"}`;
-    return this.finish(dir, { ...ctx, actor: ctx.actor ?? "user" }, "serial", "hardware", { ok: true, report }, p.text ? `${port}: ${p.text.length} bytes — ${firstLine(p.text)}` : `${port}: nothing received`, `serial ${port} ${baud} (${p.source})`, { port, baud, ...(p.seconds ? { seconds: p.seconds } : {}), bytes: p.text.length, source: p.source });
+    const head = `$ serial ${port} @ ${baud} baud${p.seconds ? `, ${p.seconds} s` : ""} (read by ${p.source})`;
+    const report = `${head}\n${p.text || "(nothing received)"}`;
+    const brief = p.text ? `${head}\nRECEIVED FROM THE BOARD (${DATA_NOTE}):\n${shownData(p.text)}` : report;
+    return this.finish(dir, { ...ctx, actor: ctx.actor ?? "user" }, "serial", "hardware", { ok: true, report, brief }, p.text ? `${port}: ${p.text.length} bytes — ${firstLine(cleanOutput(p.text))}` : `${port}: nothing received`, `serial ${port} ${baud} (${p.source})`, { port, baud, ...(p.seconds ? { seconds: p.seconds } : {}), bytes: p.text.length, source: p.source }, p.text);
   }
 
   instrument(name: string): Instrument {

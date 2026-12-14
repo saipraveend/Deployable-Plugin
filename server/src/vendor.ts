@@ -9,6 +9,11 @@
  * Nothing here is specific to a chip or family: any LL header set and CMSIS header that follow ST's conventions work.
  */
 
+import { cleanOutput } from "./clean.js";
+
+/** A vendor's words from a header's comment, as they are shown: one line, of a bounded length, with nothing that draws nothing or moves the cursor. */
+const words = (s: string, max: number): string => cleanOutput(s).replace(/\s+/g, " ").trim().slice(0, max);
+
 export interface FieldValue {
   value: number; name: string; text: string;
   /** The instances the driver header's own notes say this value is available on, where it says "only" (DAC3; ADC1, ADC2). */
@@ -53,7 +58,7 @@ export function vendorDelays(headers: string[]): VendorDelay[] {
     for (const m of h.matchAll(/^[ \t]*#[ \t]*define[ \t]+((?:LL|HAL)_([A-Z0-9]+)_DELAY_([A-Z0-9_]+))[ \t]+\(?[ \t]*(\d+)[uUlL]*[ \t]*\)?[ \t]*\/\*!?<?([\s\S]*?)\*\//gm)) {
       const unit = /_US$/.test(m[3]!) ? "us" : /_MS$/.test(m[3]!) ? "ms" : (/_([A-Z0-9]+_CYCLES)$/.exec(m[3]!)?.[1] ?? "").replace(/_/g, " ").replace(/CYCLES/, "cycles") || "";
       if (!unit) continue;
-      const text = m[5]!.replace(/@ref\s+/g, "").replace(/\s+/g, " ").trim();
+      const text = words(m[5]!.replace(/@ref\s+/g, ""), 160);
       if (!text || out.some((d) => d.name === m[1])) continue;
       out.push({ name: m[1]!, peripheral: m[2]!, value: Number(m[4]), unit, text: text.slice(0, 160) });
     }
@@ -219,21 +224,15 @@ export function evaluator(defines: Map<string, string>): (name: string) => numbe
     return v;
   };
   const evalExpr = (expr: string, depth: number): number | undefined => {
+    // A header is a file fetched from someone else: its expressions are parsed and worked out here (ifValue), never
+    // handed to the JavaScript engine to run. A name without a value makes the whole expression unknown. Only the
+    // operators a register value is written with are read: | & ^ ~ << >> + - * and parentheses.
+    const body = expr.replace(/\(\s*u?int\d+_t\s*\)/g, "");
+    if (!body.trim() || body.length > 2000 || /&&|\|\||[=!/%<>]/.test(body.replace(/<<|>>/g, " "))) return undefined;
     let bad = false;
-    const body = expr
-      .replace(/\(\s*u?int\d+_t\s*\)/g, "")
-      .replace(/\b(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*\b/g, "$1")
-      .replace(/\b[A-Za-z_]\w*\b/g, (w) => {
-        if (/^0[xX]/.test(w)) return w;
-        const v = evalName(w, depth);
-        if (v === undefined) bad = true;
-        return `(${v ?? 0})`;
-      });
-    if (bad || !body.trim() || !/^[0-9a-fA-FxX\s|&^~<>()+\-*]+$/.test(body)) return undefined;
     try {
-      // Only digits, hex and operators remain (checked above): no name or call can be evaluated.
-      const v = Function(`"use strict"; return (${body});`)() as number;
-      return Number.isFinite(v) ? v >>> 0 : undefined;
+      const v = ifValue(body, (name) => { const n = evalName(name, depth); if (n === undefined) bad = true; return n; });
+      return bad || v === undefined || !Number.isFinite(v) ? undefined : v >>> 0;
     } catch {
       return undefined;
     }
@@ -307,13 +306,14 @@ function llFunctions(text: string): LlFunction[] {
   for (const m of text.matchAll(/\/\*\*((?:(?!\*\/)[\s\S])*?)\*\/\s*__STATIC_INLINE\s+[\w\s*]+?\b(LL_\w+)\s*\([^)]*\)\s*\{([\s\S]*?)\n\}/g)) {
     const doc = m[1]!;
     const brief = (/@brief\s+([\s\S]*?)(?=\n\s*\*\s*@|\n\s*\*\s*\n|$)/.exec(doc)?.[1] ?? "").replace(/\s*\n\s*\*\s*/g, " ").replace(/\s+/g, " ").trim();
+    const briefShown = words(brief, 200);
     const params = new Map<string, string[]>();
     for (const part of doc.split(/@param\s+/).slice(1)) {
       const name = /^(\w+)/.exec(part)?.[1];
       const refs = [...part.split(/@retval/)[0]!.matchAll(/@arg\s+@ref\s+(LL_\w+)/g)].map((r) => r[1]!);
       if (name && refs.length) params.set(name, refs);
     }
-    out.push({ name: m[2]!, brief, params, body: m[3]!, doc });
+    out.push({ name: m[2]!, brief: briefShown, params, body: m[3]!, doc });
   }
   return out;
 }
@@ -333,7 +333,7 @@ export function vendorMeanings(cmsisHeaderText: string, llHeaderTexts: string[],
   // The comment after each LL value: "DMAMUX ADC1 request".
   const texts = new Map<string, string>();
   for (const h of llHeaders) {
-    for (const m of h.replace(/\\\r?\n/g, " ").matchAll(/^[ \t]*#[ \t]*define[ \t]+(LL_\w+)[^\n]*?\/\*!<\s*([\s\S]*?)\s*\*\//gm)) texts.set(m[1]!, m[2]!.replace(/\s+/g, " ").slice(0, 120));
+    for (const m of h.replace(/\\\r?\n/g, " ").matchAll(/^[ \t]*#[ \t]*define[ \t]+(LL_\w+)[^\n]*?\/\*!<\s*([\s\S]*?)\s*\*\//gm)) texts.set(m[1]!, words(m[2]!, 120));
   }
   const fieldOf = (name: string) => {
     for (let base = name; base.includes("_"); base = base.replace(/_[^_]*$/, "")) {

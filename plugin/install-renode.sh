@@ -4,6 +4,7 @@
 # x86-64 only. The last step writes a mark that the install is complete; Deployable trusts nothing before it.
 set -euo pipefail
 ROOT="${DEPLOYABLE_RENODE_DIR:-$HOME/.deployable/renode}"
+case "$ROOT" in /*) ;; *) ROOT="$PWD/$ROOT" ;; esac
 VERSION="1.15.3"
 SUM="1d313e2bca5d066b4b084c581c933b26a665be45e71b18145c1570490a0e439d"
 [ -f "$ROOT/.installed" ] && { echo "Renode is ready in $ROOT."; exit 0; }
@@ -11,6 +12,8 @@ SUM="1d313e2bca5d066b4b084c581c933b26a665be45e71b18145c1570490a0e439d"
 if [ -x "$ROOT/renode" ] && "$ROOT/renode" --version >/dev/null 2>&1; then echo "$VERSION" > "$ROOT/.installed"; echo "Renode is ready in $ROOT."; exit 0; fi
 [ "$(uname -s)-$(uname -m)" = "Linux-x86_64" ] || { echo "The register trace needs Linux on x86-64 (or Renode installed by hand and on the PATH)."; exit 1; }
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp" "$ROOT.tmp"' EXIT
+# From here on in a folder of its own, not the one this was started in.
+cd "$tmp"
 echo "Installing Renode $VERSION (first time only)…"
 curl -fsSL "https://github.com/renode/renode/releases/download/v$VERSION/renode-$VERSION.linux-portable.tar.gz" -o "$tmp/renode.tgz"
 echo "$SUM  $tmp/renode.tgz" | sha256sum -c - >/dev/null

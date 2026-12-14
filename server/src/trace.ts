@@ -21,12 +21,17 @@
  * would raise does not fire.
  */
 
-import { mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFile, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { run } from "./exec.js";
+import { beforeStop, run } from "./exec.js";
+import { scriptPath } from "./simulate.js";
 import type { FieldInfo } from "./device.js";
 import type { Stimulated } from "./tracestimulus.js";
+
+/** Whether the emulator's script can carry a path: see simulate.ts. Every path a trace writes into a script is checked with it. */
+export { scriptPath };
 
 /** A peripheral as the tracer needs it: a subset of what parseSvd gives. */
 export interface TracePeripheral {
@@ -36,7 +41,45 @@ export interface TracePeripheral {
 }
 
 /** One register of the chip, at its address. */
-export interface TraceRegister { peripheral: string; register: string; address: number; reset: number; fields: FieldInfo[] }
+export interface TraceRegister {
+  peripheral: string; register: string; address: number; reset: number; fields: FieldInfo[];
+  /** Set where the reset value is not the SVD's but its reference manual's (see RESET_ERRATA): what the SVD gave, and where the value used is from. */
+  corrected?: { svd: number; source: string };
+}
+
+/** A reset value a vendor's SVD gives wrongly, and the value the chip's reference manual gives. */
+export interface ResetErratum {
+  /** The parts it holds for, by their part number. */
+  parts: RegExp;
+  peripheral: string;
+  register: string;
+  reset: number;
+  /** Fields the SVD leaves out at the bits concerned. */
+  fields?: FieldInfo[];
+  /** Where the value is from: the manual and the register's section in it. */
+  source: string;
+}
+
+/**
+ * Reset values known to be wrong in a vendor's SVD: a short list, each entry read from the manual it names. A trace
+ * starts every register from its reset value, so firmware that reads such a register before writing it is traced
+ * from a state the chip is never in, and what it works out from the read is wrong for the chip.
+ */
+export const RESET_ERRATA: ResetErratum[] = [
+  // The SVD gives 0 and names no VOS field. The regulator is in scale 1 after reset on these parts (bit 14 set), and
+  // the vendor's drivers read that bit to choose the flash wait states: from 0 they choose one too few above 150 MHz.
+  {
+    parts: /^STM32F4(?:05|07|15|17)/i, peripheral: "PWR", register: "CR", reset: 0x0000_4000,
+    fields: [{ name: "VOS", offset: 14, width: 1, access: "read-write", description: "Regulator voltage scaling output selection" }],
+    source: "RM0090, PWR power control register (PWR_CR) for STM32F405xx/07xx and STM32F415xx/17xx: reset value 0x0000 4000",
+  },
+];
+
+/** The correction to a register's reset value for a part, where one is known. */
+export function resetErratum(part: string | undefined, peripheral: string, register: string): ResetErratum | undefined {
+  const p = (part ?? "").trim();
+  return p ? RESET_ERRATA.find((e) => e.parts.test(p) && e.peripheral === peripheral && e.register === register) : undefined;
+}
 /** A range of addresses given to peripherals: [start, end). */
 export interface Region { start: number; end: number }
 
@@ -168,6 +211,18 @@ export interface TraceReport {
   phases?: TracePhase[];
   /** With stimuli: how many instructions the run counted as one millisecond. Not the chip's speed: no timing is modelled. */
   instructionsPerMs?: number;
+  /**
+   * Registers the image used whose reset value was taken from the chip's reference manual, the SVD's being a known
+   * error (see RESET_ERRATA): the value the SVD gives, the value used, and where that one is from.
+   */
+  resetCorrected?: { name: string; svd: number; used: number; source: string }[];
+  /**
+   * Registers the image read and never wrote, which the SVD does not describe in full (see readsAtReset). What the
+   * image read there is the SVD's reset value, taken on trust: where the chip resets to another value, what the
+   * firmware worked out from the read differs on hardware. `next`: the registers it wrote right after such a read.
+   * Never a finding.
+   */
+  readAtReset?: { name: string; value: number; pc: number; undescribed: number; next: string[] }[];
 }
 
 const PAGE = 0x400;
@@ -370,10 +425,29 @@ async function readHead(file: string, limit: number): Promise<string> {
     return buffer.subarray(0, bytesRead).toString("utf8");
   } catch { return ""; } finally { await handle?.close().catch(() => undefined); }
 }
+/** The first `limit` bytes of a file; fewer when it is shorter or cannot be read. */
+async function readStart(file: string, limit: number): Promise<Buffer> {
+  let handle;
+  try {
+    handle = await open(file, "r");
+    const buffer = Buffer.alloc(limit);
+    const { bytesRead } = await handle.read(buffer, 0, limit, 0);
+    return buffer.subarray(0, bytesRead);
+  } catch { return Buffer.alloc(0); } finally { await handle?.close().catch(() => undefined); }
+}
 const hex = (n: number) => `0x${(n >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
 
-/** Every register the SVD places at an address, in address order. A register with no offset is left out. */
-export function registerMap(peripherals: Iterable<TracePeripheral>): TraceRegister[] {
+/** The bits of a register a field of this place and width takes. */
+const fieldBits = (f: { offset?: number; width: number }): number => (f.offset === undefined || !(f.width > 0) ? 0 : ((f.width >= 32 ? 0xFFFF_FFFF : ((1 << f.width) - 1)) << f.offset) >>> 0);
+/** The bits of a register the SVD names a field at. */
+const namedBits = (fields: FieldInfo[]): number => fields.reduce((m, f) => (m | fieldBits(f)) >>> 0, 0);
+
+/**
+ * Every register the SVD places at an address, in address order. A register with no offset is left out.
+ * @param part the chip's part number: with it, a reset value the SVD is known to give wrongly for that part is
+ *   replaced by the reference manual's (see RESET_ERRATA), and the register says so (`corrected`)
+ */
+export function registerMap(peripherals: Iterable<TracePeripheral>, part?: string): TraceRegister[] {
   const out: TraceRegister[] = [];
   for (const p of peripherals) {
     const base = p.base !== undefined ? Number(p.base) : NaN;
@@ -382,7 +456,14 @@ export function registerMap(peripherals: Iterable<TracePeripheral>): TraceRegist
       if (r.offset === undefined || r.name.includes("%")) continue;
       // Some SVDs put the peripheral's name in front of each register's ("TIM2_CR1" in TIM2).
       const own = r.name.startsWith(`${p.name}_`) ? r.name.slice(p.name.length + 1) : r.name;
-      out.push({ peripheral: p.name, register: own, address: base + r.offset, reset: Number.isFinite(r.reset) ? (r.reset as number) >>> 0 : 0, fields: r.fieldInfo ?? [] });
+      const reset = Number.isFinite(r.reset) ? (r.reset as number) >>> 0 : 0;
+      const fields = r.fieldInfo ?? [];
+      const known = resetErratum(part, p.name, own);
+      if (known && known.reset >>> 0 !== reset) {
+        // The fields the SVD leaves out are added where it names none at their bits.
+        const named = namedBits(fields);
+        out.push({ peripheral: p.name, register: own, address: base + r.offset, reset: known.reset >>> 0, fields: [...fields, ...(known.fields ?? []).filter((f) => (fieldBits(f) & named) === 0)], corrected: { svd: reset, source: known.source } });
+      } else out.push({ peripheral: p.name, register: own, address: base + r.offset, reset, fields });
     }
   }
   return out.sort((a, b) => a.address - b.address);
@@ -462,6 +543,8 @@ export function imageMemory(programHeaders: string, initialSp: number, ramEnd?: 
   const stored = loads.filter((l) => l.filesz > 0);
   if (!stored.length) return undefined;
   const flash = { start: down(Math.min(...stored.map((l) => l.paddr)), 0x1000), end: up(Math.max(...stored.map((l) => l.paddr + l.filesz)), 0x1000) };
+  // Stored parts far apart (internal flash and an external memory) are not one memory: no microcontroller's is this large.
+  if (flash.end - flash.start > 0x1000_0000) return undefined;
   // RAM: from the lowest writable address the image uses to the top of its stack.
   const writable = loads.filter((l) => l.flags.includes("W") && (l.vaddr < flash.start || l.vaddr >= flash.end));
   const top = up(initialSp, 0x1000);
@@ -654,6 +737,8 @@ export interface TraceRequest {
   firmware: string;
   /** The chip's peripherals, from its SVD. */
   peripherals: Iterable<TracePeripheral>;
+  /** The chip's part number, where known: reset values its SVD is known to give wrongly are then corrected (see RESET_ERRATA). */
+  part?: string;
   /** The processor core as the SVD names it, and its floating-point unit. */
   core?: string;
   fpu?: string;
@@ -722,11 +807,29 @@ const SESSION_PY = [
 ].join("\n");
 /** How many runs one emulator makes, over the traces it is kept for, before it is let go and another started. */
 const EMULATOR_RUNS = 400;
-/** How long an emulator kept after a trace (or started ahead of one) waits for a trace before it is let go. */
-const SPARE_MS = 3 * 60_000;
+/**
+ * How long an emulator kept after a trace (or started ahead of one) waits for a trace before it is let go. A waiting
+ * emulator holds several hundred megabytes of memory, so it is kept only for a trace that comes soon.
+ */
+const SPARE_MS = 60_000;
+/** The largest image file a trace takes, and the widest range its stored parts may span: more than any microcontroller's flash. */
+const MAX_IMAGE_FILE = 512 * 1024 * 1024;
+const MAX_STORED_SPAN = 32 * 1024 * 1024;
 
-/** How one run of the emulator ended, as far as the trace needs to know. */
-interface EmulatorRun { exitCode: number | null; timedOut: boolean; spawnError?: string }
+/**
+ * How one run of the emulator ended, as far as the trace needs to know. `answered`: the emulator did all of the run's
+ * script (an emulator of the run's own has when it ends; the one kept for a trace says so, see RUN_END).
+ */
+interface EmulatorRun { exitCode: number | null; timedOut: boolean; spawnError?: string; answered: boolean }
+
+/**
+ * How many traces in a row found the emulator driven through its monitor unusable, by the program that starts it:
+ * it did not start, it ended, or it never did the run it was given. Each such trace makes its runs in emulators of
+ * their own instead, as a trace did before, and after two in a row the next ones do so from the start.
+ */
+const monitorFailures = new WeakMap<TraceTools["run"], number>();
+const MONITOR_GIVE_UP = 2;
+const monitorUsable = (tools: TraceTools): boolean => Boolean(tools.oneEmulator) && (monitorFailures.get(tools.run) ?? 0) < MONITOR_GIVE_UP;
 
 /**
  * One emulator, driven through its monitor, for all the runs of a trace. Starting the emulator takes seconds, while a
@@ -737,7 +840,7 @@ interface EmulatorRun { exitCode: number | null; timedOut: boolean; spawnError?:
  * starts another.
  */
 class Emulator {
-  private live?: { write?: (text: string) => void; stop: AbortController; ready: Promise<void>; ended: Promise<EmulatorRun>; heard: string; done: Set<number>; listen?: () => void };
+  private live?: { write?: (text: string) => void; stop: AbortController; ready: Promise<void>; ended: Promise<EmulatorRun>; heard: string; done: Set<number>; listen?: () => void; folders: string[] };
   private count = 0;
   constructor(readonly tools: TraceTools) {}
 
@@ -746,10 +849,15 @@ class Emulator {
 
   private start(): NonNullable<Emulator["live"]> {
     const stop = new AbortController();
-    const s: NonNullable<Emulator["live"]> = { stop, heard: "", done: new Set(), ready: Promise.resolve(), ended: undefined as unknown as Promise<EmulatorRun> };
-    // The emulator's own Python, in a folder of its own: it outlives the trace that started it.
-    const own = mkdtemp(path.join(os.tmpdir(), "deployable-emulator-")).then(async (dir) => { await writeFile(path.join(dir, "session.py"), SESSION_PY); return dir; });
+    // The emulator's own Python, in a folder of its own: it outlives the trace that started it. The emulator is
+    // started in that folder, so a file it looks for by a relative name is never looked for in the person's project.
+    const dir = mkdtempSync(path.join(os.tmpdir(), "deployable-emulator-"));
+    const s: NonNullable<Emulator["live"]> = { stop, heard: "", done: new Set(), ready: Promise.resolve(), ended: undefined as unknown as Promise<EmulatorRun>, folders: [dir] };
+    const python = path.join(dir, "session.py");
+    if (!scriptPath(python)) { rmSync(dir, { recursive: true, force: true }); throw new Error("the folder for temporary files has a path the emulator cannot be given"); }
+    writeFileSync(python, SESSION_PY);
     s.ended = this.tools.run("renode", RENODE_ARGS, {
+      cwd: dir,
       stdin: (write) => { s.write = write; },
       onOutput: (chunk) => {
         // Only whole lines are looked at.
@@ -764,14 +872,14 @@ class Emulator {
       // A guard only: each run has its own limit, and an emulator kept for the next trace is let go when it is not needed.
       timeoutMs: 6 * 3600_000,
       signal: stop.signal,
-    }).then((r) => ({ exitCode: r.exitCode, timedOut: false, ...(r.spawnError ? { spawnError: r.spawnError } : {}) }))
+    }).then((r) => ({ exitCode: r.exitCode, timedOut: false, answered: false, ...(r.spawnError ? { spawnError: r.spawnError } : {}) }))
       .finally(() => {
         if (this.live === s) this.live = undefined;
         s.listen?.();
-        void own.then((dir) => rm(dir, { recursive: true, force: true })).catch(() => undefined);
+        for (const folder of s.folders.splice(0)) void rm(folder, { recursive: true, force: true }).catch(() => undefined);
       });
     // Its Python first: a run's script uses it. (Commands written before the emulator is ready wait for it.)
-    s.ready = own.then((dir) => { s.write?.(`include @${path.join(dir, "session.py")}\n`); }, () => { s.stop.abort(); });
+    s.ready = Promise.resolve().then(() => { s.write?.(`include @${python}\n`); });
     this.live = s;
     return s;
   }
@@ -782,12 +890,17 @@ class Emulator {
    */
   warm(): void {
     if (this.live) return;
-    const s = this.start();
+    let s: NonNullable<Emulator["live"]>;
+    try { s = this.start(); } catch { return; }
     s.ready = s.ready.then(async () => {
       const dir = await mkdtemp(path.join(os.tmpdir(), "deployable-warm-"));
+      // Gone while the folder was made: there is nothing to warm, and nothing else would remove the folder.
+      if (this.live !== s) { await rm(dir, { recursive: true, force: true }); return; }
+      s.folders.push(dir);
       const platform = path.join(dir, "warm.repl");
       const memory: ImageMemory = { flash: { start: 0x0800_0000, end: 0x0800_1000 }, ram: { start: 0x2000_0000, end: 0x2000_1000 } };
       await writeFile(platform, platformText("cortex-m4", memory, [{ start: 0x4000_0000, end: 0x4000_0400 }]));
+      if (this.live !== s || !scriptPath(platform)) return;
       s.write?.([
         "mach create",
         `machine LoadPlatformDescription @${platform}`,
@@ -797,19 +910,20 @@ class Emulator {
         "Clear",
         "",
       ].join("\n"));
-      void s.ended.then(() => rm(dir, { recursive: true, force: true })).catch(() => undefined);
     }).catch(() => undefined);
   }
 
   /**
    * Runs one script in the emulator, started if need be. `limitMs` is the real time it may take; `signal` cancels it.
-   * Either stops the emulator.
+   * Either stops the emulator. `answered` is false when the emulator did not do the script: it could not be started,
+   * it ended, or it said nothing in the time allowed.
    */
   async run(script: string, limitMs: number, signal?: AbortSignal): Promise<EmulatorRun> {
-    const s = this.live ?? this.start();
+    let s: NonNullable<Emulator["live"]>;
+    try { s = this.live ?? this.start(); } catch { return { exitCode: null, timedOut: false, answered: false }; }
     await s.ready;
     // Gone already (not installed, or stopped): how it ended is the answer.
-    if (this.live !== s) return { ...(await s.ended), timedOut: false };
+    if (this.live !== s) return { ...(await s.ended), timedOut: false, answered: false };
     const n = ++this.count;
     let exited: EmulatorRun | undefined;
     void s.ended.then((r) => { exited = r; });
@@ -826,10 +940,10 @@ class Emulator {
     if (expired || (signal?.aborted && !s.done.has(n))) {
       s.stop.abort();
       if (this.live === s) this.live = undefined;
-      return { exitCode: null, timedOut: expired };
+      return { exitCode: null, timedOut: expired, answered: false };
     }
-    if (s.done.has(n)) return { exitCode: null, timedOut: false };
-    return exited ?? (await s.ended);
+    if (s.done.has(n)) return { exitCode: null, timedOut: false, answered: true };
+    return { ...(exited ?? (await s.ended)), answered: false };
   }
 
   /** Lets the emulator go: asked to quit, and stopped if it has not within a few seconds. */
@@ -841,6 +955,15 @@ class Emulator {
     const kill = setTimeout(() => s.stop.abort(), 3000);
     kill.unref?.();
     void s.ended.then(() => clearTimeout(kill));
+  }
+
+  /** Lets the emulator go at once, without waiting for it: for when this process is itself about to end. Its folders are removed here and now. */
+  drop(): void {
+    const s = this.live;
+    this.live = undefined;
+    if (!s) return;
+    s.stop.abort();
+    for (const folder of s.folders.splice(0)) { try { rmSync(folder, { recursive: true, force: true }); } catch { /* nothing to remove */ } }
   }
 }
 
@@ -866,41 +989,76 @@ function keepSpare(emulator: Emulator): void {
 }
 /**
  * Starts an emulator ahead of a trace that is likely to come (a board build whose image is traced once it is made),
- * so that the trace does not wait seconds for it to start. Only on a bench where traces keep their emulator; one
- * already waiting is enough. It is let go if no trace comes within SPARE_MS.
+ * so that the trace does not wait seconds for it to start. Only on a bench where traces keep their emulator, and
+ * where the emulator has not just failed to work that way; one already waiting is enough. It is let go if no trace
+ * comes within SPARE_MS.
  */
 export function warmEmulator(with_: TraceTools = BENCH_TOOLS): void {
-  if (!with_.oneEmulator || !with_.keepEmulator || (spare && spare.emulator.tools.run === with_.run && spare.emulator.usable)) return;
+  if (!monitorUsable(with_) || !with_.keepEmulator || (spare && spare.emulator.tools.run === with_.run && spare.emulator.usable)) return;
   const emulator = new Emulator(with_);
   emulator.warm();
   keepSpare(emulator);
 }
-/** Lets go of the emulator kept for the next trace, if any: for a shutdown, or a test. */
+/** Lets go of the emulator kept for the next trace, if any: for a test, or a caller that knows no trace is coming. */
 export function releaseEmulator(): void {
   const kept = spare;
   spare = undefined;
   if (kept) { clearTimeout(kept.idle); kept.emulator.close(); }
 }
+// When the server goes, the emulator kept for the next trace goes with it: every program it started is stopped then
+// (see stopAllRuns), and this forgets the emulator and removes its folders.
+beforeStop(() => {
+  const kept = spare;
+  spare = undefined;
+  if (kept) { clearTimeout(kept.idle); kept.emulator.drop(); }
+});
 
 /** Runs the image and reports its register accesses. Never throws for a missing tool or an image it cannot run: it says why. */
 export async function traceFirmware(req: TraceRequest, tools: TraceTools = BENCH_TOOLS): Promise<TraceReport> {
   const none = (reason: string, more: Partial<TraceReport> = {}): TraceReport => ({ ran: false, reason, events: [], truncated: false, written: {}, irqsEnabled: [], unnamed: [], presetReady: [], ...more });
   const core = emulatorCore(req.core, req.fpu);
   if (!core) return none(req.core ? `the tracer has no ${req.core} core` : "the chip's SVD names no processor core");
-  const registers = registerMap(req.peripherals);
+  const registers = registerMap(req.peripherals, req.part);
   const regions = peripheralRegions(registers);
   if (!regions.length) return none("the chip's SVD places no register at an address");
-  const headers = await tools.run("arm-none-eabi-readelf", ["-lW", req.firmware], { timeoutMs: 30_000 });
-  if (headers.spawnError || headers.exitCode !== 0) return none(headers.spawnError ? "the Arm binary tools are not installed on this bench" : "the firmware image could not be read");
   const dir = await mkdtemp(path.join(os.tmpdir(), "deployable-trace-"));
-  const session = tools.oneEmulator ? (tools.keepEmulator ? takeSpare(tools) : undefined) ?? new Emulator(tools) : undefined;
+  // The emulator kept for this trace's runs, once there is a run to make.
+  let session: Emulator | undefined;
   try {
+    // The image is traced from a copy in the trace's own folder, under a name of this program's choosing, and only
+    // that path is ever written into the emulator's script. The emulator reads its script a line at a time: the
+    // image's own name, which whoever made the project chose, could hold a line end and a command after it.
+    const image = path.join(dir, "image.elf");
     const bin = path.join(dir, "image.bin");
-    const copied = await tools.run("arm-none-eabi-objcopy", ["-O", "binary", req.firmware, bin], { timeoutMs: 30_000 });
+    const platform = path.join(dir, "platform.repl");
+    const script = path.join(dir, "trace.resc");
+    // Every file the script names is in this folder, under a plain name: the folder's own path is what could not be written.
+    if (![image, platform, script].every(scriptPath)) {
+      return none(`the emulator cannot be given a file in this computer's folder for temporary files (${os.tmpdir()}), because its path has a space, a quote, '#' or ';' in it. Set TMPDIR to a folder without, and trace again`);
+    }
+    try {
+      const file = await stat(req.firmware);
+      if (!file.isFile()) return none("the firmware image could not be read");
+      if (file.size > MAX_IMAGE_FILE) return none(`the firmware image is ${Math.ceil(file.size / (1024 * 1024))} MB, and a trace takes an image of up to ${MAX_IMAGE_FILE / (1024 * 1024)} MB`);
+      await copyFile(req.firmware, image);
+    } catch { return none("the firmware image could not be read"); }
+    const headers = await tools.run("arm-none-eabi-readelf", ["-lW", image], { timeoutMs: 30_000 });
+    if (headers.spawnError || headers.exitCode !== 0) return none(headers.spawnError ? "the Arm binary tools are not installed on this bench" : "the firmware image could not be read");
+    // The image as one flat binary runs from its lowest stored address to its highest: parts stored far apart (an
+    // image with a part in external memory, or one made to look so) would make a binary of gigabytes. Such an
+    // image is refused before the binary is made.
+    const stored = loadSegments(headers.output).filter((l) => l.filesz > 0);
+    const span = stored.length ? Math.max(...stored.map((l) => l.paddr + l.filesz)) - Math.min(...stored.map((l) => l.paddr)) : 0;
+    const tooWide = (bytes: number) => `the image's stored parts span ${Math.ceil(bytes / (1024 * 1024))} MB (it keeps a part far from the rest, as an image with external memory does), and a trace takes an image whose parts span up to ${MAX_STORED_SPAN / (1024 * 1024)} MB`;
+    if (span > MAX_STORED_SPAN) return none(tooWide(span));
+    const copied = await tools.run("arm-none-eabi-objcopy", ["-O", "binary", image, bin], { timeoutMs: 30_000 });
     if (copied.exitCode !== 0) return none("the firmware image could not be read");
-    const first = await readFile(bin);
+    // Only its first two words are needed here; the whole of it only if the image enables interrupts (see below).
+    const flat = await stat(bin).then((i) => i.size, () => 0);
+    if (flat > MAX_STORED_SPAN) return none(tooWide(flat));
+    const first = await readStart(bin, 8);
     if (first.length < 8) return none("the firmware image is empty");
-    const nm = await tools.run("arm-none-eabi-nm", [req.firmware], { timeoutMs: 30_000, keepBytes: 16 * 1024 * 1024 });
+    const nm = await tools.run("arm-none-eabi-nm", [image], { timeoutMs: 30_000, keepBytes: 16 * 1024 * 1024 });
     const memory = imageMemory(headers.output, first.readUInt32LE(0), nm.exitCode === 0 ? ramEndOf(nm.output) : undefined);
     if (!memory) return none("the firmware image's memory layout could not be worked out");
     const stimuli = (req.stimuli ?? []).slice(0, MAX_STIMULI);
@@ -915,14 +1073,16 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = BENCH
     for (const r of registers) if (r.reset && r.address % 4 === 0) initial.set(r.address, r.reset);
     for (const b of ready) if (b.address % 4 === 0) initial.set(b.address, ((initial.get(b.address) ?? 0) | b.mask) >>> 0);
     const inRegion = (a: number) => regions.some((r) => a >= r.start && a < r.end);
-    const platform = path.join(dir, "platform.repl");
-    const script = path.join(dir, "trace.resc");
     await writeFile(platform, platformText(core, memory, regions));
     const limitMs = stimuli.length ? STIMULUS_WALL_LIMIT_MS : WALL_LIMIT_MS;
+    if (monitorUsable(tools)) session = (tools.keepEmulator ? takeSpare(tools) : undefined) ?? new Emulator(tools);
     let runs = 0;
-    /** One run of the image, with these bits taken to clear by themselves. */
-    const pass = async (clearing: SelfClearing[], waits: EndedWait[]): Promise<{ read: ReturnType<typeof readTrace> & { logCut?: boolean } } | { fail: TraceReport }> => {
-      runs++;
+    type Pass = { read: ReturnType<typeof readTrace> & { logCut?: boolean } } | { fail: TraceReport };
+    /**
+     * One run of the image, with these bits taken to clear by themselves. "again": the emulator kept for the trace
+     * did not make the run, and the trace has let it go; the run is to be made in an emulator of its own.
+     */
+    const once = async (clearing: SelfClearing[], waits: EndedWait[]): Promise<Pass | "again"> => {
       // In the one emulator of the trace, each run has a log of its own, and a file whose making stops the run.
       const log = path.join(dir, session ? `access-${runs}.log` : "access.log");
       const halt = path.join(dir, `stop-${runs}`);
@@ -935,7 +1095,7 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = BENCH
         ...(session ? ["Clear"] : []),
         "mach create",
         `machine LoadPlatformDescription @${platform}`,
-        `sysbus LoadELF @${req.firmware}`,
+        `sysbus LoadELF @${image}`,
         // One instruction at a time: the address logged with each access is then the instruction's own, not the
         // start of a longer stretch of code, so a finding names the right source line.
         "sysbus.cpu MaximumBlockSize 1",
@@ -991,12 +1151,29 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = BENCH
       }, WATCH_MS);
       let r: EmulatorRun;
       try {
-        r = session ? await session.run(script, limitMs, req.signal) : await tools.run("renode", [...RENODE_ARGS, script], { timeoutMs: limitMs, signal: stop.signal });
+        // An emulator of the run's own is started in the trace's folder, never in the folder this server was started
+        // in (the person's project): a file the emulator looks for by a relative name is not taken from there.
+        r = session ? await session.run(script, limitMs, req.signal) : { ...(await tools.run("renode", [...RENODE_ARGS, script], { timeoutMs: limitMs, signal: stop.signal, cwd: dir })), answered: true };
       } finally {
         clearInterval(watch);
         req.signal?.removeEventListener("abort", forward);
       }
       if (req.signal?.aborted) return { fail: none("the trace was cancelled") };
+      if (session) {
+        // The emulator kept for the trace did not do the run: it could not be started, it ended, or it said nothing
+        // in the time a run is allowed. That is a fault of this way of running the emulator, not of the image: the
+        // run is made again in an emulator of its own, and so are the rest of the trace's. Only a run that was
+        // stopped by its time with accesses already logged is the image's own doing, and is judged as such below.
+        const logged = r.timedOut && (await stat(log).then((i) => i.size > 0, () => false));
+        if (!r.answered && !logged) {
+          // An emulator that is not installed is no fault of this way of running it.
+          if (!r.spawnError) monitorFailures.set(tools.run, (monitorFailures.get(tools.run) ?? 0) + 1);
+          session.close();
+          session = undefined;
+          return "again";
+        }
+        if (r.answered) monitorFailures.delete(tools.run);
+      }
       if (r.spawnError) return { fail: none("the emulator (Renode) is not installed on this bench") };
       const text = await readHead(log, logLimit);
       const lines = withoutPauses(text.slice(0, text.lastIndexOf("\n") + 1));
@@ -1014,6 +1191,13 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = BENCH
       const read = readTrace(upTo.text, regions, registers, undefined, clearing, waits, stimuli.map((s) => s.address));
       if (cut) read.truncated = true;
       return { read: { ...read, ...(stimuli.length ? { logCut: cut } : {}) } };
+    };
+    const pass = async (clearing: SelfClearing[], waits: EndedWait[]): Promise<Pass> => {
+      runs++;
+      const made = await once(clearing, waits);
+      // Made again at most once: without the emulator kept for the trace, a run is never "again".
+      const again = made === "again" ? await once(clearing, waits) : made;
+      return again === "again" ? { fail: none("the emulator did not make the run") } : again;
     };
     // A wait on a bit the firmware itself has just set, and that never changes, is the shape of a bit hardware
     // clears when the action it starts is done (a calibration, a reset, a start command). The SVD does not say
@@ -1069,13 +1253,22 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = BENCH
     // A stimulus counts as made only when the log shows the tracer's write. One that is not there was not reached:
     // the run was stopped first, by the limit on its log.
     const given = stimuli.map((s, i) => ({ name: s.name, value: s.value, afterMs: s.afterMs, ...(applied?.[i] ? { applied: true, ...(applied[i]!.was !== undefined ? { was: applied[i]!.was!, changed: (((applied[i]!.was! ^ applied[i]!.held) & s.mask) >>> 0) !== 0 } : {}), held: applied[i]!.held } : { applied: false, reason: read.logCut ? "the trace was cut short before it (the firmware made more register accesses than are read)" : "the emulator's log does not show the write" }) }));
-    const sources = await sourceLines(req.firmware, tools, [...(read.phases ?? []).flatMap((p) => [...p.events.map((e) => e.pc), ...Object.values(p.writes).flat().map((w) => w.pc)]), ...read.events.map((e) => e.pc), ...read.unnamed.map((u) => u.pc), ...(read.stuck ? [read.stuck.pc] : []), ...waits.map((w) => w.pc)]);
+    const sources = await sourceLines(image, tools, [...(read.phases ?? []).flatMap((p) => [...p.events.map((e) => e.pc), ...Object.values(p.writes).flat().map((w) => w.pc)]), ...read.events.map((e) => e.pc), ...read.unnamed.map((u) => u.pc), ...(read.stuck ? [read.stuck.pc] : []), ...waits.map((w) => w.pc)], req.firmware);
     // Whether the interrupts it left enabled have a handler: from the vectors, and for an image that calls its
     // handlers through a table of its own (Zephyr), from that table, found by the image's own symbols.
-    const symbols = read.irqsEnabled.length ? await tools.run("arm-none-eabi-readelf", ["-sW", req.firmware], { timeoutMs: 30_000, keepBytes: 64 * 1024 * 1024 }) : undefined;
-    const handlers = interruptHandlers(first, read.irqsEnabled, symbols && !symbols.spawnError && symbols.exitCode === 0 && !symbols.truncated ? { symbols: imageSymbols(symbols.output), programHeaders: headers.output } : undefined);
+    const symbols = read.irqsEnabled.length ? await tools.run("arm-none-eabi-readelf", ["-sW", image], { timeoutMs: 30_000, keepBytes: 64 * 1024 * 1024 }) : undefined;
+    // The vectors and the table of handlers are read from the whole binary (of a size checked above), and only for an image that enables an interrupt.
+    const whole = read.irqsEnabled.length ? await readFile(bin).catch(() => first) : first;
+    const handlers = interruptHandlers(whole, read.irqsEnabled, symbols && !symbols.spawnError && symbols.exitCode === 0 && !symbols.truncated ? { symbols: imageSymbols(symbols.output), programHeaders: headers.output } : undefined);
     const names = clearing.map((c) => { const reg = registers.find((r) => r.address === c.address); const bits = reg?.fields.filter((f) => f.offset !== undefined && f.width === 1 && ((c.mask >>> f.offset) & 1)).map((f) => f.name) ?? []; return `${reg ? `${reg.peripheral}.${reg.register}` : hex(c.address)}${bits.length ? `.${bits.join("/")}` : ` bits ${hex(c.mask)}`}`; });
-    return { ran: true, seconds, runs, ...read, ...(stimuli.length ? { stimuli: given, instructionsPerMs: STIMULUS_MIPS * 1000 } : {}), ...(names.length ? { assumedSelfClearing: names } : {}), ...(waits.length ? { assumedWaits: waits.map((w) => { const reg = registers.find((r) => r.address === w.address); return { name: reg ? `${reg.peripheral}.${reg.register}` : hex(w.address), pc: w.pc }; }) } : {}), ...(Object.keys(sources).length ? { sources } : {}), presetReady: ready.filter((b) => inRegion(b.address)).map((b) => b.name), irqsDefaulted: handlers.defaulted, ...(handlers.unjudged ? { irqsUnjudged: handlers.unjudged } : {}), ...(handlers.zephyr ? { zephyrIrqTable: true as const } : {}) };
+    const nameOf = (address: number) => { const reg = registers.find((r) => r.address === address); return reg ? `${reg.peripheral}.${reg.register}` : hex(address); };
+    const assumedWaits = waits.map((w) => ({ name: nameOf(w.address), pc: w.pc }));
+    const presetReady = ready.filter((b) => inRegion(b.address)).map((b) => b.name);
+    // Registers started from the reference manual's reset value where the SVD's is a known error: those the image used.
+    const used = new Set(read.events.map((e) => e.name));
+    const resetCorrected = registers.filter((r) => r.corrected && used.has(`${r.peripheral}.${r.register}`)).map((r) => ({ name: `${r.peripheral}.${r.register}`, svd: r.corrected!.svd, used: r.reset, source: r.corrected!.source }));
+    const atReset = readsAtReset({ ...read, assumedWaits, assumedSelfClearing: names, presetReady }, registers);
+    return { ran: true, seconds, runs, ...read, ...(resetCorrected.length ? { resetCorrected } : {}), ...(atReset.length ? { readAtReset: atReset } : {}), ...(stimuli.length ? { stimuli: given, instructionsPerMs: STIMULUS_MIPS * 1000 } : {}), ...(names.length ? { assumedSelfClearing: names } : {}), ...(waits.length ? { assumedWaits } : {}), ...(Object.keys(sources).length ? { sources } : {}), presetReady, irqsDefaulted: handlers.defaulted, ...(handlers.unjudged ? { irqsUnjudged: handlers.unjudged } : {}), ...(handlers.zephyr ? { zephyrIrqTable: true as const } : {}) };
   } finally {
     if (session && tools.keepEmulator && !req.signal?.aborted) keepSpare(session);
     else session?.close();
@@ -1120,13 +1313,15 @@ export interface TraceJudgement {
 /**
  * The source line of each program address, from the image's debug information. Paths are given from the
  * project's folder. An image built without debug information gives none, and addresses are then shown as numbers.
+ * @param builtAs where the image was built, when `firmware` is a copy of it somewhere else
  */
-export async function sourceLines(firmware: string, tools: TraceTools, pcs: number[]): Promise<Record<number, string>> {
+export async function sourceLines(firmware: string, tools: TraceTools, pcs: number[], builtAs = firmware): Promise<Record<number, string>> {
   const unique = [...new Set(pcs)].slice(0, 400);
   if (!unique.length) return {};
   const r = await tools.run("arm-none-eabi-addr2line", ["-e", firmware, "-f", "-p", ...unique.map((p) => hex(p))], { timeoutMs: 30_000 });
   if (r.spawnError || r.exitCode !== 0) return {};
-  const root = `${path.dirname(path.resolve(firmware))}${path.sep}`;
+  // Paths are given from the folder the image was built in, also when it is read from a copy elsewhere.
+  const root = `${path.dirname(path.resolve(builtAs))}${path.sep}`;
   const out: Record<number, string> = {};
   r.output.trim().split("\n").forEach((line, i) => {
     // "main at /path/src/main.c:12" or "?? at ??:0"
@@ -1206,36 +1401,133 @@ export function judgeTrace(report: TraceReport, registers: TraceRegister[], gate
   if (report.assumedSelfClearing?.length) notDecided.push(`The firmware waited on ${report.assumedSelfClearing.join(", ")} after setting ${report.assumedSelfClearing.length === 1 ? "it" : "them"}: taken to be ${report.assumedSelfClearing.length === 1 ? "a bit" : "bits"} that hardware clears when the action is done, so the trace could go on. That the hardware does so is an assumption of this run, not something it shows.`);
   if (report.assumedWaits?.length) notDecided.push(`The firmware waited ${report.assumedWaits.map((w) => `on ${w.name} ${at(w.pc)}`).join(", ")} for something hardware would change. No hardware is modelled, so ${report.assumedWaits.length === 1 ? "that wait was" : "those waits were"} taken to end, and the trace went on to what the firmware does next. That the hardware ends ${report.assumedWaits.length === 1 ? "it" : "them"} is an assumption of this run, not something it showed.`);
   if (report.presetReady.length) notDecided.push(`${report.presetReady.length} status bits the SVD describes as "ready" flags were preset to ready, so that waits for them end. Whether the hardware really becomes ready is not shown by this run.`);
+  // A register the image only reads has, in this run, the reset value the SVD gives. Where the SVD does not describe
+  // the register in full, that value is the less to be relied on, and so is what the firmware made of it.
+  for (const r of (report.readAtReset ?? []).slice(0, 4)) {
+    notDecided.push(`${r.name} is read ${at(r.pc)} and never written by the image, so what the image read there (${hex(r.value)}) is the reset value the chip's SVD gives, and the SVD does not describe that register in full (${r.undescribed === 0xFFFF_FFFF ? "it names no field of it" : `it names no field at bits ${hex(r.undescribed)}`}). If the chip resets it to another value, what the firmware works out from that read may differ on hardware${r.next.length ? `: right after it, the image wrote ${r.next.join(", ")}` : ""}.`);
+  }
   return { findings, notDecided };
 }
 
 /**
+ * Registers the image read and never wrote, and which the SVD does not describe in full: it names no field at
+ * some of their bits, or none at all. Such a register holds, all through the run, the reset value the SVD gives
+ * it; the firmware reads it to decide something (which voltage range the regulator is in, which options are
+ * set), and where the chip resets to another value, in bits the SVD says nothing of, it decides otherwise on
+ * hardware. This is not a fault of the firmware and never a finding: it marks what the run shows as less certain.
+ *
+ * Left out: registers of the processor core, which the emulator models; registers that can only be read (status
+ * that hardware sets, which no trace shows); registers a wait was looked into at, or with a bit preset as ready
+ * (each of those is named as an assumption already); and registers whose reset value is from the reference manual.
+ * `next` names what the image wrote right after such a read: the first register written within a few accesses.
+ */
+export function readsAtReset(report: Pick<TraceReport, "events" | "written"> & Partial<Pick<TraceReport, "assumedWaits" | "assumedSelfClearing" | "presetReady" | "stuck">>, registers: TraceRegister[]): NonNullable<TraceReport["readAtReset"]> {
+  const byName = new Map(registers.map((r) => [`${r.peripheral}.${r.register}`, r]));
+  const named = (list: string[] | undefined) => (list ?? []).map((n) => n.split(".").slice(0, 2).join("."));
+  const assumed = new Set([...(report.assumedWaits ?? []).map((w) => w.name), ...named(report.assumedSelfClearing), ...named(report.presetReady), ...(report.stuck ? [report.stuck.name] : [])]);
+  const out = new Map<string, NonNullable<TraceReport["readAtReset"]>[number]>();
+  report.events.forEach((e, i) => {
+    if (e.op !== "read" || !e.name || e.name in report.written || assumed.has(e.name)) return;
+    const reg = byName.get(e.name);
+    if (!reg || reg.corrected || reg.address < 0x4000_0000 || reg.address >= 0x6000_0000) return;
+    const placed = reg.fields.filter((f) => f.offset !== undefined && f.width > 0);
+    if (placed.length && placed.every((f) => f.access === "read-only")) return;
+    const undescribed = ~namedBits(placed) >>> 0;
+    if (!undescribed) return;
+    let entry = out.get(e.name);
+    if (!entry) { if (out.size >= 8) return; entry = { name: e.name, value: e.value >>> 0, pc: e.pc, undescribed, next: [] }; out.set(e.name, entry); }
+    // What the image wrote right after: the first write among the next few accesses (reads of other registers may come between).
+    const next = report.events.slice(i + 1, i + 1 + NEXT_WRITE_WITHIN).find((x) => x.op === "write" && x.name && !x.assumed);
+    if (next?.name && !entry.next.includes(next.name) && entry.next.length < 4) entry.next.push(next.name);
+  });
+  return [...out.values()];
+}
+/** How many accesses after a read a write may come and still be called "right after" it. */
+const NEXT_WRITE_WITHIN = 6;
+
+/**
  * What the firmware left in each register it wrote, field by field, as one line per register at the source
  * line of its last write: "src/adc.c:41 ADC1->CFGR: the built image writes 0x00000540 here ...: EXTSEL = 21, ...".
- * A field is listed when the write leaves it different from its reset value, with the SVD's own words for the
- * value where it has any. These are facts about the run, for a reviewer to set beside the design.
+ * A field is listed when the register then holds it different from its reset value, with the SVD's own words for
+ * the value where it has any. These are facts about the run, for a reviewer to set beside the design.
+ *
+ * Only what the image can set is listed as set by it. A field the SVD says can only be read, and a status bit the
+ * tracer preset as ready, come back in a value the image read and wrote again: they are named apart, as left out.
+ * A register is said to be at its reset value only when the whole of it is: one that differs in a field of all 32
+ * bits, or in bits the SVD names no field at, says so. A register written right after the image read one the SVD
+ * does not describe in full (see readsAtReset) is marked as one that may differ on hardware. When more registers
+ * were written than `limit`, the last row says how many are not listed.
  */
 export function settingRows(report: TraceReport, registers: TraceRegister[], limit = 60): string[] {
   const byName = new Map(registers.map((r) => [`${r.peripheral}.${r.register}`, r]));
   const last = new Map<string, TraceEvent>();
   for (const e of report.events) if (e.op === "write" && e.name && !e.assumed) last.set(e.name, e);
+  const preset = new Set(report.presetReady);
+  const doubt = new Map<string, string>();
+  for (const r of report.readAtReset ?? []) for (const n of r.next) if (!doubt.has(n)) doubt.set(n, r.name);
   const rows: string[] = [];
+  let unlisted = 0;
   for (const [name, e] of last) {
     const reg = byName.get(name);
     const place = /^(\S+:\d+)/.exec(report.sources?.[e.pc] ?? "")?.[1];
     if (!reg || !place) continue;
-    const fields = reg.fields.filter((f) => f.offset !== undefined && f.width > 0 && f.width < 32).map((f) => {
-      const mask = ((1 << f.width) - 1) >>> 0;
-      const value = (e.value >>> f.offset!) & mask, reset = (reg.reset >>> f.offset!) & mask;
-      if (value === reset) return undefined;
+    if (rows.length >= limit) { unlisted++; continue; }
+    // What the register holds after that write: the write itself, or more where it was narrower than the register.
+    const w = report.written[name];
+    const held = (w ? (w.final ?? w.last) : e.value) >>> 0;
+    const set: string[] = [];
+    const cannot: string[] = [];
+    for (const f of reg.fields) {
+      const bits = fieldBits(f);
+      if (!bits) continue;
+      const value = ((held & bits) >>> f.offset!) >>> 0, reset = ((reg.reset & bits) >>> f.offset!) >>> 0;
+      if (value === reset) continue;
+      if (f.access === "read-only" || preset.has(`${name}.${f.name}`)) { cannot.push(f.name); continue; }
       const meaning = (f.values?.find((v) => v.value === value)?.description ?? ""); // already plain words: parseSvd decodes escapes
-      return `${f.name} = ${value}${meaning ? ` (${meaning.slice(0, 80)})` : ""}`;
-    }).filter((x): x is string => Boolean(x));
+      set.push(`${f.name} = ${value}${meaning ? ` (${meaning.slice(0, 80)})` : ""}`);
+    }
+    // Bits that differ from reset where the SVD names no field.
+    const stray = ((held ^ reg.reset) & ~namedBits(reg.fields)) >>> 0;
+    const what = set.length ? `: ${set.slice(0, 14).join(", ")}${set.length > 14 ? `, and ${set.length - 14} more fields` : ""}`
+      : held === reg.reset >>> 0 ? (reg.fields.length ? " (every field at its reset value)" : " (its reset value)")
+      : stray ? ` (not its reset value, ${hex(reg.reset)}: it differs in bits the SVD names no field at, ${hex(stray)})`
+      : " (no field the image can set differs from its reset value)";
     const [peripheral, register] = [name.slice(0, name.indexOf(".")), name.slice(name.indexOf(".") + 1)];
-    rows.push(`${place} ${peripheral}->${register}: the built image writes ${hex(e.value)} here, its last write to this register${fields.length ? `: ${fields.slice(0, 14).join(", ")}` : " (every field at its reset value)"}`);
-    if (rows.length >= limit) break;
+    rows.push(`${place} ${peripheral}->${register}: the built image writes ${hex(e.value)} here, its last write to this register${held !== e.value >>> 0 ? ` (which then holds ${hex(held)})` : ""}${doubt.has(name) ? ` (may differ on hardware: written right after the image read ${doubt.get(name)}, which it never writes and the SVD does not describe in full)` : ""}${what}${cannot.length ? `; not set by the image, so not listed: ${cannot.slice(0, 8).join(", ")}${cannot.length > 8 ? ", ..." : ""} (status the image can only read, or a bit the tracer preset as ready)` : ""}`);
   }
+  if (unlisted) rows.push(`${unlisted} more register${unlisted === 1 ? "" : "s"} the image wrote ${unlisted === 1 ? "is" : "are"} not listed here: the trace's report has every one under \`written\` and \`fields\`.`);
   return rows;
+}
+
+/** How many rows of settings a short answer lists, and how long each may be. */
+const ANSWER_ROWS = 40;
+const ROW_CHARS = 320;
+const AT_RESET = / \((?:every field at its reset value|its reset value)\)/;
+
+/**
+ * The rows of settingRows as the text of a short answer: at most `limit` of them, each cut to a length. When rows
+ * are left out, the text says how many and where they are: in the evidence the trace was recorded as, or, where it
+ * was not recorded, how to get them. Rows that only say a register was written with its reset value are left out
+ * first, so that what the image changed is what is kept; the rest are cut from the end.
+ * @param evidence the id of the evidence that holds the whole report, where the trace was recorded
+ */
+export function settingsText(rows: string[], evidence?: string, limit = ANSWER_ROWS): string {
+  if (!rows.length) return "";
+  let kept = rows;
+  let atReset = 0;
+  if (kept.length > limit) {
+    // From the end: the first rows are the clock and the pins everything else needs.
+    const drop = new Set<number>();
+    for (let i = kept.length - 1; i >= 0 && kept.length - drop.size > limit; i--) if (AT_RESET.test(kept[i]!)) drop.add(i);
+    atReset = drop.size;
+    kept = kept.filter((_, i) => !drop.has(i));
+  }
+  const left = rows.length - Math.min(kept.length, limit);
+  const where = evidence
+    ? `the whole list is in evidence ${evidence}, under \`settings\``
+    : "to get the whole list, run the trace again with `keep` (it is then recorded as evidence), or name the fields wanted in `report`";
+  const note = left ? `(${left} more register${left === 1 ? " is" : "s are"} not listed here${atReset ? `, ${atReset === left ? (left === 1 ? "written with its reset value" : "all written with their reset values") : `${atReset} of them written with their reset values`}` : ""}: ${where}.)` : "";
+  return [`What the image set, last write to each register:`, ...kept.slice(0, limit).map((x) => (x.length > ROW_CHARS ? `${x.slice(0, ROW_CHARS)}...` : x)), ...(note ? [note] : [])].join("\n");
 }
 
 /**
@@ -1254,22 +1546,39 @@ export function writeLines(report: Pick<TraceReport, "events" | "sources">, perR
   return out;
 }
 
-/** The board packages' routine that hands one byte to the console's transmitter (packs.ts). */
-const CONSOLE_PUT = /\(uart_putc\)$/;
+/**
+ * The routines that hand one byte to the console's transmitter: the board packages' own (uart_putc, packs.ts), and
+ * for a Zephyr image its serial driver's poll_out, by which the console prints (uart_stm32_poll_out and the like).
+ * A driver that writes the byte through a vendor's inlined helper has the write at the helper's line: for the
+ * STM32 drivers that is LL_USART_TransmitData8 or LL_LPUART_TransmitData8, which write the data register (DR, TDR).
+ */
+const CONSOLE_PUT = /\((?:uart_putc|\w*poll_out\w*|LL_(?:LP)?US?ART_TransmitData[89])\)$/;
+/**
+ * Failing that: a write made anywhere in a serial driver to a register named as a transmitter's data register. The
+ * emulator does not always log a write at the instruction that made it (with a hook set on a register of the same
+ * peripheral it may log the instruction of the read before), so a byte written in poll_out can be logged at the
+ * line of the status check beside it.
+ */
+const SERIAL_ROUTINE = /\((?:\w*uart\w*|LL_(?:LP)?US?ART_\w+)\)$/i;
+const TRANSMIT_DATA = /^(?:LP)?US?ART\d*\.(?:TDR|DR|TXDR|TXDATA|THR)$/;
 const CONSOLE_CHARS = 2000;
 
 /**
- * What the firmware printed, as far as a trace shows it: the bytes its console routine wrote to the transmitter's
- * data register, in order. No UART is modelled, so nothing was sent anywhere; but a byte written there is a byte
- * the firmware printed. The data register is found from the image itself: of the registers that routine writes,
- * the one given the most different values (a routine may also write a flag before each byte). Undefined when the
- * routine wrote nothing in the traced run, or the trace has no source lines.
+ * What the firmware printed, as far as a trace shows it: the bytes it wrote to the transmitter's data register, in
+ * order. No UART is modelled, so nothing was sent anywhere; but a byte written there is a byte the firmware printed.
+ * The data register is found from the image itself: of the registers its console routine writes, the one given the
+ * most different values (a routine may also write a flag before each byte). Every write the firmware made to that
+ * register is then a byte, wherever the emulator logged it. Undefined when the routine wrote nothing in the traced
+ * run, or the trace has no source lines.
  */
 export function consoleText(report: Pick<TraceReport, "events" | "sources">): string | undefined {
-  const writes = report.events.filter((e) => e.op === "write" && e.name && !e.assumed && CONSOLE_PUT.test(report.sources?.[e.pc] ?? ""));
-  if (!writes.length) return undefined;
+  const writes = report.events.filter((e) => e.op === "write" && e.name && !e.assumed);
+  const made = (e: TraceEvent, routine: RegExp) => routine.test(report.sources?.[e.pc] ?? "");
+  let put = writes.filter((e) => made(e, CONSOLE_PUT));
+  if (!put.length) put = writes.filter((e) => TRANSMIT_DATA.test(e.name!) && made(e, SERIAL_ROUTINE));
+  if (!put.length) return undefined;
   const distinct = new Map<string, Set<number>>();
-  for (const e of writes) (distinct.get(e.name!) ?? distinct.set(e.name!, new Set()).get(e.name!)!).add(e.value);
+  for (const e of put) (distinct.get(e.name!) ?? distinct.set(e.name!, new Set()).get(e.name!)!).add(e.value);
   const data = [...distinct].sort((a, b) => b[1].size - a[1].size)[0]![0];
   let text = "";
   for (const e of writes) {

@@ -1,8 +1,11 @@
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RunResult } from "./exec.js";
+import os from "node:os";
+import path from "node:path";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { stopAllRuns, type RunResult } from "./exec.js";
 import * as trace from "./trace.js";
-import { judgeTrace, registerMap, traceFirmware, type TraceGate, type TracePeripheral, type TraceTools } from "./trace.js";
+import { judgeTrace, registerMap, traceFirmware, type TraceGate, type TracePeripheral, type TraceReport, type TraceTools } from "./trace.js";
 
 /**
  * A trace's report is a function of the image and of what is asked of it, not of how busy the bench is.
@@ -12,6 +15,13 @@ import { judgeTrace, registerMap, traceFirmware, type TraceGate, type TracePerip
  * That is all a busy machine changes: how much log there is when a run is stopped, and how long a run took.
  * The chip is described in the test, so nothing here is one vendor's.
  */
+
+// The image traced: a file that is there (a trace works from a copy of it). What is in it does not matter here: the
+// programs that would read it are stood in for.
+const HOME = mkdtempSync(path.join(os.tmpdir(), "deployable-trace-test-"));
+const FIRMWARE = path.join(HOME, "firmware.elf");
+writeFileSync(FIRMWARE, "\x7fELF stand-in");
+afterAll(() => rmSync(HOME, { recursive: true, force: true }));
 
 const field = (name: string, offset: number, width = 1, access = "read-write") => ({ name, offset, width, access });
 const CHIP: TracePeripheral[] = [
@@ -63,7 +73,7 @@ function tools(emulate: (run: number, hooks: number) => Ran, clock = { now: 0 })
     },
   };
 }
-const traced = (emulate: (run: number, hooks: number) => Ran, clock?: { now: number }) => { const t = tools(emulate, clock); return traceFirmware({ firmware: "firmware.elf", peripherals: CHIP, core: "CM4" }, t).then((report) => ({ report, limits: t.limits })); };
+const traced = (emulate: (run: number, hooks: number) => Ran, clock?: { now: number }) => { const t = tools(emulate, clock); return traceFirmware({ firmware: FIRMWARE, peripherals: CHIP, core: "CM4" }, t).then((report) => ({ report, limits: t.limits })); };
 
 // Start-up that uses a port before its clock is on (a finding), then turns the clock on and sets an output.
 const startUp = [write(1, 0x00, 1, 0x8000100), write(0, 0x4C, 1, 0x8000104), write(1, 0x14, 1, 0x8000108)];
@@ -139,7 +149,7 @@ describe("a run that became a wait", () => {
 describe("a run that reaches the end of its own time", () => {
   it("has its log written out before the emulator quits, which otherwise drops what it has not yet written", async () => {
     const t = tools(() => ({ log: text(startUp) }));
-    const report = await traceFirmware({ firmware: "firmware.elf", peripherals: CHIP, core: "CM4" }, t);
+    const report = await traceFirmware({ firmware: FIRMWARE, peripherals: CHIP, core: "CM4" }, t);
     expect(report.ran).toBe(true);
     const lines = t.scripts[0]!.trim().split("\n");
     expect(lines[lines.length - 1]).toBe("quit");
@@ -188,19 +198,20 @@ describe("the runs of one trace", () => {
  * answered by `emulate`, as in `tools`, and the emulator says when it has done a script, after echoing the command.
  * `paused` puts the line the emulator logs each time a run made in stretches pauses into every log, every so many lines.
  */
-function monitorTools(emulate: (run: number, hooks: number) => Ran, paused = 0, keep = false): TraceTools & { starts: number; quits: number; scripts: string[] } {
+function monitorTools(emulate: (run: number, hooks: number) => Ran, paused = 0, keep = false): TraceTools & { starts: number; quits: number; stops: number; scripts: string[]; cwds: string[] } {
   const done = (over: Partial<RunResult> = {}): RunResult => ({ command: "", exitCode: 0, output: "", durationMs: 0, timedOut: false, ...over });
   const t = {
-    starts: 0, quits: 0, scripts: [] as string[], oneEmulator: true, keepEmulator: keep,
+    starts: 0, quits: 0, stops: 0, scripts: [] as string[], cwds: [] as string[], oneEmulator: true, keepEmulator: keep,
     run: async (command: string, args: string[], opts?: Parameters<TraceTools["run"]>[2]): Promise<RunResult> => {
       if (command.endsWith("readelf")) return done({ output: "  LOAD           0x010000 0x08000000 0x08000000 0x00400 0x00400 R E 0x10000\n  LOAD           0x020000 0x20000000 0x08000400 0x00010 0x00100 RW  0x10000\n" });
       if (command.endsWith("objcopy")) { const image = Buffer.alloc(64); image.writeUInt32LE(0x20002000, 0); await writeFile(args[args.length - 1]!, image); return done(); }
       if (command !== "renode" || !opts?.stdin) return done({ exitCode: 1 });
       t.starts++;
+      if (opts.cwd) t.cwds.push(opts.cwd);
       let runs = 0;
       return new Promise<RunResult>((resolve) => {
         const end = (exitCode: number | null) => resolve(done({ exitCode }));
-        opts.signal?.addEventListener("abort", () => end(null), { once: true });
+        opts.signal?.addEventListener("abort", () => { t.stops++; end(null); }, { once: true });
         let queue = Promise.resolve();
         opts.stdin!((text) => {
           for (const line of text.split("\n").filter(Boolean)) queue = queue.then(async () => {
@@ -229,7 +240,7 @@ describe("the runs of one trace in one emulator", () => {
   const second = [...startUp, ...reads(3, 2, 0x10, 0, 0x8000200), mark(PORTC_IN), write(2, 0x10, 0x2000, 0x8000200), read(2, 0x10, 0x2000, 0x8000200), write(1, 0x14, 3, 0x8000300), ...reads(4200, 2, 0x20, 0, 0x8000400)];
   const third = [...second.slice(0, -4200), ...reads(3, 2, 0x20, 0, 0x8000400), mark(PORTC_STATE), write(2, 0x20, 1, 0x8000400), read(2, 0x20, 1, 0x8000400), write(1, 0x14, 7, 0x8000500)];
   const image = (_run: number, hooks: number) => ({ log: text([first, second, third][Math.min(hooks, 2)]!) });
-  const request = { firmware: "firmware.elf", peripherals: CHIP, core: "CM4" };
+  const request = { firmware: FIRMWARE, peripherals: CHIP, core: "CM4" };
 
   it("give the report that runs each in an emulator of their own give, with the emulator started once and let go after", async () => {
     const own = await traceFirmware(request, tools(image));
@@ -413,7 +424,7 @@ describe("whether an enabled interrupt has a handler", () => {
       await writeFile(/^logFile @(\S+)/m.exec(await readFile(args[args.length - 1]!, "utf8"))![1]!, log);
       return done();
     };
-    const report = await traceFirmware({ firmware: "zephyr.elf", peripherals: CHIP, core: "CM4" }, { run });
+    const report = await traceFirmware({ firmware: FIRMWARE, peripherals: CHIP, core: "CM4" }, { run });
     expect(report).toMatchObject({ ran: true, irqsEnabled: [40, 41], irqsDefaulted: [41], zephyrIrqTable: true });
     const judged = judgeTrace(report, registers, [], { 40: "EXTI15_10", 41: "RTC_Alarm" }, report.irqsDefaulted);
     const about = judged.findings.filter((f) => /^Interrupt/.test(f));
@@ -507,5 +518,543 @@ describe("the memory a traced image gets", () => {
     expect(judged.findings.join("\n")).toMatch(/0x40009000.*where the chip's SVD names no register/);
     expect(judged.findings.join("\n")).not.toMatch(/0xE0042004/i);
     expect(judged.notDecided.join("\n")).toMatch(/processor's own system registers[^]*0xE0042004/i);
+  });
+});
+
+/* ───── what goes into the emulator's script, and where the emulator runs ───── */
+
+/** The tools of a trace with every program recorded: what each was given, and the folder the emulator was started in. */
+function recording(log: string) {
+  const calls: { command: string; args: string[]; cwd?: string }[] = [];
+  const scripts: string[] = [];
+  const seen: { image?: string } = {};
+  const done = (over: Partial<RunResult> = {}): RunResult => ({ command: "", exitCode: 0, output: "", durationMs: 0, timedOut: false, ...over });
+  const run: TraceTools["run"] = async (command, args, opts) => {
+    calls.push({ command, args, ...(opts?.cwd ? { cwd: opts.cwd } : {}) });
+    if (command.endsWith("readelf")) { seen.image = await readFile(args[1]!, "utf8"); return done({ output: "  LOAD           0x010000 0x08000000 0x08000000 0x00400 0x00400 R E 0x10000\n  LOAD           0x020000 0x20000000 0x08000400 0x00010 0x00100 RW  0x10000\n" }); }
+    if (command.endsWith("objcopy")) { const image = Buffer.alloc(64); image.writeUInt32LE(0x20002000, 0); await writeFile(args[args.length - 1]!, image); return done(); }
+    if (command !== "renode") return done({ exitCode: 1 });
+    const script = await readFile(args[args.length - 1]!, "utf8");
+    scripts.push(script);
+    await writeFile(/^logFile @(\S+)/m.exec(script)![1]!, log);
+    return done();
+  };
+  return { run, calls, scripts, seen };
+}
+
+describe("the image's own name", () => {
+  // A file name is the choice of whoever made the project, and may hold a line end: the emulator reads its script a
+  // line at a time, and one of its commands runs Python on this computer.
+  const evil = path.join(HOME, 'fw.elf\npython "x"\nx.elf');
+  writeFileSync(evil, "the image with the odd name");
+
+  it("never reaches the emulator's script: the image is traced from a copy under a fixed name in the trace's own folder", async () => {
+    const t = recording(text(startUp));
+    const report = await traceFirmware({ firmware: evil, peripherals: CHIP, core: "CM4" }, t);
+    expect(report.ran).toBe(true);
+    const lines = t.scripts[0]!.split("\n");
+    const load = lines.filter((l) => l.startsWith("sysbus LoadELF"));
+    expect(load).toHaveLength(1);
+    expect(load[0]).toMatch(/^sysbus LoadELF @\S+[\\/]deployable-trace-[^\\/\s]+[\\/]image\.elf$/);
+    expect(load[0]!.startsWith(`sysbus LoadELF @${os.tmpdir()}`)).toBe(true);
+    expect(lines).not.toContain('python "x"');
+    expect(lines).not.toContain("x.elf");
+    // The only Python in a script without stimuli is the tracer's own last line before it quits.
+    expect(lines.filter((l) => l.startsWith("python"))).toEqual(['python "from Antmicro.Renode.Logging import Logger; Logger.Flush()"']);
+    expect(t.scripts[0]).not.toContain("fw.elf");
+    // The programs that read the image read the copy, and the copy is the image.
+    const image = load[0]!.slice("sysbus LoadELF @".length);
+    expect(t.seen.image).toBe("the image with the odd name");
+    for (const c of t.calls.filter((x) => x.command.startsWith("arm-none-eabi-"))) {
+      expect(c.args.join(" ")).not.toContain("fw.elf");
+      expect(c.args).toContain(image);
+    }
+  });
+
+  it("nor does it in the one emulator kept for a trace's runs", async () => {
+    const t = monitorTools(() => ({ log: text(startUp) }));
+    const report = await traceFirmware({ firmware: evil, peripherals: CHIP, core: "CM4" }, t);
+    expect(report.ran).toBe(true);
+    expect(t.scripts[0]!.split("\n").filter((l) => l.startsWith("sysbus LoadELF"))).toEqual([expect.stringMatching(/[\\/]image\.elf$/)]);
+    expect(t.scripts[0]).not.toContain('python "x"');
+  });
+
+  it("is not needed to be a plain one: a path the script cannot carry is told from one it can", () => {
+    for (const ok of ["/tmp/deployable-trace-Ab12/image.elf", "C:\\Users\\me\\AppData\\Local\\Temp\\deployable-trace-1\\image.elf"]) expect(trace.scriptPath(ok)).toBe(true);
+    for (const bad of ["/tmp/my folder/image.elf", "/tmp/a\nb/image.elf", "/tmp/a\rb", "/tmp/a\tb", '/tmp/a"b', "/tmp/a'b", "/tmp/a#b", "/tmp/a;b", "/tmp/a\u0000b", "/tmp/a\u001bb", ""]) expect(trace.scriptPath(bad)).toBe(false);
+  });
+
+  it("is refused with a plain reason, and no emulator is started, where the folder for temporary files has a path the script cannot carry", async () => {
+    const odd = path.join(HOME, "temp files");
+    mkdirSync(odd, { recursive: true });
+    const before = process.env.TMPDIR;
+    process.env.TMPDIR = odd;
+    try {
+      for (const t of [recording(text(startUp)), { ...recording(text(startUp)), oneEmulator: true }]) {
+        const report = await traceFirmware({ firmware: FIRMWARE, peripherals: CHIP, core: "CM4" }, t);
+        expect(report.ran).toBe(false);
+        expect(report.reason).toMatch(/folder for temporary files .*temp files.* has a space/);
+        expect(t.calls.filter((c) => c.command === "renode")).toEqual([]);
+      }
+      expect(readdirSync(odd)).toEqual([]);
+    } finally {
+      if (before === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = before;
+    }
+  });
+
+  it("is said to be unreadable when there is no such file, or it is not a file", async () => {
+    for (const firmware of [path.join(HOME, "missing.elf"), HOME]) {
+      const t = recording(text(startUp));
+      expect(await traceFirmware({ firmware, peripherals: CHIP, core: "CM4" }, t)).toMatchObject({ ran: false, reason: "the firmware image could not be read" });
+      expect(t.calls).toEqual([]);
+    }
+  });
+});
+
+describe("where the emulator runs", () => {
+  // The emulator looks for a file it is given by a relative name in its own folders and then in the folder it was
+  // started in. Started in the folder this server was started in, that is the person's project.
+  it("is the trace's own folder for an emulator of the run's own, never the folder this process is in", async () => {
+    const t = recording(text(startUp));
+    await traceFirmware({ firmware: FIRMWARE, peripherals: CHIP, core: "CM4" }, t);
+    const emulator = t.calls.filter((c) => c.command === "renode");
+    expect(emulator).toHaveLength(1);
+    expect(emulator[0]!.cwd).toBe(path.dirname(emulator[0]!.args[emulator[0]!.args.length - 1]!));
+    expect(emulator[0]!.cwd).not.toBe(process.cwd());
+    expect(emulator[0]!.cwd!.startsWith(os.tmpdir())).toBe(true);
+  });
+
+  it("is a folder of its own for the one emulator kept for a trace, removed when the emulator ends", async () => {
+    const t = monitorTools(() => ({ log: text(startUp) }));
+    await traceFirmware({ firmware: FIRMWARE, peripherals: CHIP, core: "CM4" }, t);
+    expect(t.cwds).toHaveLength(1);
+    expect(path.basename(t.cwds[0]!)).toMatch(/^deployable-emulator-/);
+    expect(t.cwds[0]).not.toBe(process.cwd());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(existsSync(t.cwds[0]!)).toBe(false);
+  });
+});
+
+describe("an image whose stored parts are far apart", () => {
+  // Turned into one flat binary, such an image is as large as the distance between its parts: gigabytes, from a file
+  // of a few kilobytes.
+  const far = "  LOAD           0x001000 0x00000000 0x00000000 0x00400 0x00400 R E 0x1000\n  LOAD           0x002000 0x7ff00000 0x7ff00000 0x00100 0x00100 RW  0x1000\n";
+  it("is refused before the binary is made", async () => {
+    const calls: string[] = [];
+    const run: TraceTools["run"] = async (command) => { calls.push(command); return { command, exitCode: 0, output: command.endsWith("readelf") ? far : "", durationMs: 0, timedOut: false }; };
+    const report = await traceFirmware({ firmware: FIRMWARE, peripherals: CHIP, core: "CM4" }, { run });
+    expect(report.ran).toBe(false);
+    expect(report.reason).toMatch(/stored parts span 2048 MB .* up to 32 MB/);
+    expect(calls).toEqual(["arm-none-eabi-readelf"]);
+  });
+
+  it("is refused too when only the binary shows it, and the binary is not read", async () => {
+    const t = recording(text(startUp));
+    const run: TraceTools["run"] = async (command, args, opts) => {
+      if (!command.endsWith("objcopy")) return t.run(command, args, opts);
+      // 33 MB that take no room: a file with a hole.
+      writeFileSync(args[args.length - 1]!, "");
+      truncateSync(args[args.length - 1]!, 33 * 1024 * 1024);
+      return { command, exitCode: 0, output: "", durationMs: 0, timedOut: false };
+    };
+    const report = await traceFirmware({ firmware: FIRMWARE, peripherals: CHIP, core: "CM4" }, { run });
+    expect(report.ran).toBe(false);
+    expect(report.reason).toMatch(/stored parts span 33 MB/);
+    expect(t.calls.filter((c) => c.command === "renode")).toEqual([]);
+  });
+
+  it("gets no memory layout: internal flash and an external memory are not one memory", () => {
+    const external = "  LOAD           0x010000 0x08000000 0x08000000 0x00400 0x00400 R E 0x10000\n  LOAD           0x020000 0x90000000 0x90000000 0x00400 0x00400 R   0x10000\n  LOAD           0x030000 0x20000000 0x08000400 0x00010 0x00100 RW  0x10000\n";
+    expect(trace.imageMemory(external, 0x20002000)).toBeUndefined();
+    expect(trace.imageMemory(external.split("\n").filter((l) => !l.includes("0x90000000")).join("\n"), 0x20002000)).toBeDefined();
+  });
+});
+
+/* ───── the one emulator of a trace, when it does not work ───── */
+
+/**
+ * The tools of a trace on a bench whose emulator, driven through its monitor, does not do what it is given: `how`
+ * says in which way. Started for one run with a script of its own, the emulator works, as in `tools`.
+ */
+function brokenMonitor(emulate: (run: number, hooks: number) => Ran, how: "ends at once" | "is not installed" | "never answers" | "ends in its first run" | "works"): TraceTools & { starts: number; own: number; stops: number } {
+  const plain = tools(emulate);
+  const t = {
+    starts: 0, own: 0, stops: 0, oneEmulator: true,
+    run: async (command: string, args: string[], opts?: Parameters<TraceTools["run"]>[2]): Promise<RunResult> => {
+      const done = (over: Partial<RunResult> = {}): RunResult => ({ command: "", exitCode: 0, output: "", durationMs: 0, timedOut: false, ...over });
+      if (command !== "renode") return plain.run(command, args, opts);
+      if (!opts?.stdin) { t.own++; return plain.run(command, args, opts); }
+      t.starts++;
+      if (how === "ends at once") return done({ exitCode: 1 });
+      if (how === "is not installed") return done({ exitCode: null, spawnError: "spawn renode ENOENT" });
+      return new Promise<RunResult>((resolve) => {
+        opts.signal?.addEventListener("abort", () => { t.stops++; resolve(done({ exitCode: null })); }, { once: true });
+        let queue = Promise.resolve();
+        opts.stdin!((given) => {
+          for (const line of given.split("\n").filter(Boolean)) queue = queue.then(async () => {
+            const include = /^include @(\S+\.resc)$/.exec(line);
+            if (include && how === "ends in its first run") {
+              // Part of the run's log is written, and the emulator is gone.
+              await writeFile(/^logFile @(\S+)/m.exec(await readFile(include[1]!, "utf8"))![1]!, text(startUp.slice(0, 1)));
+              resolve(done({ exitCode: 134 }));
+            }
+            if (include && how === "works") await writeFile(/^logFile @(\S+)/m.exec(await readFile(include[1]!, "utf8"))![1]!, emulate(1, 0).log);
+            const said = /^deployable_end (\d+)$/.exec(line);
+            if (said && how === "works") opts.onOutput?.(`DEPLOYABLE-RUN-END ${said[1]}\n`);
+            if (line === "quit") resolve(done());
+          });
+        });
+      });
+    },
+  };
+  return t;
+}
+
+describe("a trace whose one emulator does not work", () => {
+  const first = [...startUp, ...reads(4200, 2, 0x10, 0, 0x8000200)];
+  const second = [...startUp, ...reads(3, 2, 0x10, 0, 0x8000200), mark(PORTC_IN), write(2, 0x10, 0x2000, 0x8000200), read(2, 0x10, 0x2000, 0x8000200), write(1, 0x14, 3, 0x8000300)];
+  const image = (_run: number, hooks: number) => ({ log: text([first, second][Math.min(hooks, 1)]!) });
+  const request = { firmware: FIRMWARE, peripherals: CHIP, core: "CM4" };
+
+  it("is made with an emulator started for each run instead, and gives the same report: the emulator ended at once, or ended in the middle of its first run", async () => {
+    const own = await traceFirmware(request, tools(image));
+    expect(own.ran).toBe(true);
+    for (const how of ["ends at once", "ends in its first run"] as const) {
+      const t = brokenMonitor(image, how);
+      const report = await traceFirmware(request, t);
+      expect(report).toEqual(own);
+      expect(t.starts).toBe(1);
+      expect(t.own).toBe(own.runs);
+    }
+  });
+
+  it("is made that way too when the emulator never answers its first run, once the time a run is allowed is up", async () => {
+    const own = await traceFirmware(request, tools(image));
+    const t = brokenMonitor(image, "never answers");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pending = traceFirmware(request, t);
+      // Until the emulator has been started and given the run, which takes a few file operations.
+      for (let i = 0; i < 2000 && vi.getTimerCount() === 0; i++) await new Promise((r) => setImmediate(r));
+      expect(t.starts).toBe(1);
+      expect(t.own).toBe(0);
+      await vi.advanceTimersByTimeAsync(26_000);
+      const report = await pending;
+      expect(report).toEqual(own);
+      expect(t.own).toBe(own.runs);
+      // The emulator that said nothing was stopped.
+      expect(t.stops).toBe(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("says the emulator is not installed when it is not, as before", async () => {
+    const t = brokenMonitor(image, "is not installed");
+    const never: TraceTools = { ...t, run: async (command, args, opts) => (command === "renode" ? { command, exitCode: null, output: "", durationMs: 0, timedOut: false, spawnError: "spawn renode ENOENT" } : t.run(command, args, opts)) };
+    expect(await traceFirmware(request, never)).toMatchObject({ ran: false, reason: "the emulator (Renode) is not installed on this bench" });
+  });
+
+  it("is not tried that way again after it failed for two traces in a row, and no emulator is started ahead of a trace", async () => {
+    const t = brokenMonitor(image, "ends at once");
+    await traceFirmware(request, t);
+    await traceFirmware(request, t);
+    expect(t.starts).toBe(2);
+    const third = await traceFirmware(request, t);
+    expect(third.ran).toBe(true);
+    expect(t.starts).toBe(2);
+    trace.warmEmulator({ ...t, keepEmulator: true });
+    expect(t.starts).toBe(2);
+  });
+
+  it("still counts a run stopped by its time, with accesses logged, as a run the image did not get through", async () => {
+    // The emulator works and the image is slow: there is no result, as with an emulator of the run's own.
+    let logged!: () => void;
+    const wrote = new Promise<void>((resolve) => { logged = resolve; });
+    const slow: TraceTools & { starts: number; own: number } = {
+      starts: 0, own: 0, oneEmulator: true,
+      run: async (command, args, opts) => {
+        if (command !== "renode") return tools(image).run(command, args, opts);
+        if (!opts?.stdin) { slow.own++; return { command, exitCode: 0, output: "", durationMs: 0, timedOut: false }; }
+        slow.starts++;
+        return new Promise<RunResult>((resolve) => {
+          opts.signal?.addEventListener("abort", () => resolve({ command, exitCode: null, output: "", durationMs: 0, timedOut: false }), { once: true });
+          opts.stdin!((given) => { const include = /^include @(\S+\.resc)$/m.exec(given); if (include) void readFile(include[1]!, "utf8").then((script) => writeFile(/^logFile @(\S+)/m.exec(script)![1]!, text(startUp))).then(logged); });
+        });
+      },
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pending = traceFirmware(request, slow);
+      // The run has begun (its log holds accesses) and its end is waited for.
+      await wrote;
+      await vi.advanceTimersByTimeAsync(26_000);
+      const report = await pending;
+      expect(report).toMatchObject({ ran: false, expired: true });
+      expect(slow.starts).toBe(1);
+      expect(slow.own).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+describe("the emulator kept for the next trace", () => {
+  const image = () => ({ log: text(startUp) });
+  const request = { firmware: FIRMWARE, peripherals: CHIP, core: "CM4" };
+
+  it("is let go after a minute without a trace", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const t = monitorTools(image, 0, true);
+      expect((await traceFirmware(request, t)).ran).toBe(true);
+      await vi.advanceTimersByTimeAsync(59_000);
+      for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+      expect(t.quits).toBe(0);
+      await vi.advanceTimersByTimeAsync(2_000);
+      for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+      expect(t.quits).toBe(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("is stopped, and its folder removed, when every program is stopped because the server is going", async () => {
+    const t = monitorTools(image, 0, true);
+    expect((await traceFirmware(request, t)).ran).toBe(true);
+    expect(t.cwds).toHaveLength(1);
+    expect(existsSync(t.cwds[0]!)).toBe(true);
+    stopAllRuns();
+    // At once: nothing is waited for when the process is about to end.
+    expect(t.stops).toBe(1);
+    expect(existsSync(t.cwds[0]!)).toBe(false);
+    // And there is none left to give the next trace: it starts its own.
+    expect((await traceFirmware(request, t)).ran).toBe(true);
+    expect(t.starts).toBe(2);
+    trace.releaseEmulator();
+  });
+});
+
+/* ───── what the report says the image set ───── */
+
+describe("what a trace says the image set", () => {
+  // A timer whose reload register is one field of all 32 bits, a clock controller with status bits that can only be
+  // read (one of them a "ready" flag the tracer presets), and a register the SVD names no field of.
+  const info = (name: string, offset: number, width: number, access = "read-write", description = "") => ({ name, offset, width, access, description });
+  const SOC: TracePeripheral[] = [
+    { name: "RCC", base: "0x40023800", registers: [
+      { name: "CR", offset: 0x00, reset: 0x83, fieldInfo: [info("HSION", 0, 1), info("HSIRDY", 1, 1, "read-only", "Internal high-speed clock ready flag"), info("HSEON", 16, 1), info("HSERDY", 17, 1, "read-only", "HSE clock ready flag"), info("PLLON", 24, 1), info("PLLRDY", 25, 1, "read-only", "PLL clock ready flag")] },
+      { name: "CFGR", offset: 0x08, reset: 0, fieldInfo: [info("SW", 0, 2), info("SWS", 2, 2, "read-only", "System clock switch status")] },
+    ] },
+    { name: "TIM2", base: "0x40000000", registers: [
+      { name: "ARR", offset: 0x2C, reset: 0xFFFFFFFF, fieldInfo: [info("ARR", 0, 32)] },
+      { name: "CCR1", offset: 0x34, reset: 0, fieldInfo: [info("CCR1", 0, 32)] },
+      { name: "PSC", offset: 0x28, reset: 0, fieldInfo: [info("PSC", 0, 16)] },
+      { name: "OR", offset: 0x50, reset: 0, fieldInfo: [] },
+      { name: "SMCR", offset: 0x08, reset: 0, fieldInfo: [info("SMS", 0, 3)] },
+    ] },
+  ];
+  const soc = registerMap(SOC);
+  const at = (name: string) => { const r = soc.find((x) => `${x.peripheral}.${x.register}` === name)!; return r.address; };
+  /** A report of writes, each at a source line of its own, as a trace gives it. */
+  const reportOf = (writes: [string, number, number?][], more: Partial<TraceReport> = {}): TraceReport => {
+    const events = writes.map(([name, value, bits], i) => ({ op: "write" as const, address: at(name), value, bits: bits ?? 32, pc: 0x8000100 + i * 4, name }));
+    const written: TraceReport["written"] = {};
+    events.forEach((e, i) => { written[e.name] = { writes: (written[e.name]?.writes ?? 0) + 1, last: e.value, first: written[e.name]?.first ?? i + 1 }; });
+    return { ran: true, events, truncated: false, written, irqsEnabled: [], unnamed: [], presetReady: [], sources: Object.fromEntries(events.map((e, i) => [e.pc, `drivers/x.c:${10 + i} (setup)`])), ...more };
+  };
+
+  it("does not call a 32-bit register that holds another value than its reset value 'every field at its reset value'", () => {
+    const rows = trace.settingRows(reportOf([["TIM2.ARR", 0x0033E13F], ["TIM2.CCR1", 0x0018E700], ["TIM2.PSC", 0]]), soc);
+    expect(rows[0]).toBe("drivers/x.c:10 TIM2->ARR: the built image writes 0x0033E13F here, its last write to this register: ARR = 3399999");
+    expect(rows[1]).toMatch(/TIM2->CCR1: .* its last write to this register: CCR1 = 1632000$/);
+    // One that does hold its reset value is still said to.
+    expect(rows[2]).toMatch(/TIM2->PSC: .* \(every field at its reset value\)$/);
+    expect(trace.settingRows(reportOf([["TIM2.ARR", 0xFFFFFFFF]]), soc)[0]).toMatch(/\(every field at its reset value\)$/);
+  });
+
+  it("says so when the register differs from reset only in bits the SVD names no field at, or has no fields at all", () => {
+    const rows = trace.settingRows(reportOf([["TIM2.SMCR", 0x00010000], ["TIM2.OR", 0x40], ["TIM2.OR", 0]]), soc);
+    expect(rows[0]).toMatch(/TIM2->SMCR: .* \(not its reset value, 0x00000000: it differs in bits the SVD names no field at, 0x00010000\)$/);
+    expect(rows[1]).toMatch(/TIM2->OR: the built image writes 0x00000000 here, its last write to this register \(its reset value\)$/);
+    expect(trace.settingRows(reportOf([["TIM2.OR", 0x40]]), soc)[0]).toMatch(/not its reset value, 0x00000000: it differs in bits the SVD names no field at, 0x00000040/);
+    expect(rows.join("\n")).not.toMatch(/every field at its reset value/);
+  });
+
+  it("does not list as set by the image a field it cannot write: read-only status, and bits the tracer preset as ready", () => {
+    // The image reads RCC.CR with the ready flags preset, and writes the value back with the PLL switched on.
+    const report = reportOf([["RCC.CR", 0x03030083], ["RCC.CFGR", 0x0000000A]], { presetReady: ["RCC.CR.HSIRDY", "RCC.CR.HSERDY", "RCC.CR.PLLRDY"] });
+    const rows = trace.settingRows(report, soc);
+    expect(rows[0]).toMatch(/RCC->CR: the built image writes 0x03030083 here, its last write to this register: HSEON = 1, PLLON = 1; not set by the image, so not listed: HSERDY, PLLRDY \(/);
+    expect(rows[0]!.split("; not set by the image")[0]).not.toMatch(/RDY/);
+    expect(rows[1]).toMatch(/RCC->CFGR: .*: SW = 2; not set by the image, so not listed: SWS \(/);
+    // Nothing but status differs: not "at its reset value", and nothing listed as set.
+    expect(trace.settingRows(reportOf([["RCC.CR", 0x02020083]]), soc)[0]).toMatch(/this register \(no field the image can set differs from its reset value\); not set by the image, so not listed: HSERDY, PLLRDY/);
+  });
+
+  it("gives the fields of the value the register then holds, where the last write covered only part of it", () => {
+    const report = reportOf([["TIM2.ARR", 0x00001234], ["TIM2.ARR", 0xFF, 8]]);
+    report.written["TIM2.ARR"] = { writes: 2, last: 0xFF, first: 1, final: 0x000012FF };
+    expect(trace.settingRows(report, soc)[0]).toBe("drivers/x.c:11 TIM2->ARR: the built image writes 0x000000FF here, its last write to this register (which then holds 0x000012FF): ARR = 4863");
+  });
+
+  it("says how many registers are left out of its rows, and in a short answer how many and in which evidence", () => {
+    // 45 registers of one kind, the last five the ones the request is about.
+    const many: TracePeripheral[] = [{ name: "PORT", base: "0x48000000", registers: Array.from({ length: 45 }, (_, i) => ({ name: `R${i}`, offset: i * 4, reset: 0, fieldInfo: [info("V", 0, 8)] })) }];
+    const map = registerMap(many);
+    const events = map.map((r, i) => ({ op: "write" as const, address: r.address, value: i < 10 ? 0 : i, bits: 32, pc: 0x8000000 + i * 4, name: `PORT.${r.register}` }));
+    const report: TraceReport = { ran: true, events, truncated: false, written: Object.fromEntries(events.map((e, i) => [e.name, { writes: 1, last: e.value, first: i + 1 }])), irqsEnabled: [], unnamed: [], presetReady: [], sources: Object.fromEntries(events.map((e, i) => [e.pc, `main.c:${i + 1} (main)`])) };
+    const rows = trace.settingRows(report, map);
+    expect(rows).toHaveLength(45);
+    // A list cut by its own limit ends by saying so.
+    const cut = trace.settingRows(report, map, 30);
+    expect(cut).toHaveLength(31);
+    expect(cut[30]).toMatch(/^15 more registers the image wrote are not listed here/);
+
+    const answer = trace.settingsText(rows, "E4");
+    const lines = answer.split("\n");
+    expect(lines[0]).toBe("What the image set, last write to each register:");
+    expect(lines).toHaveLength(42);
+    // The rows left out are the ones that say least: registers written with their reset value. The last registers written are all there.
+    expect(lines.at(-1)).toBe("(5 more registers are not listed here, all written with their reset values: the whole list is in evidence E4, under `settings`.)");
+    for (const n of [40, 41, 42, 43, 44]) expect(answer).toContain(`PORT->R${n}:`);
+    expect(answer).not.toContain("PORT->R9:");
+    expect(answer).toContain("PORT->R4:");
+    // Not recorded as evidence: the answer says how to get the rest.
+    expect(trace.settingsText(rows).split("\n").at(-1)).toMatch(/^\(5 more registers are not listed here.*run the trace again with `keep`/);
+    // More left out than rows at reset: the rest are cut from the end, and counted.
+    const tight = trace.settingsText(rows, "E7", 20).split("\n");
+    expect(tight).toHaveLength(22);
+    expect(tight.at(-1)).toBe("(25 more registers are not listed here, 10 of them written with their reset values: the whole list is in evidence E7, under `settings`.)");
+    // Nothing left out: no note.
+    expect(trace.settingsText(rows.slice(0, 12), "E4").split("\n")).toHaveLength(13);
+    expect(trace.settingsText([], "E4")).toBe("");
+  });
+});
+
+describe("what the image printed, as far as a trace shows it", () => {
+  const DR = 0x40004404, SR = 0x40004400;
+  const say = (word: string, where: string) => {
+    const events = [...word].flatMap((c, i) => [
+      { op: "read" as const, address: SR, value: 0xC0, bits: 32, pc: 0x8000200, name: "USART2.SR" },
+      { op: "write" as const, address: DR, value: c.charCodeAt(0), bits: 32, pc: 0x8000210, name: "USART2.DR", ...(i ? {} : {}) },
+    ]);
+    return { events, sources: { 0x8000200: "stm32f4xx_ll_usart.h:1816 (LL_USART_IsActiveFlag_TXE)", 0x8000210: where } };
+  };
+  it("is rebuilt for a Zephyr image on an STM32, which hands each byte to the transmitter in its serial driver's poll_out", () => {
+    // The write is at the line of the vendor's inlined helper, or, built without inlining, in the driver's routine.
+    expect(trace.consoleText(say("*** Booting Zephyr OS ***\r\nbtn\r\n", "stm32f4xx_ll_usart.h:2428 (LL_USART_TransmitData8)"))).toBe("*** Booting Zephyr OS ***\nbtn\n");
+    expect(trace.consoleText(say("hi", "uart_stm32.c:706 (uart_stm32_poll_out_visitor)"))).toBe("hi");
+    expect(trace.consoleText(say("hi", "stm32g4xx_ll_lpuart.h:2551 (LL_LPUART_TransmitData8)"))).toBe("hi");
+    expect(trace.consoleText(say("hi", "main.c:31 (uart_putc)"))).toBe("hi");
+  });
+  it("holds every byte written to that register, also those the emulator logged at the line of the status check beside the write", () => {
+    // As traced on an STM32G4: the first byte is logged in the helper that writes it, the rest at the check before it.
+    const said = say("*** Booting ***\r\n", "stm32g4xx_ll_usart.h:3025 (LL_USART_IsActiveFlag_TXE_TXFNF)");
+    const first = said.events.find((e) => e.op === "write")!;
+    first.pc = 0x8000220;
+    expect(trace.consoleText({ events: said.events, sources: { ...said.sources, 0x8000220: "stm32g4xx_ll_usart.h:4276 (LL_USART_TransmitData8)" } })).toBe("*** Booting ***\n");
+    // And where none is logged in the helper: a write in the serial driver to a transmitter's data register.
+    expect(trace.consoleText(said)).toBe("*** Booting ***\n");
+  });
+  it("is not made up from writes of other routines to a data register, or of the serial driver to another register", () => {
+    expect(trace.consoleText(say("hi", "protocol.c:12 (send_frame)"))).toBeUndefined();
+    expect(trace.consoleText(say("hi", "gpio_stm32.c:438 (gpio_stm32_port_toggle_bits)"))).toBeUndefined();
+    const control = say("hi", "stm32f4xx_ll_usart.h:412 (LL_USART_Enable)");
+    for (const e of control.events) if (e.op === "write") { e.name = "USART2.CR1"; e.address = 0x4000440C; }
+    expect(trace.consoleText(control)).toBeUndefined();
+  });
+});
+
+describe("a reset value the chip's SVD gives wrongly", () => {
+  const info = (name: string, offset: number, width: number, access = "read-write") => ({ name, offset, width, access });
+  // As the vendor's SVD for the STM32F407 has them: PWR.CR resets to 0 and has no field at bit 14.
+  const F4: TracePeripheral[] = [
+    { name: "PWR", base: "0x40007000", registers: [{ name: "CR", offset: 0, reset: 0, fieldInfo: [info("LPDS", 0, 1), info("PDDS", 1, 1), info("DBP", 8, 1), info("FPDS", 9, 1)] }, { name: "CSR", offset: 4, reset: 0, fieldInfo: [info("WUF", 0, 1, "read-only"), info("EWUP", 8, 1)] }] },
+    { name: "FLASH", base: "0x40023C00", registers: [{ name: "ACR", offset: 0, reset: 0, fieldInfo: [info("LATENCY", 0, 3), info("PRFTEN", 8, 1)] }] },
+    { name: "RCC", base: "0x40023800", registers: [{ name: "CR", offset: 0, reset: 0x83, fieldInfo: [info("HSION", 0, 1), info("HSIRDY", 1, 1, "read-only"), info("HSEON", 16, 1)] }, { name: "CIR", offset: 0x0C, reset: 0, fieldInfo: [info("LSIRDYF", 0, 1, "read-only")] }] },
+  ];
+
+  it("is replaced by the reference manual's for the parts it is known for, and the register says so", () => {
+    for (const part of ["STM32F407VG", "stm32f405rg", "STM32F415RGT6", "STM32F417IG"]) {
+      const cr = registerMap(F4, part).find((r) => r.peripheral === "PWR" && r.register === "CR")!;
+      expect(cr.reset).toBe(0x4000);
+      expect(cr.corrected).toEqual({ svd: 0, source: expect.stringMatching(/^RM0090, .*PWR_CR.* reset value 0x0000 4000$/) });
+      expect(cr.fields.find((f) => f.name === "VOS")).toMatchObject({ offset: 14, width: 1 });
+    }
+    // Other parts, and a trace that is not told the part, keep the SVD's word.
+    for (const part of [undefined, "", "STM32F401RE", "STM32F427ZI", "STM32F446RE", "STM32G431RB", "STM32F103C8"]) {
+      const cr = registerMap(F4, part).find((r) => r.peripheral === "PWR" && r.register === "CR")!;
+      expect(cr).toMatchObject({ reset: 0 });
+      expect(cr.corrected).toBeUndefined();
+      expect(cr.fields.map((f) => f.name)).not.toContain("VOS");
+    }
+    // An SVD that already has the right value and the field is left as it is.
+    const right = registerMap([{ name: "PWR", base: "0x40007000", registers: [{ name: "CR", offset: 0, reset: 0x4000, fieldInfo: [info("VOS", 14, 1)] }] }], "STM32F407VG")[0]!;
+    expect(right.corrected).toBeUndefined();
+    expect(right.fields).toHaveLength(1);
+  });
+
+  it("is what the image is started from, so that what the firmware reads there is what the chip gives", async () => {
+    const t = recording(text(startUp));
+    const report = await traceFirmware({ firmware: FIRMWARE, peripherals: [...CHIP, ...F4], core: "CM4", part: "STM32F407VG" }, t);
+    expect(report.ran).toBe(true);
+    expect(t.scripts[0]).toMatch(/\(0x40007000, 0x00004000\)/);
+    const plain = recording(text(startUp));
+    await traceFirmware({ firmware: FIRMWARE, peripherals: [...CHIP, ...F4], core: "CM4" }, plain);
+    expect(plain.scripts[0]).not.toMatch(/0x40007000/);
+  });
+
+  // The firmware reads PWR.CR to choose the flash wait states, and never writes it: regions are FLASH's and RCC's page, then PWR's.
+  const regions = trace.peripheralRegions(registerMap(F4));
+  const region = (address: number) => regions.findIndex((r) => address >= r.start && address < r.end);
+  const rd = (address: number, value: number, pc: number) => read(region(address), address - regions[region(address)]!.start, value, pc);
+  const wr = (address: number, value: number, pc: number) => write(region(address), address - regions[region(address)]!.start, value, pc);
+  const PWR_CR = 0x40007000, PWR_CSR = 0x40007004, FLASH_ACR = 0x40023C00, RCC_CR = 0x40023800, RCC_CIR = 0x4002380C;
+  const boot = (vos: number) => text([rd(FLASH_ACR, 0, 0x8000100), wr(FLASH_ACR, 0x100, 0x8000100), rd(RCC_CIR, 0, 0x8000104), rd(PWR_CR, vos, 0x8000110), rd(PWR_CR, vos, 0x8000110), rd(FLASH_ACR, 0x100, 0x8000120), wr(FLASH_ACR, vos ? 0x105 : 0x104, 0x8000120), rd(RCC_CR, 0x83, 0x8000130), wr(RCC_CR, 0x10083, 0x8000130)]);
+
+  it("is flagged where it is not known: a register the image only reads, which the SVD does not describe in full, makes what was written right after it one that may differ on hardware", () => {
+    const map = registerMap(F4);
+    const read = trace.readTrace(boot(0), regions, map);
+    const flagged = trace.readsAtReset(read, map);
+    // Only PWR.CR: RCC.CIR can only be read (status), and FLASH.ACR and RCC.CR are written by the image.
+    expect(flagged).toEqual([{ name: "PWR.CR", value: 0, pc: 0x8000110, undescribed: 0xFFFFFCFC, next: ["FLASH.ACR"] }]);
+    const report: TraceReport = { ran: true, ...read, presetReady: [], readAtReset: flagged, sources: { 0x8000110: "stm32f4xx_ll_pwr.h:521 (LL_PWR_GetRegulVoltageScaling)", 0x8000120: "stm32f4xx_ll_system.h:1545 (LL_FLASH_SetLatency)", 0x8000130: "stm32f4xx_ll_rcc.h:2952 (LL_RCC_HSE_Enable)" } };
+    const judged = judgeTrace(report, map, []);
+    expect(judged.findings).toEqual([]);
+    expect(judged.notDecided.join("\n")).toMatch(/^PWR\.CR is read at stm32f4xx_ll_pwr\.h:521 \(LL_PWR_GetRegulVoltageScaling\) and never written by the image, so what the image read there \(0x00000000\) is the reset value the chip's SVD gives, and the SVD does not describe that register in full \(it names no field at bits 0xFFFFFCFC\)\. If the chip resets it to another value, what the firmware works out from that read may differ on hardware: right after it, the image wrote FLASH\.ACR\.$/m);
+    const rows = trace.settingRows(report, map);
+    expect(rows[0]).toBe("stm32f4xx_ll_system.h:1545 FLASH->ACR: the built image writes 0x00000104 here, its last write to this register (may differ on hardware: written right after the image read PWR.CR, which it never writes and the SVD does not describe in full): LATENCY = 4, PRFTEN = 1");
+    expect(rows[1]).not.toMatch(/may differ/);
+  });
+
+  it("is not flagged where the value is the reference manual's, where a wait was looked into at the register, or where the image writes it", async () => {
+    const corrected = registerMap(F4, "STM32F407VG");
+    expect(trace.readsAtReset(trace.readTrace(boot(1), regions, corrected), corrected)).toEqual([]);
+    const map = registerMap(F4);
+    const read = trace.readTrace(boot(0), regions, map);
+    expect(trace.readsAtReset({ ...read, assumedWaits: [{ name: "PWR.CR", pc: 0x8000110 }] }, map)).toEqual([]);
+    expect(trace.readsAtReset({ ...read, presetReady: ["PWR.CR.VOSRDY"] }, map)).toEqual([]);
+    expect(trace.readsAtReset(trace.readTrace(boot(0) + wr(PWR_CR, 0x100, 0x8000140) + "\n", regions, map), map)).toEqual([]);
+    // A register with writable fields that the SVD describes bit for bit is taken at the SVD's word.
+    const whole = registerMap([{ name: "PWR", base: "0x40007000", registers: [{ name: "CR", offset: 0, reset: 0, fieldInfo: [info("ALL", 0, 32)] }] }, ...F4.slice(1)]);
+    expect(trace.readsAtReset(trace.readTrace(boot(0), regions, whole), whole)).toEqual([]);
+    // PWR.CSR has a field the image could write and bits with no field: read alone, it is flagged too, with nothing written after it.
+    const csr = trace.readsAtReset(trace.readTrace(text([rd(PWR_CSR, 0, 0x8000150)]), regions, map), map);
+    expect(csr).toEqual([{ name: "PWR.CSR", value: 0, pc: 0x8000150, undescribed: 0xFFFFFEFE, next: [] }]);
+  });
+
+  it("comes out of a traced run: the report names the register read, and the correction where there is one", async () => {
+    const svd = await traceFirmware({ firmware: FIRMWARE, peripherals: F4, core: "CM4" }, recording(boot(0)));
+    expect(svd.readAtReset).toEqual([{ name: "PWR.CR", value: 0, pc: 0x8000110, undescribed: 0xFFFFFCFC, next: ["FLASH.ACR"] }]);
+    expect(svd.resetCorrected).toBeUndefined();
+    const manual = await traceFirmware({ firmware: FIRMWARE, peripherals: F4, core: "CM4", part: "STM32F407VG" }, recording(boot(1)));
+    expect(manual.readAtReset).toBeUndefined();
+    expect(manual.resetCorrected).toEqual([{ name: "PWR.CR", svd: 0, used: 0x4000, source: expect.stringContaining("RM0090") }]);
+    expect(manual.written["FLASH.ACR"]?.last).toBe(0x105);
+  });
+
+  it("marks a field asked about whose register was written right after such a read", async () => {
+    const { traceFields } = await import("./tracefields.js");
+    const map = registerMap(F4);
+    const read = trace.readTrace(boot(0), regions, map);
+    const fields = traceFields({ ...read, readAtReset: trace.readsAtReset(read, map) }, map, [], ["FLASH.ACR.LATENCY", "RCC->CR.HSEON"]);
+    expect(fields.fields).toMatchObject({ "FLASH.ACR.LATENCY": 4, "RCC.CR.HSEON": 1 });
+    expect(fields.mayDiffer).toEqual([{ field: "FLASH.ACR.LATENCY", after: "PWR.CR" }]);
+    expect(traceFields(read, map, [], ["FLASH.ACR.LATENCY"]).mayDiffer).toBeUndefined();
   });
 });

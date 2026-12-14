@@ -1,6 +1,8 @@
-import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync, realpathSync } from "node:fs";
+import { copyFile, mkdtemp, open, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { renodeRoot, which } from "./build.js";
 import { run, tail } from "./exec.js";
 
 export type SimEngine = "qemu" | "renode";
@@ -43,6 +45,42 @@ export interface SimResult {
 const QEMU_MACHINE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const RENODE_PLATFORM = /^platforms\/[A-Za-z0-9_\-/.]{1,160}\.repl$/;
 const RENODE_UART = /^sysbus\.[A-Za-z0-9_]{1,40}$/;
+
+/** The programs an emulated run starts, as it starts them: stood in for where a test states what each one does. */
+export interface SimTools { run: typeof run }
+const BENCH: SimTools = { run };
+
+/**
+ * A path as the emulator's script can carry it. Renode reads its script a line at a time and a word at a time: a
+ * path with a line end in it would be read as more commands (one of which runs Python on this computer), and one
+ * with a space, a quote, '#' or ';' as something other than the path.
+ */
+export const scriptPath = (file: string): boolean => /^[^\s"'#;\x00-\x1f\x7f]+$/.test(file);
+
+/** A path with its links followed, or as it is where it cannot be followed. */
+const real = (file: string): string => { try { return realpathSync(file); } catch { return path.resolve(file); } };
+
+/** How much console output of an emulated run is taken: the run is stopped at the first, and only the end of it is read. */
+const UART_LOG_LIMIT = 16 * 1024 * 1024;
+const UART_LOG_READ = 1024 * 1024;
+/** How often the size of the console log is looked at while the emulator runs. */
+const UART_WATCH_MS = 200;
+
+/** The last `limit` bytes of a file as text, and whether there was more before them. Undefined when it cannot be read. */
+async function readEnd(file: string, limit: number): Promise<{ text: string; more: boolean } | undefined> {
+  let handle;
+  try {
+    handle = await open(file, "r");
+    const { size } = await handle.stat();
+    const length = Math.min(limit, size);
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await handle.read(buffer, 0, length, size - length);
+    let text = buffer.subarray(0, bytesRead).toString("utf8");
+    // Cut in the middle of a line (or of a character): what is kept starts at a line.
+    if (size > length) text = text.slice(text.indexOf("\n") + 1);
+    return { text, more: size > length };
+  } catch { return undefined; } finally { await handle?.close().catch(() => undefined); }
+}
 
 /**
  * Signs that the firmware crashed rather than ran: the emulator's own (a locked-up core), and the fault reports the
@@ -122,7 +160,7 @@ async function simulateQemu(input: SimRequest): Promise<SimResult> {
   };
 }
 
-async function simulateRenode(req: SimRequest): Promise<SimResult> {
+async function simulateRenode(req: SimRequest, tools: SimTools): Promise<SimResult> {
   // This run reads the console from a file the emulator writes; nothing can be sent that way. Said, not skipped:
   // a run made without the input would look like a firmware that does not answer.
   if (req.send !== undefined) return { ok: false, report: "This emulator run (Renode) cannot send to the console. Nothing was run.", notRun: true };
@@ -130,12 +168,23 @@ async function simulateRenode(req: SimRequest): Promise<SimResult> {
   const uart = req.uart ?? "sysbus.usart2";
   if (!RENODE_UART.test(uart)) return { ok: false, report: `Invalid Renode UART: ${uart}. Expected something like sysbus.usart2`, notRun: true };
   if (req.systickHz !== undefined && !(Number.isInteger(req.systickHz) && req.systickHz >= 1000 && req.systickHz <= 2_000_000_000)) return { ok: false, report: `Invalid SysTick clock: ${req.systickHz}. Expected a whole number of hertz, such as 168000000.`, notRun: true };
+  // A platform is one of Renode's own, which it finds in its own folder. Where the Renode in use is Deployable's
+  // copy, its folder is known, and a platform that is not in it is refused here: nothing is left for Renode to look
+  // up anywhere else. (A platform file is a program: it can hold Python that Renode runs on this computer.)
+  // A link to Deployable's copy from another folder of the PATH is still Deployable's copy.
+  const found = which("renode");
+  const own = renodeRoot();
+  if (found && path.dirname(real(found)) === real(own) && !existsSync(path.join(own, req.machine))) {
+    return { ok: false, report: `${req.machine} is not a platform of the installed Renode. Only the platforms Renode comes with can be run (they are under platforms/ in ${own}); a platform file from a project is not loaded. Nothing was run.`, notRun: true };
+  }
   const dir = await mkdtemp(path.join(os.tmpdir(), "deployable-renode-"));
   const log = path.join(dir, "uart.log");
   const script = path.join(dir, "run.resc");
-  // Renode's script cannot name a path with a space in it, quoted or not: the image is copied into this folder first.
-  const image = path.join(dir, `firmware${path.extname(req.firmware) || ".elf"}`);
+  // Renode's script cannot name a path with a space in it, quoted or not, and reads a line end in one as the start of
+  // another command: the image is copied into this folder first, under a name of this program's choosing.
+  const image = path.join(dir, "firmware.elf");
   try {
+    if (![image, log].every(scriptPath)) return { ok: false, report: `The emulator (Renode) cannot be given a file in this computer's folder for temporary files (${os.tmpdir()}): its path has a space or a quote in it. Set TMPDIR to a folder without, and run again. Nothing was run.`, notRun: true };
     try { await copyFile(req.firmware, image); } catch (err) { return { ok: false, report: `Could not read the firmware file ${path.basename(req.firmware)}: ${(err as Error).message}. Nothing was run.`, notRun: true }; }
     await writeFile(
       script,
@@ -150,25 +199,46 @@ async function simulateRenode(req: SimRequest): Promise<SimResult> {
         "",
       ].join("\n"),
     );
-    // RunFor counts virtual seconds; allow generous wall-clock time for slow hosts.
-    const r = await run("renode", ["--disable-xwt", "--console", "--plain", script], { timeoutMs: req.seconds * 1000 * 6 + 60_000, signal: req.signal });
+    // Firmware that prints without pause fills the log for as long as the run lasts: the run is stopped once the
+    // log holds more than is ever read, and the report says so.
+    const stop = new AbortController();
+    const forward = () => stop.abort();
+    if (req.signal?.aborted) stop.abort();
+    req.signal?.addEventListener("abort", forward, { once: true });
+    let flooded = false;
+    const watch = setInterval(() => {
+      void stat(log).then((info) => { if (info.size > UART_LOG_LIMIT && !flooded) { flooded = true; stop.abort(); } }, () => undefined);
+    }, UART_WATCH_MS);
+    let r;
+    try {
+      // RunFor counts virtual seconds; allow generous wall-clock time for slow hosts. Renode is started in the
+      // run's own folder, not in the folder this server was started in (the person's project): a file Renode looks
+      // for by a relative name and does not have is then not found, where it would otherwise be taken from the project.
+      r = await tools.run("renode", ["--disable-xwt", "--console", "--plain", script], { timeoutMs: req.seconds * 1000 * 6 + 60_000, signal: stop.signal, cwd: dir });
+    } finally {
+      clearInterval(watch);
+      req.signal?.removeEventListener("abort", forward);
+    }
     if (r.spawnError) return { ok: false, report: `Could not start renode: ${r.spawnError}\nInstall Renode on the bridge machine to emulate with it.`, notRun: true };
-    let uartText = "";
-    let captured = true;
-    try { uartText = (await readFile(log, "utf8")).trim(); } catch { captured = false; }
+    // Only the end of the console output is read, however much there is.
+    const read = await readEnd(log, UART_LOG_READ);
+    const captured = read !== undefined;
+    const uartText = (read?.text ?? "").trim();
     const emulator = r.output.trim();
     // Renode logs a line of its script it could not run as a warning and goes on without the rest, then exits 0.
     // A register description Renode could not download (no network) is not a failed run.
     const errors = emulator.split("\n").filter((l) => !/Failed to download|Download failed|\.svd\b/i.test(l)).join("\n");
     const scriptFailed = /\[ERROR\]|There was an error|Could not tokenize|No such command|Could not find (?:file|peripheral)/i.test(errors);
-    const failed = r.exitCode !== 0 || r.timedOut || scriptFailed || !captured;
+    const failed = (r.exitCode !== 0 && !flooded) || r.timedOut || scriptFailed || !captured;
     const crashed = FAULT.test(emulator) || FAULT.test(uartText);
     return {
-      ok: !failed && !crashed,
+      // A run stopped because the firmware printed without end is not a clean run: what it did after was not seen.
+      ok: !failed && !crashed && !flooded,
       report: [
         `$ renode ${req.machine} · ${path.basename(req.firmware)} · ${uart}`,
-        `[Renode: ${r.timedOut ? "did not finish in time" : `exit code ${r.exitCode}`}, ${req.seconds} virtual seconds${req.systickHz ? `, SysTick at ${req.systickHz} Hz` : ""}]`,
+        `[Renode: ${flooded ? "stopped by the bridge" : r.timedOut ? "did not finish in time" : `exit code ${r.exitCode}`}, ${req.seconds} virtual seconds${req.systickHz ? `, SysTick at ${req.systickHz} Hz` : ""}]`,
         !captured && !r.timedOut ? "[The run did not get as far as reading the console: the script stopped early. See the emulator log below.]" : "",
+        flooded ? `[The firmware printed more than ${UART_LOG_LIMIT / (1024 * 1024)} MB to the console, so the run was stopped before its time was up. The output was cut: only its last part is shown and checked.]` : read?.more ? "[The firmware printed more than is read; only the last part of the output is shown and checked.]" : "",
         crashed ? "[The emulated CPU faulted, or the firmware reported a fatal error: see the output below.]" : "",
         "",
         `${uart} output:`,
@@ -178,15 +248,16 @@ async function simulateRenode(req: SimRequest): Promise<SimResult> {
         emulator ? tail(emulator, 2000) : "(empty)",
         "",
         "This is an emulation: the CPU core and the modelled peripherals behave like the chip, unmodelled peripherals do not. A clean run here is not proof on hardware.",
-      ].filter((l, i) => l !== "" || i > 3).join("\n"),
+      ].filter((l, i) => l !== "" || i > 4).join("\n"),
     };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 }
 
-export function simulate(req: SimRequest): Promise<SimResult> {
-  return req.engine === "qemu" ? simulateQemu(req) : simulateRenode(req);
+/** @param tools the programs the run starts (the emulator): this bench's own unless a test stands in for them */
+export function simulate(req: SimRequest, tools: SimTools = BENCH): Promise<SimResult> {
+  return req.engine === "qemu" ? simulateQemu(req) : simulateRenode(req, tools);
 }
 
 /** Lists the microcontroller-class machines the installed QEMU can emulate. */
