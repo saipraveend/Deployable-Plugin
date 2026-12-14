@@ -2,7 +2,7 @@ import { appendFile, mkdir, mkdtemp, readFile, readlink, lstat, symlink, writeFi
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { addRequirement, canvasState, linkEvidence, recordEvidence, writeRequest } from "./canvas.js";
+import { addRequirement, canvasState, linkEvidence, recordEvidence, writeReport, writeRequest } from "./canvas.js";
 import { axisTicks, benchData, hideSecrets, isEmulatedBoard, readSignals, slimRun, tidyPaths, writeResultPage, writeSignals } from "./page.js";
 import { renderSharePage } from "./share.js";
 import { writeTarget } from "./target.js";
@@ -322,6 +322,35 @@ describe("what a published page must not carry", () => {
     for (const kept of ["CONFIG_NET_SECRET_ENABLED=y", "CONFIG_MQTT_PORT=1883", "#define LED_PIN 13", "#define KEY_UP 0x52", ".port = 8883", "token = next(p)", "token == NULL", ">src/main.c<"]) expect(html, kept).toContain(kept);
     expect(html).toContain("Values of settings named like passwords, keys or tokens are shown as “(hidden)” (5 values here), and files named like secrets are left out (1 file here). The files on disk are unchanged.");
     expect(await readFile(path.join(dir, "prj.conf"), "utf8")).toContain("hunter2");
+  });
+  it("hides a secret's value that a failed build quoted, in every summary, error line and log end it shows, and in the report", async () => {
+    const dir = await project();
+    // Kconfig's own words for a settings line it refuses, and a compiler's echo of a define: each quotes the value.
+    const quoted = [
+      `./prj.conf:3: warning: attempt to assign the value '"hunter2secret"' to the undefined symbol WIFI_PSK_X`,
+      `./prj.conf:4: warning: attempt to assign the value '"pw-9f8e"' to the undefined symbol MQTT_PASSWORD_X`,
+      `./prj.conf:5: warning: attempt to assign the value '"it's-a-key"' to the undefined symbol API_KEY_X`,
+      `warning: CLOUD_TOKEN (defined at Kconfig:3) was assigned the value 'tok-12345' but got the value ''`,
+      `cc -DAUTH_TOKEN="tok-abcdef" -DLED_GPIO=13 -c main.c`,
+      `./prj.conf:6: warning: attempt to assign the value 'y' to the undefined symbol GPIOO`,
+    ];
+    const secrets = ["hunter2secret", "pw-9f8e", "it's-a-key", "it&#39;s-a-key", "tok-12345", "tok-abcdef"];
+    // As verify and build record a failure: the first error in the summary, the whole log kept beside it.
+    await recordEvidence(dir, { kind: "simulate", level: "simulated", ok: false, summary: `native_sim: the code did not build for the simulated board: ${quoted[0]}`, command: "sim", actor: "agent", detail: { engine: "native_sim", stage: "build" } }, quoted.join("\n"));
+    await recordEvidence(dir, { kind: "build", level: "host", ok: false, summary: `zephyr build failed: ${quoted[1]}; ${quoted[3]}`, command: "zephyr build", actor: "agent", detail: { system: "zephyr", board: "nucleo_g431rb" } }, `${quoted.join("\n")}\nerror: Aborting due to Kconfig warnings\n`);
+    await recordEvidence(dir, { kind: "trace", level: "traced", ok: false, summary: `not traced (the board build failed: ${quoted[2]})`, command: "trace", actor: "agent", detail: {} }, quoted[2]!);
+    const html = await pageOf(dir);
+    for (const secret of secrets) expect(html, secret).not.toContain(secret);
+    expect(html).toContain("attempt to assign the value &#39;(hidden)&#39; to the undefined symbol WIFI_PSK_X");
+    expect(html).toContain("to the undefined symbol API_KEY_X");
+    // A name that is no secret keeps its value: it is the fault the person has to see.
+    expect(html).toContain("attempt to assign the value &#39;y&#39; to the undefined symbol GPIOO");
+    expect(html).toContain("-DLED_GPIO=13");
+    const report = (await writeReport(dir, "p")).markdown;
+    for (const secret of secrets) expect(report, secret).not.toContain(secret);
+    expect(report).toContain("to the undefined symbol WIFI_PSK_X");
+    // Only what is shown is changed: the record keeps the build's own words.
+    expect(await readFile(path.join(dir, ".deployable", "evidence", "E2.log"), "utf8")).toContain("hunter2secret");
   });
   it("hides by the kind of file", () => {
     expect(hideSecrets("wifi.yml", "wifi:\n  ssid: home\n  password: hunter2\n  api_key: 0123456789abcdef0123\n").text).toBe('wifi:\n  ssid: home\n  password: "(hidden)"\n  api_key: "(hidden)"\n');

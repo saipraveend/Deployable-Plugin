@@ -167,7 +167,8 @@ analysis and writes the page. Give **every `simulate` requirement at least one c
   `release` or `any`; `to`: `1` or `0`, the level the pin must go to; for `=` and `>=` it leaves out presses released
   before the expected delay with no answer, as bounces, and says how many). Give `to` whenever the words say which
   way the pin goes ("turns on", "goes low"): without it any change of the pin counts, a pin that turns off where on
-  was asked included. With `to`, a pin that goes the other way fails. For a repeating sequence, `pattern_ms` needs the whole cycle, its pause included.
+  was asked included. With `to`, a pin that goes the other way fails. After `above` or `below` a pin check must
+  give `to`: without it the check is NOT JUDGED. For a repeating sequence, `pattern_ms` needs the whole cycle, its pause included.
   `delay_ms` also runs from a scripted value or a typed line: `after` an analogue input or a pretend sensor with
   `above` or `below` (from the moment its value passes that figure, worked out from the inputs, along a ramp too;
   without either, from each change the inputs make), or `after: "console"` (from each typed line).

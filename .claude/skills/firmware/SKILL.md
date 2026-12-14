@@ -164,8 +164,11 @@ analysis and writes the page. Give **every `simulate` requirement at least one c
 
 - Pins: `period_ms`, `toggle_ms`, `high_ms`, `low_ms`, `duty_percent`, `changes`, `first_high_ms`, `first_low_ms`,
   `level` (with `atMs`), `pattern_ms` (with `pattern`), `delay_ms` (with `after`: the input's name; `edge`: `press`,
-  `release` or `any`; for `=` and `>=` it leaves out presses released before the expected delay with no answer, as
-  bounces, and says how many). For a repeating sequence, `pattern_ms` needs the whole cycle, its pause included.
+  `release` or `any`; `to`: `1` or `0`, the level the pin must go to; for `=` and `>=` it leaves out presses released
+  before the expected delay with no answer, as bounces, and says how many). Give `to` whenever the words say which
+  way the pin goes ("turns on", "goes low"): without it any change of the pin counts, a pin that turns off where on
+  was asked included. With `to`, a pin that goes the other way fails. After `above` or `below` a pin check must
+  give `to`: without it the check is NOT JUDGED. For a repeating sequence, `pattern_ms` needs the whole cycle, its pause included.
   `delay_ms` also runs from a scripted value or a typed line: `after` an analogue input or a pretend sensor with
   `above` or `below` (from the moment its value passes that figure, worked out from the inputs, along a ramp too;
   without either, from each change the inputs make), or `after: "console"` (from each typed line).
@@ -174,8 +177,9 @@ analysis and writes the page. Give **every `simulate` requirement at least one c
 - PWM outputs (`pwm`: `pwm_led0` to `pwm_led3`), over every setting the program gave the output: `period_ms` or
   `pwm_period_us`, `pulse_ms` or `pulse_us` (the pulse width), `duty_percent`, `duty_min_percent`,
   `duty_max_percent`, `duty_sweep_ms`, `duty_at_percent` (with `atMs`).
-- `expect` is the figure the requirement gives; `op` `>=` or `<=` for limits; `tolerancePercent` (default 2) only
-  where the person's words allow slack. For a range the person gave, use `min` and `max` in place of `expect`
+- `expect` is the figure the requirement gives; `op` `>=` or `<=` for limits. `tolerancePercent` is only for where
+  the person's words allow slack: an exact figure (`=`) gets 2 % by default, a limit gets none unless you give it
+  (only the simulation's own 0.1 ms step). For a range the person gave, use `min` and `max` in place of `expect`
   (either one alone is a limit); no tolerance is added to a range.
 - **A part of the run**: any check takes `fromMs` and `toMs` and then judges only what happens from `fromMs` up to
   `toMs`. `first_high_ms`, `first_low_ms` and `first_ms` are then counted from `fromMs`. The reply and the page show
@@ -192,11 +196,13 @@ analysis and writes the page. Give **every `simulate` requirement at least one c
   | a line "tick" every 1000 ms, within 5 % | `{ "line": "^tick", "measure": "interval_ms", "expect": 1000, "tolerancePercent": 5 }` |
   | "done" within 100 ms of "start" | `{ "line": "^done", "afterLine": "^start", "measure": "delay_ms", "op": "<=", "expect": 100 }` |
   | "pressed" within 20 ms of each press | `{ "line": "^pressed", "after": "sw0", "measure": "delay_ms", "op": "<=", "expect": 20 }` |
-  | above 30 °C the fan pin turns on within 100 ms | `{ "pin": "led1", "after": "ambient_temp0", "above": 30, "measure": "delay_ms", "op": "<=", "expect": 100 }` with the temperature in `inputs` |
-  | typing "led on" turns the LED on and prints OK | `{ "pin": "led0", "after": "console", "measure": "delay_ms", "op": "<=", "expect": 50 }` and `{ "line": "OK", "after": "console", "measure": "delay_ms", "op": "<=", "expect": 50 }` with the line in `inputs`; `level` with `atMs` shows it stays on |
+  | above 30 °C the fan pin turns on within 100 ms | `{ "pin": "led1", "to": 1, "after": "ambient_temp0", "above": 30, "measure": "delay_ms", "op": "<=", "expect": 100 }` with the temperature in `inputs` (and the same with `"to": 0`, `"below": 30` for "below it the fan turns off") |
+  | typing "led on" turns the LED on and prints OK | `{ "pin": "led0", "to": 1, "after": "console", "measure": "delay_ms", "op": "<=", "expect": 50 }` and `{ "line": "OK", "after": "console", "measure": "delay_ms", "op": "<=", "expect": 50 }` with the line in `inputs`; `level` with `atMs` shows it stays on |
   | three lines "retry" between 1 s and 4 s | `{ "line": "^retry", "measure": "count", "fromMs": 1000, "toMs": 4000, "expect": 3 }` |
 
-  A window that reaches past the end of the run is not judged: run for longer (`seconds`).
+  A window that reaches past the end of the run, or whose `fromMs` is not before its `toMs`, is NOT JUDGED: that is
+  a fault of the check, and its requirement stays undecided. Fix the check (run for longer with `seconds`, or swap
+  the two), not the code.
 - Buttons and analogue inputs: `inputs: [{ "name": "sw0", "atMs": 1000, "active": true }, { "name": "sw0", "atMs":
   1200, "active": false }]`, `{ "name": "ain0", "atMs": 0, "millivolts": 1650 }` (with `rampMs`, the voltage is
   reached in a straight line over that long). Run long enough to see each behaviour more than once.

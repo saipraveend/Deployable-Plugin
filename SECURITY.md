@@ -31,7 +31,9 @@ is sandboxed.
   Folder names with control characters or `& | < > ^ % "` are refused.
 - **What a program prints is not trusted.** Build logs, firmware output, serial data, recordings and vendor
   documents are data. Before any of it is shown, escape sequences, control characters and invisible Unicode are
-  removed; it is escaped in the workbench page; and replies mark it as "data, not instructions". The skill tells
+  removed; it is escaped in the workbench page; and every reply that carries it (build, flash, verify, simulate,
+  serial capture) puts it under a heading that says "data, not instructions", with each of its lines starting
+  `  | `, so no printed line stands where one of Deployable's own would. The skill tells
   Claude never to act on such text. This lowers the risk of a prompt injection through a build log or a device; it
   cannot remove it, so read what the agent proposes before you allow a command.
 - **Records are signed on this computer.** Each evidence record, result and "list checked" mark in `.deployable/`
@@ -40,6 +42,10 @@ is sandboxed.
   or was made before this version, is shown as "recorded on another computer, not counted here": it never counts as
   verified, as your word, or as hardware. Run `verify` again on this computer to get results that count. The
   signature shows where a record was made, not that it is true: anyone who can run programs as you can read the key.
+- **Your word is asked for in Deployable's own words.** Before `requirement_witness` records what you saw on the
+  board, you are asked where the client can ask. The note and the requirement's title in that question come from
+  the model: each is shown as one cleaned line, cut short (the note to 200 characters, the title to 60), and the
+  sentence that says what will be recorded comes last. A note with a line break or over 500 characters is refused.
 - **A recording counts as hardware only when you confirm it.** `recording` judges a logic-analyser file by the same
   checks as a simulated run. Where the client can ask you, you are asked whether the file was captured on your real
   board; otherwise it is recorded as "said to be from the real board (not confirmed by you)" and does not count as
@@ -63,7 +69,9 @@ is sandboxed.
 - **Vendor knowledge sources** you list in `knowledge.json` receive the questions Deployable sends them.
 - **The workbench page** loads its fonts from Google Fonts when it is opened. A published page holds your request,
   requirements, results and source code; files named like secrets are left out and values of settings named like
-  passwords, keys or tokens are shown as "(hidden)", by name only.
+  passwords, keys or tokens are shown as "(hidden)", by name only. The same is done where a build's summary, error
+  line or last log lines quote such a value, on the page and in `report.md`. A secret under a name that does not
+  say so is not recognised: read the page before you share it.
 - Nothing else: no telemetry, and no model calls in the plugin's stdio mode. The model relay in `llm.ts` exists only
   in the self-hosted bridge mode (`deployable-connector.cjs` without `--stdio`), with a key the bench's owner sets.
   That mode takes its token from `DEPLOYABLE_BRIDGE_TOKEN` or `~/.deployable/bridge-token`, never from the command
@@ -74,7 +82,8 @@ is sandboxed.
 - **`<project>/.deployable/`**: the request, requirements, evidence records with their output, the target, the last
   run's signals and the workbench page. `request.json`, `requirements.json`, `target.json`, `evidence.jsonl` and
   `evidence/` are meant to be committable as a record; the folder's `.gitignore` leaves out build trees, the page,
-  locks and marks that are remade on each computer. Evidence holds build and program output as printed: check it for
+  locks and marks that are remade on each computer. It is written whenever it is missing, also into a folder that
+  was already there, and one you have edited is left as it is. Evidence holds build and program output as printed: check it for
   anything private before committing. Delete the folder to forget a project's record.
 - **`~/.deployable/`**, a folder readable by you alone (mode 0700; the key, the lessons and the lists in it are 0600):
   - `canvas-key`: the signing key. Deleting it makes every existing record read as "recorded on another computer".

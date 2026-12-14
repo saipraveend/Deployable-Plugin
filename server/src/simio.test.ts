@@ -148,15 +148,35 @@ describe("a delay measured from a scripted value or a typed line", () => {
   };
   it("decides 'the fan turns on within 100 ms of the temperature going above 30'", () => {
     const [on, off, late, never] = checkSignals(run, [
-      { pin: "led1", measure: "delay_ms", after: "ambient_temp0", above: 30, op: "<=", expect: 100 },
-      { pin: "led1", measure: "delay_ms", after: "ambient_temp0.ambient_temp", below: 30, op: "<=", expect: 100 },
-      { pin: "led1", measure: "delay_ms", after: "ambient_temp0", above: 30, op: "<=", expect: 20 },
-      { pin: "led1", measure: "delay_ms", after: "ambient_temp0", above: 60, op: "<=", expect: 100 },
+      { pin: "led1", to: 1, measure: "delay_ms", after: "ambient_temp0", above: 30, op: "<=", expect: 100 },
+      { pin: "led1", to: 0, measure: "delay_ms", after: "ambient_temp0.ambient_temp", below: 30, op: "<=", expect: 100 },
+      { pin: "led1", to: 1, measure: "delay_ms", after: "ambient_temp0", above: 30, op: "<=", expect: 20 },
+      { pin: "led1", to: 1, measure: "delay_ms", after: "ambient_temp0", above: 60, op: "<=", expect: 100 },
     ]);
-    expect(on!.text).toMatch(/^PASS pin led1 delay_ms after ambient_temp0 above 30: measured 50, required <= 100 .*; the pin went to 1 each time \(any change counts: give to: 1 or 0 to ask for that direction\)/);
-    expect(off!.text).toMatch(/^PASS pin led1 delay_ms after ambient_temp0\.ambient_temp below 30: measured 39.1, required <= 100/);
+    expect(on!.text).toMatch(/^PASS pin led1 delay_ms to 1 after ambient_temp0 above 30: measured 50, required <= 100 /);
+    expect(off!.text).toMatch(/^PASS pin led1 delay_ms to 0 after ambient_temp0\.ambient_temp below 30: measured 39.1, required <= 100/);
     expect(late!.pass).toBe(false);
     expect(never!.text).toMatch(/^FAIL .*nothing to measure: ambient_temp0 never went above 60 in this run/);
+  });
+  it("F2: a fan wired the wrong way round fails 'turns on above 30', and a check with no direction is not judged", () => {
+    // The same script, a pin that goes OFF when the temperature goes above 30 and ON when it falls below.
+    const inverted: SignalRun = { ...run, pins: [{ name: "led1", ms: 0, level: 1 }, { name: "led1", ms: 2050, level: 0 }, { name: "led1", ms: 4300, level: 1 }] };
+    const [on, off, vague] = checkSignals(inverted, [
+      { pin: "led1", to: 1, measure: "delay_ms", after: "ambient_temp0", above: 30, op: "<=", expect: 100 },
+      { pin: "led1", to: 0, measure: "delay_ms", after: "ambient_temp0", below: 30, op: "<=", expect: 100 },
+      { pin: "led1", measure: "delay_ms", after: "ambient_temp0", above: 30, op: "<=", expect: 100 },
+    ]);
+    expect(on!.pass).toBe(false);
+    // It did go on again, 2.3 s later, when the temperature fell: the figure is that, and the line says what came first.
+    expect(on!.text).toMatch(/^FAIL pin led1 delay_ms to 1 after ambient_temp0 above 30: measured 2300, required <= 100 .*; after 1 of them it first went to 0, the opposite of what the check asks, and to 1 only later/);
+    expect(off!.pass).toBe(false);
+    expect(off!.text).toMatch(/^FAIL pin led1 delay_ms to 0 after ambient_temp0 below 30: nothing to measure: pin led1 did not go to 0 after any of the 1 time it went below 30 of ambient_temp0; after 1 of them it went to 1 instead, the opposite of what the check asks/);
+    expect(vague!.pass).toBe(false);
+    expect(vague!.notJudged).toBe(true);
+    expect(vague!.text).toMatch(/^NOT JUDGED pin led1 delay_ms after ambient_temp0 above 30: the check does not say which way led1 must go .*fix the check \(give to: 1 for turns on, or to: 0 for turns off\)/);
+    // The right way round passes, and the line says which way.
+    const good = checkSignals(run, [{ pin: "led1", to: 1, measure: "delay_ms", after: "ambient_temp0", above: 30, op: "<=", expect: 100 }])[0]!;
+    expect(good.text).toMatch(/^PASS pin led1 delay_ms to 1 after ambient_temp0 above 30/);
   });
   it("decides 'typing led on turns the LED on and prints OK', from each typed line", () => {
     const [pin, line, both] = checkSignals(run, [
@@ -254,8 +274,8 @@ int main(void)
     expect(run.typed).toEqual([{ ms: 1000, text: "led on\r" }, { ms: 3000, text: "led off\r\n" }, { ms: 3500, text: "bogus\n" }]);
     expect(run.sensorReads?.[0]).toMatchObject({ name: "ambient_temp0", channel: "ambient_temp" });
     const results = checkSignals(run, [
-      { pin: "led1", measure: "delay_ms", after: "ambient_temp0", above: 30, op: "<=", expect: 100 },
-      { pin: "led1", measure: "delay_ms", after: "ambient_temp0", below: 30, op: "<=", expect: 100 },
+      { pin: "led1", to: 1, measure: "delay_ms", after: "ambient_temp0", above: 30, op: "<=", expect: 100 },
+      { pin: "led1", to: 0, measure: "delay_ms", after: "ambient_temp0", below: 30, op: "<=", expect: 100 },
       { pin: "led0", measure: "delay_ms", after: "console", op: "<=", expect: 10, toMs: 3400 },
       { pin: "led0", measure: "level", atMs: 2000, expect: 1 },
       { line: "^OK$", measure: "count", expect: 2 },

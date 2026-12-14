@@ -387,7 +387,7 @@ async function readRecords<T>(file: string): Promise<{ records: T[]; damaged: nu
  * a PIN. PRIVATE is CMake's own keyword too (a caller reading CMake lines takes that out first), and PIN and PWD
  * count only as whole words: PINCTRL, pinmux and pwdn-gpios name pins of a chip, not a secret.
  */
-const SECRET_NAME = "PASS(?!IVE|THROUGH)|PSK|SECRET|TOKEN|KEY(?!MAP|CODE|BOARD|PAD)|AUTH|CRED|SSID|PRIVATE|CERT|(?<![A-Za-z0-9])(?:PIN|PWD)(?![A-Za-z0-9])|PINCODE";
+const SECRET_NAME = "PASS(?!IVE|THROUGH)|PSK|SECRET|TOKEN|KEY(?!MAP|CODE|BOARD|PAD)|AUTH|CRED|SSID|PRIVATE|CERT|(?<![A-Za-z0-9_])PIN(?![A-Za-z0-9_])|(?:SIM|PAIR[A-Z]*|BT|BLE|WPS|USER|LOCK|ADMIN)_PIN(?![A-Za-z0-9])|(?<![A-Za-z0-9])PWD(?![A-Za-z0-9])|PIN_?CODE";
 const SECRET = new RegExp(SECRET_NAME, "i");
 /** Whether a setting's name says its value is a secret or a personal detail. */
 export const secretName = (name: string): boolean => SECRET.test(name);

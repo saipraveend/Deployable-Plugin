@@ -119,6 +119,9 @@ describe("building and uploading a sketch through the engine, with a stand-in ar
     expect(await readEvidence(dir)).toEqual([]);
     const f = await engine().flash(dir, { system: "arduino-cli", board: "uno", port: "/dev/ttyACM0" });
     expect(f.report).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET: uploading this Arduino sketch with arduino-cli/);
+    // What was not done is said by its own name: an upload that did not happen is not "did not build it".
+    expect(f.report).toMatch(/tell the person Deployable did not upload it\.$/);
+    expect(r.report).toMatch(/tell the person Deployable did not build it\.$/);
     expect(await readEvidence(dir)).toEqual([]);
   });
   it("with arduino-cli but not the board's core: the same form, naming the core, and no compile is tried", async () => {

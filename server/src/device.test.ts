@@ -176,7 +176,7 @@ describe("what a failed fetch or tool is said to be", () => {
     const timedOut = async () => { throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); };
     const text = (await new Devices(await tmp(), { fetch: timedOut, packIndexUrl: "https://index.example/index.pidx" }).facts("NRF52840")).missing[0];
     expect(text).toMatch(/^SVD: not found, and not every source could be asked \(Arm's pack index: could not reach index\.example: it timed out\)/);
-    const git = Object.assign(new Error("Command failed: git clone -q --depth 1 https://github.com/x /root/.deployable/devices/st-pins/repo\nfatal: unable to access 'https://github.com/x/': Could not resolve host: github.com"), { code: 128, stderr: "fatal: unable to access 'https://github.com/x/': Could not resolve host: github.com\n" });
+    const git = Object.assign(new Error("Command failed: git clone -q --depth 1 https://github.com/x /home/user/.deployable/devices/st-pins/repo\nfatal: unable to access 'https://github.com/x/': Could not resolve host: github.com"), { code: 128, stderr: "fatal: unable to access 'https://github.com/x/': Could not resolve host: github.com\n" });
     expect(failureText(git)).toBe("the host's name could not be resolved (no network, or a DNS problem)");
     expect(failureText(Object.assign(new Error("spawn git ENOENT"), { code: "ENOENT", syscall: "spawn git", path: "git" }))).toBe("git is not installed on this machine");
     expect(failureText(Object.assign(new Error("Command failed: git ls-tree"), { code: 1, stderr: "fatal: not a tree object\n" }))).toBe("not a tree object");

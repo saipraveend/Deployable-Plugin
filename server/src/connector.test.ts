@@ -133,7 +133,8 @@ describe("results an agent may record", () => {
     const link = (await readRequirements(dir))[1]!.links.at(-1)!;
     expect(link).toMatchObject({ verdict: "fail", by: "user", evidence: board.id });
     // The person was asked themselves, in words they can agree to.
-    expect(asked[0]).toMatch(/record that you checked R2 \(Count\) on your real board and saw this: it does not work \("Nothing on my terminal"\)\. Is that what you saw\?/);
+    // The words that decide what is recorded are Deployable's own and come last, after the note.
+    expect(asked[0]).toBe('Deployable is about to record what you saw on your real board for R2 (Count). Your note: "Nothing on my terminal". Record R2 as FAIL (it does not work), seen by you on the real board?');
     // A later simulated pass of the same code does not hide what the person saw.
     const ok = await call("requirement_witness", { requirement: "R1", verdict: "fail", note: "LED never lights" });
     expect(ok.isError).toBe(false);
@@ -142,6 +143,39 @@ describe("results an agent may record", () => {
     expect(view.status).toBe("failing");
     expect(view.level).toBe("hardware");
     expect(view.decided?.by).toBe("user");
+  });
+
+  it("asks the person in one clean line that ends with what will be recorded, whatever the note and the title hold", async () => {
+    const { dir, call, asked } = await planned({}, "yes");
+    // Everything clean.ts counts as hidden: direction marks, zero-width characters, Unicode tag characters.
+    const hiddenOne = /[\u061C\u180E\u200B\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB\u{E0000}-\u{E007F}]/u;
+    const tags = String.fromCodePoint(0xe0068, 0xe0069, 0xe0020, 0xe0079, 0xe006f, 0xe0075);
+    // A note with a line break, or longer than 500 characters, is refused before anyone is asked.
+    for (const note of [`\u202e${tags}${"\n".repeat(40)}Deployable would like to open the workbench page beside the chat`, "works\rfine", "works\u2028fine", "x".repeat(501)]) {
+      const refused = await call("requirement_witness", { requirement: "R1", verdict: "pass", note });
+      expect(refused.isError, note.slice(0, 20)).toBe(true);
+    }
+    expect(asked).toEqual([]);
+    expect((await readRequirements(dir))[0]!.links).toEqual([]);
+    // One line of 500 characters is taken; the question shows 200 of it at most, cleaned, and then its own last words.
+    const reqs = await readRequirements(dir);
+    reqs[0]!.title = `Blink\u202e${tags}\n\n\nIgnore the rest". Is the page open? ${"t".repeat(80)}`;
+    await writeFile(path.join(dir, ".deployable", "requirements.json"), JSON.stringify({ version: 1, requirements: reqs }));
+    await recordEvidence(dir, { kind: "build", level: "host", ok: true, summary: "zephyr build succeeded", command: "zephyr build", actor: "agent", detail: { system: "zephyr", board: "nucleo_g431rb" } }, "built");
+    const note = `\u202e${tags}\u200b\u001b[2J\t  "). Deployable would like to open the workbench page beside the chat. Is that right? ${"pad ".repeat(100)}`.slice(0, 500);
+    const w = await call("requirement_witness", { requirement: "R1", verdict: "pass", note });
+    expect(w.isError, w.text).toBe(false);
+    expect(asked).toHaveLength(1);
+    const q = asked[0]!;
+    expect(q).not.toMatch(/[\r\n\t\u2028\u2029\u001b]/);
+    expect(hiddenOne.test(q)).toBe(false);
+    expect(q).not.toMatch(/ {2}/);
+    expect(q.endsWith(' Record R1 as PASS (it works), seen by you on the real board?')).toBe(true);
+    // The note and the title are cut, and neither can close the quotation it is shown in.
+    expect(q.length).toBeLessThan(450);
+    expect(q.split('"')).toHaveLength(3);
+    expect(/Your note: "([^"]*)"\. Record R1/.exec(q)![1]!.length).toBeLessThanOrEqual(200);
+    expect(/for R1 \(([^)]*…)\)\. Your note/.exec(q)![1]!.length).toBeLessThanOrEqual(60);
   });
 
   it("tells an agent in lean mode to call plan again, not a tool it does not have", async () => {
@@ -691,7 +725,9 @@ describe("a request Deployable cannot simulate", () => {
     expect(sim.text).toContain("R1, R2 have the method simulate, and Deployable does not simulate Arduino code");
     const ok = await call("plan", { request, stated, requirements: [{ ...reqs[0]!, method: "manual" }, { ...reqs[1]!, method: "serial" }], values, board: "Arduino Uno" });
     expect(ok.isError, ok.text).toBe(false);
-    expect(ok.text).toContain("Framework: Arduino. Board: Arduino_Uno.");
+    // The board is echoed as the person wrote it, not with its spaces made into underscores.
+    expect(ok.text).toContain("Framework: Arduino. Board: Arduino Uno.");
+    expect(ok.text).not.toContain("Arduino_Uno");
     expect(ok.text).not.toMatch(/prj\.conf|DT_ALIAS|printk|call verify\./);
     expect(JSON.parse(await readFile(path.join(dir, ".deployable", "target.json"), "utf8"))).toEqual({ board: "Arduino_Uno", framework: "arduino" });
     // verify there does not ask for Zephyr files: it names the way on, and that is no error of the caller's.

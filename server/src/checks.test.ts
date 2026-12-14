@@ -62,7 +62,7 @@ describe("a check of a part of the run (fromMs, toMs)", () => {
     expect(one(run, { pin: "led1", measure: "delay_ms", after: "sw0", op: "<=", expect: 50 }).pass).toBe(false);
   });
   it("does not judge a part that is empty or reaches past the end of the run", () => {
-    expect(one(run, { pin: "led0", measure: "changes", expect: 0, fromMs: 2000, toMs: 1000 }).text).toMatch(/^NOT JUDGED .*fromMs \(2000\) must be before toMs \(1000\).*a fault of the check, not of the code/);
+    expect(one(run, { pin: "led0", measure: "changes", expect: 0, fromMs: 2000, toMs: 1000 }).text).toMatch(/^NOT JUDGED .*fromMs \(2000\) is not before toMs \(1000\).*a fault of the check, not of the code: fix the check \(swap fromMs and toMs\)/);
     expect(one(run, { pin: "led0", measure: "changes", expect: 0, toMs: 10_000 }).text).toMatch(/^NOT JUDGED .*the run covered only 5 s, so 10000 ms is past its end/);
     expect(one(run, { pin: "led0", measure: "changes", expect: 0, fromMs: 5000 }).pass).toBe(false);
   });
@@ -240,12 +240,12 @@ int main(void)
     expect(texts[1]).toMatch(/^PASS pin led0 first_high_ms, from 2000 ms on: measured 12(?:\.\d)?, required <= 50/);
     expect(texts[2]).toMatch(/^FAIL pin led0 first_high_ms, from 2000 ms on: measured 12/);
     expect(texts[3]).toMatch(/^PASS lines matching \/\^pressed\$\/ delay_ms after sw0: measured 12/);
-    expect(texts[4]).toMatch(/^PASS lines matching \/\^ack\$\/ delay_ms: measured 8(?:\.\d)?, required <= 20 .*after each line matching \/\^pressed\$\//);
+    expect(texts[4]).toMatch(/^PASS lines matching \/\^ack\$\/ delay_ms after each line matching \/\^pressed\$\/: measured 8(?:\.\d)?, required <= 20 \(a limit: no tolerance beyond the run's 0\.1 ms time step\)$/);
     expect(texts[5]).toMatch(/^PASS lines matching .* interval_ms: measured 100\d(?:\.\d)?/);
     expect(texts[6]).toBe("PASS lines matching /^tick/ count, from 1500 ms to 3500 ms: measured 2, required 2");
     expect(texts[7]).toBe("PASS PWM pwm_led0 period_ms: measured 20, required 20 within 1 %");
-    expect(texts[8]).toMatch(/^PASS PWM pwm_led0 pulse_ms: measured 1\.\d \(from 1 to 2\), required between 1 and 2$/);
-    expect(texts[9]).toMatch(/^FAIL PWM pwm_led0 pulse_us: measured \d+(?:\.\d)? \(from 1000 to 2000\), required between 1000 and 1500$/);
+    expect(texts[8]).toMatch(/^PASS PWM pwm_led0 pulse_ms: measured from 1 to 2, required between 1 and 2$/);
+    expect(texts[9]).toMatch(/^FAIL PWM pwm_led0 pulse_us: measured from 1000 to 2000, required between 1000 and 1500$/);
     expect(texts[10]).toBe("PASS PWM pwm_led1 duty_percent, up to 2000 ms: measured 25, required between 24 and 26");
     expect(texts[11]).toBe("PASS PWM pwm_led1 duty_percent, from 2050 ms on: measured 75, required 75 within 2 % points");
     await rm(dir, { recursive: true, force: true });

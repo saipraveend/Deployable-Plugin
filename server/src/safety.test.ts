@@ -46,6 +46,20 @@ describe("Deployable's folder in a project", () => {
     await canvasPath(tmp, "target.json");
     expect(await readFile(path.join(tmp, ".deployable", ".gitignore"), "utf8")).toBe("mine\n");
     expect(await canvasPathForRead(tmp, "evidence", "E1.log")).toBe(file);
+  });
+  it("gets its .gitignore on the first write when the folder was already there without one, and not through a link", async () => {
+    // As an earlier version, or a clone with its records, leaves it: the folder, and no ignore file.
+    await mkdir(path.join(tmp, ".deployable", "evidence"), { recursive: true });
+    await canvasPath(tmp, "evidence", "E1.log");
+    const ignore = await readFile(path.join(tmp, ".deployable", ".gitignore"), "utf8");
+    expect(ignore).toContain("sim-build/");
+    // A link put where the ignore file goes is not written through: what it points at stays as it was, or absent.
+    const other = path.join(tmp, "other");
+    await mkdir(path.join(other, ".deployable"), { recursive: true });
+    await symlink(path.join(tmp, "outside.txt"), path.join(other, ".deployable", ".gitignore"));
+    await canvasPath(other, "target.json");
+    expect(await stat(path.join(tmp, "outside.txt")).catch(() => undefined)).toBeUndefined();
+    expect(await readlink(path.join(other, ".deployable", ".gitignore"))).toBe(path.join(tmp, "outside.txt"));
     expect(await canvasPathForRead(tmp, "sim", "x")).toBeUndefined();
   });
 

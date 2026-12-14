@@ -594,7 +594,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     : reqs.some((r) => r.method !== "manual" && r.status !== "verified") ? "the image is traced once every requirement a run can decide has passed"
     : "the trace of this image has not been recorded yet";
   const chipView = !trace ? (noTraceWhy ? `<h2>On the chip</h2><div class="onchip"><p class="quiet">${show(target.part)} was not traced: ${show(noTraceWhy)}.</p></div>` : "")
-    : !trace.ok ? `<h2>On the chip</h2><div class="onchip${traceOld ? " old" : ""}"><p class="quiet">The image built for the board was not traced (${esc(trace.id)}): ${show(notTraced)}.</p></div>`
+    : !trace.ok ? `<h2>On the chip</h2><div class="onchip${traceOld ? " old" : ""}"><p class="quiet">The image built for the board was not traced (${esc(trace.id)}): ${shownRecord(notTraced)}.</p></div>`
     : chipLines.length ? `<h2>On the chip</h2><div class="onchip${traceOld ? " old" : ""}"><p class="quiet">${show(((h) => h.charAt(0).toUpperCase() + h.slice(1))(chipHead ? chipHead[1]! : "a register trace of the image built for the board, on a bare processor core; not a run on the board"))} (${esc(trace.id)}).${traceOld ? " <em>The code has changed since this trace.</em>" : ""}</p><ul>${chipLines.slice(chipHead ? 1 : 0, 14).map((l) => `<li>${show(l)}</li>`).join("")}</ul></div>`
     : "";
   const notCheckedView = notChecked.length ? `<h2>Not checked by Deployable</h2><p class="quiet">Deployable cannot run or measure these, so it gives no result for them.</p><div class="cards">${notChecked.map(apartCard).join("")}</div>` : "";

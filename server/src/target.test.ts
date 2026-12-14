@@ -119,7 +119,7 @@ describe("the firmware file for the person", () => {
 
 describe("a build fix that worked", () => {
   // The first error of a real failed build for a board with no analogue input.
-  const REPORT = `$ west build -p auto -b nucleo_g431rb -d build .\n[exit code 1, 36.1 s]\n/root/.deployable/zephyr/ws/zephyr/include/zephyr/devicetree.h:3172:62: error: pasting ")" and "_P_" does not give a valid preprocessing token\n 3172 | x`;
+  const REPORT = `$ west build -p auto -b nucleo_g431rb -d build .\n[exit code 1, 36.1 s]\n/home/user/.deployable/zephyr/ws/zephyr/include/zephyr/devicetree.h:3172:62: error: pasting ")" and "_P_" does not give a valid preprocessing token\n 3172 | x`;
   it("is named without the machine's paths or line numbers", () => {
     expect(buildSignature(REPORT)).toBe(`devicetree.h: error: pasting ")" and "_P_" does not give a valid preprocessing token`);
   });

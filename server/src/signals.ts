@@ -1183,7 +1183,13 @@ export function checkSignals(run: SignalRun, checks: SignalCheck[]): CheckResult
         const why = never ? `; ${never}` : rise < 0 ? "; the pin never went high in this run" : "";
         return { check: c, pass, measured: one(repeats), text: `${pass ? "PASS" : "FAIL"} ${head}: ${plural(repeats, "whole repeat")} of the ${pat.length}-step pattern matched within ${tolP} % (at least 1 ms), required ${c.expect}${where}${went}${cut < 0 ? "" : "; counted up to the change of an input"}${why}` };
       }
-      if (c.measure === "delay_ms") return delay(run, c, ev, judge, unmeasured, windowed ? { from, to } : undefined, whole);
+      if (c.measure === "delay_ms") {
+        // After a value passes a figure the pin is asked to go one way ("above 30 the fan turns on"). A check that
+        // does not say which way is met as well by a pin that does the opposite, so it decides nothing.
+        const scripted = (run.sensors ?? []).some((e) => e.name === c.after || `${e.name}.${e.channel}` === c.after) || (run.analog ?? []).some((a) => a.name === c.after);
+        if (c.to === undefined && scripted && (c.above !== undefined) !== (c.below !== undefined)) return notJudged(`the check does not say which way ${c.pin} must go when ${c.after} goes ${c.above !== undefined ? `above ${c.above}` : `below ${c.below}`}, so a pin that turns off would meet it as well as one that turns on`, "give to: 1 for turns on, or to: 0 for turns off");
+        return delay(run, c, ev, judge, unmeasured, windowed ? { from, to } : undefined, whole);
+      }
       if (windowed && c.fromMs !== undefined && (c.measure === "first_high_ms" || c.measure === "first_low_ms")) {
         // Counted from where the part begins. A pin already at that level then is there at once.
         const wanted = c.measure === "first_high_ms" ? 1 : 0;
@@ -1366,12 +1372,22 @@ function delay(run: SignalRun, c: SignalCheck, ev: { ms: number; level?: 0 | 1 }
   let b = 0;
   let held = 0;
   let wrongWay = 0;
+  let detour = 0;
+  let a = 0;
   const went = [0, 0];
   edges.forEach((t, i) => {
     while (k < outs.length && outs[k]! < t) k++;
     const next = edges[i + 1] ?? Infinity;
     const o = k < outs.length && outs[k]! < next ? outs[k] : undefined;
-    if (o !== undefined) { delays.push(o - t); const l = answers[k]!.level; if (l !== undefined) went[l]!++; return; }
+    if (o !== undefined) {
+      delays.push(o - t);
+      const l = answers[k]!.level;
+      if (l !== undefined) went[l]!++;
+      // The level asked for came, but only after the pin had first gone the other way: the figure is then the time
+      // to a later change, and the reader is told so.
+      if (toward !== undefined) { while (a < all.length && all[a]!.ms < t) a++; if (a < all.length && all[a]!.ms < o && all[a]!.level !== toward) detour++; }
+      return;
+    }
     if (toward !== undefined) {
       // No change to the level asked for. A pin that already held it and kept it is there, with no delay; one that
       // changed, the other way, did the opposite of what was asked.
@@ -1386,7 +1402,7 @@ function delay(run: SignalRun, c: SignalCheck, ev: { ms: number; level?: 0 | 1 }
   const many = (n: number) => (crossing ? `${n} ${n === 1 ? "time" : "times"} it went ${c.above !== undefined ? "above" : "below"} ${threshold}` : plural(n, word, `${word}${word === "press" ? "es" : "s"}`));
   const short = (signal.length ? { press: "fell again", release: "rose again", any: "changed back" } : { press: "let go again", release: "pressed again", any: "changed back" })[edge];
   const left = bounces ? `; ${bounces} of ${many(edges.length)} of ${c.after} ${bounces === 1 ? "was" : "were"} ${short} within ${least} ms and got no ${answer} (${bounces === 1 ? "a bounce" : "bounces"}, which a delay of ${least} ms is there to ignore): left out of this figure` : "";
-  const opposite = wrongWay ? `; after ${wrongWay} of them it went to ${1 - toward!} instead, the opposite of what the check asks` : "";
+  const opposite = `${wrongWay ? `; after ${wrongWay} of them it went to ${1 - toward!} instead, the opposite of what the check asks` : ""}${detour ? `; after ${detour} of them it first went to ${1 - toward!}, the opposite of what the check asks, and to ${toward} only later (the figure is the time to that later change)` : ""}`;
   if (!delays.length) return unmeasured(`${subject} after any of the ${many(edges.length)} of ${c.after}${bounces ? ` (${bounces} of them ${short} within ${least} ms)` : ""}${opposite}`);
   // Which way the pin went is said with the figure: a delay to "any change" is met by a pin that turns off where on was asked.
   const way = !c.pin ? "" : toward !== undefined ? (held ? `; at ${held} of ${many(edges.length)} the pin already was at ${toward} and stayed there (counted as 0 ms)` : "")
@@ -1534,7 +1550,7 @@ export function timelineText(run: SignalRun, maxColumns = 56): string {
 export function signalLines(run: SignalRun): string[] {
   return [...new Set(run.pins.map((p) => p.name))].map((n) => {
     const m = measurePin(run, n);
-    const part = (k: Measure, label: string) => (m[k] ? `${label} ${fmt(m[k]!.mean)}${fmt(m[k]!.min) !== fmt(m[k]!.max) ? ` (${fmt(m[k]!.min)} to ${fmt(m[k]!.max)})` : ""}` : "");
+    const part = (k: Measure, label: string) => (m[k] && Number.isFinite(m[k]!.mean) ? `${label} ${fmt(m[k]!.mean)}${fmt(m[k]!.min) !== fmt(m[k]!.max) ? ` (${fmt(m[k]!.min)} to ${fmt(m[k]!.max)})` : ""}` : "");
     return `SIGNAL ${n}: ${[`${m.changes!.mean} changes`, part("toggle_ms", "a change every ms:"), part("period_ms", "period ms:"), part("high_ms", "high ms:"), part("low_ms", "low ms:"), part("duty_percent", "duty %:")].filter(Boolean).join("; ")}`;
   });
 }
