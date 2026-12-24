@@ -6,7 +6,7 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { BUILD_SYSTEMS, detectToolchains, ensureRenode, ensureZephyr, findZephyr } from "./build.js";
+import { BUILD_SYSTEMS, detectToolchains, ensureRenode, ensureZephyr, findZephyr, zephyrPathProblem } from "./build.js";
 import { Devices, registersBlock } from "./device.js";
 import { findExamples, recordExamples, scoreExamples } from "./examples.js";
 import { STEP_NAME, addRequirement, canvasState, linkEvidence, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeRequirement, replaceRequirements, writeReport, writeRequest } from "./canvas.js";
@@ -387,13 +387,14 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         firmware: z.string().optional().describe("Path of the ELF inside the project. Defaults to the newest .elf artifact"),
         seconds: z.number().min(1).max(60).optional().describe("How long to run, default 5"),
         uart: z.string().optional().describe("Renode only: UART to capture, default sysbus.usart2"),
+        clockHz: z.number().int().min(1000).max(1_000_000_000).optional().describe("Renode only: the core clock. Read from the project when omitted; give it where the firmware changes its clock"),
         send: z.string().min(1).max(400).optional().describe("QEMU only: text sent to the firmware's console after it has started, as typed (printable characters, tabs and line ends). The report says it was sent; an emulator that cannot send refuses the run"),
         sendAfterMs: z.number().min(0).max(30000).optional().describe("How long after the start the text is sent, default 1000"),
       },
       annotations: READ,
     },
-    ({ project, engine: sim, machine, firmware, seconds, uart, send, sendAfterMs }, extra) =>
-      guard(() => store.exclusive(resolve(project), async () => fromAction(await engine.simulate(await dirOf(project), { engine: sim, machine, firmware, seconds, uart, ...(send !== undefined ? { send } : {}), ...(sendAfterMs !== undefined ? { sendAfterMs } : {}) }, { signal: extra.signal, onOutput: progressOf(extra as Extra) })))),
+    ({ project, engine: sim, machine, firmware, seconds, uart, clockHz, send, sendAfterMs }, extra) =>
+      guard(() => store.exclusive(resolve(project), async () => fromAction(await engine.simulate(await dirOf(project), { engine: sim, machine, firmware, seconds, uart, clockHz, ...(send !== undefined ? { send } : {}), ...(sendAfterMs !== undefined ? { sendAfterMs } : {}) }, { signal: extra.signal, onOutput: progressOf(extra as Extra) })))),
   );
 
   if (opts.trace) server.registerTool(
@@ -1091,7 +1092,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const list = await replaceRequirements(dir, requirements);
         const c = await requestCheck(dir, values);
         // The page exists from the first step, so the person can follow the work in it.
-        const shown = c.ok ? `\n\n${await resultPage(resolve(undefined), false)}\nShow it to the person now, before writing code: publish that file as it is with your tool for publishing pages (an artifact), not as an attachment and not rewritten. Publish the same file again after each verify, so one page fills in.\n\nFor the code (Zephyr): CMakeLists.txt, prj.conf, src/main.c in this folder. Pins by the board's names only: DT_ALIAS(led0) to led3, DT_ALIAS(sw0), sw1; analogue inputs ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0) and 1 (ain0, ain1, 0 to 3300 mV); PWM outputs PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0)) to pwm_led3. Print with printk. Keep time with absolute deadlines (K_TIMEOUT_ABS_MS) or a periodic timer. Then call verify with one or more checks for every requirement.${about}` : "";
+        const shown = c.ok ? `\n\n${await resultPage(resolve(undefined), false)}\nShow it to the person now, before writing code: publish that file as it is with your tool for publishing pages (an artifact), not as an attachment and not rewritten. Publish the same file again after each verify, so one page fills in.\n\nFor the code (Zephyr): CMakeLists.txt, prj.conf, src/main.c in this folder. Pins by the board's names only: DT_ALIAS(led0) to led3, DT_ALIAS(sw0), sw1; analogue inputs ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0) and 1 (ain0, ain1, 0 to 3300 mV); PWM outputs PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0)) to pwm_led3. Print with printk. Keep time with absolute deadlines (K_TIMEOUT_ABS_MS) or a periodic timer. Then call verify with one or more checks for every requirement.${zephyrPathProblem(dir) ? `\n\nBEFORE WRITING ZEPHYR CODE: ${zephyrPathProblem(dir)}` : ""}${about}` : "";
         return text(`${opened}${list.map((r) => `${r.id}: ${r.title} (from ${r.from ?? "nothing"})`).join("\n")}\n\n${c.message}${shown}`, !c.ok);
       }),
   );
@@ -1115,7 +1116,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const target = await readTarget(dir);
         const board = boardArg ?? target.board;
         if (!(await insideProject(dir, "CMakeLists.txt")) || !(await insideProject(dir, "prj.conf"))) return text(`There is no code to run yet in ${dir}. Write CMakeLists.txt, prj.conf and src/main.c there, then call verify.`, true);
-        const zephyr = await ensureZephyr(safeArg("board", board), progressOf(extra as Extra), extra.signal);
+        const zephyr = zephyrPathProblem(dir) ?? await ensureZephyr(safeArg("board", board), progressOf(extra as Extra), extra.signal);
         if (zephyr) return text(zephyr, true);
         // The simulated run and the build for the board use separate build folders, so they run side by side.
         // A caller may give one tool call a minute (a cloud session does), and the first build for a board can take

@@ -1,6 +1,7 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { ensureRenode } from "./build.js";
 import { run, tail } from "./exec.js";
 
 export type SimEngine = "qemu" | "renode";
@@ -14,6 +15,8 @@ export interface SimRequest {
   seconds: number;
   /** Renode only: the UART peripheral to capture, e.g. sysbus.usart2 */
   uart?: string;
+  /** Renode only: the core clock the firmware runs at. Renode's chip models have a fixed one, which is often not it. */
+  clockHz?: number;
   /**
    * Text sent to the firmware's console after it has started, as a person typing it would send it. Only where the
    * emulator's console is a stream both ways (QEMU); elsewhere the run is refused, not made without it.
@@ -37,6 +40,25 @@ export interface SimResult {
 }
 
 const QEMU_MACHINE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+/**
+ * The core clock the built firmware runs at, read from the project: Zephyr writes it into the build's .config, and
+ * the starter code into bsp/board.c. Undefined where neither says it.
+ */
+export async function projectClockHz(dir: string, firmware: string): Promise<number | undefined> {
+  const read = (f: string) => readFile(f, "utf8").catch(() => "");
+  const hz = /^CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC=(\d+)/m.exec(await read(path.join(path.dirname(firmware), ".config")))
+    ?? /^#define\s+CPU_HZ\s+(\d+)/m.exec(await read(path.join(dir, "bsp", "board.c")));
+  return hz && Number(hz[1]) > 0 ? Number(hz[1]) : undefined;
+}
+
+/**
+ * Whether Renode's log shows a run that went wrong. A chip description (SVD) it could not download only takes the
+ * register names out of its log: the firmware runs the same without it, so that is not a failure of the run.
+ */
+export function renodeFailed(log: string): boolean {
+  return log.split("\n").some((l) => /\[ERROR\]|There was an error|Could not tokenize|No such command or device/i.test(l) && !/\[ERROR\] (?:Failed to download from \S+\.svd(?:\.gz)?,|Download failed \d+ times, aborting)/i.test(l));
+}
+
 const RENODE_PLATFORM = /^platforms\/[A-Za-z0-9_\-/.]{1,160}\.repl$/;
 const RENODE_UART = /^sysbus\.[A-Za-z0-9_]{1,40}$/;
 
@@ -118,16 +140,22 @@ async function simulateRenode(req: SimRequest): Promise<SimResult> {
   if (!RENODE_PLATFORM.test(req.machine) || req.machine.includes("..")) return { ok: false, report: `Invalid Renode platform: ${req.machine}. Expected a path like platforms/boards/stm32f4_discovery-kit.repl` };
   const uart = req.uart ?? "sysbus.usart2";
   if (!RENODE_UART.test(uart)) return { ok: false, report: `Invalid Renode UART: ${uart}. Expected something like sysbus.usart2` };
+  const missing = await ensureRenode(req.signal);
+  if (missing) return { ok: false, report: `Nothing was run: ${missing}.` };
   const dir = await mkdtemp(path.join(os.tmpdir(), "deployable-renode-"));
   const log = path.join(dir, "uart.log");
   const script = path.join(dir, "run.resc");
+  // Renode's script language ends a path at a space, so the image is loaded from a folder whose name has none.
+  const image = path.join(dir, "firmware.elf");
   try {
+    await copyFile(req.firmware, image);
     await writeFile(
       script,
       [
         'mach create "deployable"',
         `machine LoadPlatformDescription @${req.machine}`,
-        `sysbus LoadELF @${req.firmware}`,
+        ...(req.clockHz ? [`sysbus.nvic Frequency ${req.clockHz}`] : []),
+        `sysbus LoadELF @${image}`,
         `${uart} CreateFileBackend @${log} true`,
         `emulation RunFor "${req.seconds}"`,
         "quit",
@@ -140,12 +168,15 @@ async function simulateRenode(req: SimRequest): Promise<SimResult> {
     let uartText = "";
     try { uartText = (await readFile(log, "utf8")).trim(); } catch { /* no output file means nothing was sent */ }
     const emulator = r.output.trim();
-    const failed = r.exitCode !== 0 || r.timedOut || /\[ERROR\]|There was an error/i.test(emulator);
+    const failed = r.exitCode !== 0 || r.timedOut || renodeFailed(emulator);
     return {
       ok: !failed && !FAULT.test(emulator),
       report: [
         `$ renode ${req.machine} · ${path.basename(req.firmware)} · ${uart}`,
         `[Renode: ${r.timedOut ? "did not finish in time" : `exit code ${r.exitCode}`}, ${req.seconds} virtual seconds]`,
+        req.clockHz
+          ? `[The processor's tick (SysTick) ran from ${req.clockHz / 1e6} MHz. Hardware timers keep the chip model's own clocks.]`
+          : "[The firmware's clock is not known here, so the tick ran at the chip model's own rate: do not judge timing from this run. Pass clockHz to set it.]",
         "",
         `${uart} output:`,
         uartText ? tail(uartText, 5000) : "(nothing was printed)",

@@ -5,6 +5,15 @@ runs it on pretend pins, and tells you which requirements were shown to work and
 
 ## Install
 
+You need Linux on x86-64, or Windows with WSL 2, and Node 20 or later. On Ubuntu or Debian:
+
+```bash
+sudo apt-get install -y python3-venv git cmake ninja-build gcc g++ gcc-arm-none-eabi libnewlib-arm-none-eabi qemu-system-arm cppcheck
+```
+
+The last four are for real boards, bare-metal projects and static analysis; a simulated Zephyr run does without
+them. Then:
+
 ```bash
 claude plugin install deployable --marketplace saipraveend/deployable-plugin
 ```
@@ -13,8 +22,18 @@ Then, in any folder:
 
 > Zephyr, no board yet. Blink the LED twice a second and print a counter once a second.
 
-The first Zephyr request sets Zephyr up on the machine (about 500 MB, once). Simulated runs need Linux, or
-Windows with WSL.
+The first Zephyr request sets Zephyr up on the machine (about 500 MB, once), and the first one that needs the
+Renode emulator installs that (about 85 MB, once). Both go in `~/.deployable`; delete that folder to remove them.
+A real board also needs its chip maker's Zephyr module, fetched on the first build for it.
+
+## Check it works
+
+```bash
+npm install && npm run e2e
+```
+
+This runs the plugin as Claude Code does: correct firmware must pass, faulty firmware must fail, and a bare-metal
+program must keep the same time in Renode and QEMU.
 
 ## What is here
 

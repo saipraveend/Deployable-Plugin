@@ -1,5 +1,6 @@
 {
   "name": "deployable",
+  "description": "Deployable: firmware written, built, run and checked from inside Claude Code.",
   "owner": { "name": "Deployable" },
   "plugins": [
     {
