@@ -27,8 +27,11 @@ export interface ClockLimit {
   setting: string;
   /** The vendor's words for it: "Synchronous clock mode divided by 1". */
   text?: string;
-  /** The clock the setting divides: the core (bus) clock, or another clock of the tree (the peripheral's kernel clock). */
-  clock: "core" | "kernel";
+  /**
+   * The clock the setting divides: the core clock (AHB, HCLK), a peripheral bus clock (APB, PCLK), or another clock
+   * of the tree (the peripheral's kernel clock).
+   */
+  clock: "core" | "bus" | "kernel";
   /** The vendor's name of that clock in its clock tree: AHBFreq_Value, ADC12Freq_Value. */
   from: string;
   divide: number;
@@ -62,6 +65,10 @@ export function parsePrescalerLimits(xml: string): SettingLimit[] {
     const setting = attr(tag, "Value");
     const condition = unescape(attr(tag, "Condition") ?? "");
     if (!setting || !condition || attr(tag, "Action") !== "DISABLE") continue;
+    // Only a rule made of comparisons of one clock with constants, joined by "or", is read: with "and", "not", "<=",
+    // ">=" or another parameter in it, the setting is greyed out under other conditions too, and the limits read
+    // from its comparisons alone would be wrong. Such a setting gives no limit at all.
+    const understood = /^[\s()|]*$/.test(condition.replace(above, " ").replace(below, " "));
     const seen: { name: string; divide: number; min?: number; max?: number }[] = [];
     for (const c of condition.matchAll(above)) seen.push(c[1] ? { name: c[1], divide: Number(c[2] ?? 1), max: Number(c[3]) } : { name: c[5]!, divide: Number(c[6] ?? 1), max: Number(c[4]) });
     for (const c of condition.matchAll(below)) seen.push(c[2] ? { name: c[2], divide: Number(c[3] ?? 1), min: Number(c[1]) } : { name: c[4]!, divide: Number(c[5] ?? 1), min: Number(c[6]) });
@@ -71,10 +78,10 @@ export function parsePrescalerLimits(xml: string): SettingLimit[] {
     const mins = [...new Set(seen.filter((s) => s.min !== undefined).map((s) => s.min!))];
     const from = [...new Set(seen.map((s) => clocks.get(s.name)!))];
     const divides = [...new Set(seen.map((s) => s.divide))];
-    const one = from.length === 1 && divides.length === 1 && divides[0]! > 0 && maxes.length <= 1 && mins.length <= 1;
+    const one = understood && from.length === 1 && divides.length === 1 && divides[0]! > 0 && maxes.length <= 1 && mins.length <= 1;
     const comment = attr(tag, "Comment");
     const limit: SettingLimit | null = one
-      ? { setting, ...(comment ? { text: unescape(comment) } : {}), clock: /^(?:AHB|HCLK)/i.test(from[0]!) ? "core" : "kernel", from: from[0]!, divide: divides[0]!, ...(mins.length ? { minHz: mins[0]! } : {}), ...(maxes.length ? { maxHz: maxes[0]! } : {}) }
+      ? { setting, ...(comment ? { text: unescape(comment) } : {}), clock: /^(?:AHB|HCLK)/i.test(from[0]!) ? "core" : /^(?:APB|PCLK)/i.test(from[0]!) ? "bus" : "kernel", from: from[0]!, divide: divides[0]!, ...(mins.length ? { minHz: mins[0]! } : {}), ...(maxes.length ? { maxHz: maxes[0]! } : {}) }
       : null;
     const before = found.get(setting);
     if (before === undefined) { found.set(setting, limit); continue; }

@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
+import { readForUpdate, withFileLock, writeAtomic } from "./experience.js";
+import { privateDir } from "./safefs.js";
 
 /**
  * Proven code: modules from projects that built and passed the checks, kept so that the next project on the same
@@ -14,7 +16,9 @@ import path from "node:path";
  * What is kept improves by outcome, like the lessons: a module shown to a run that then passed is credited, one
  * shown to a run that failed is debited, and the weakest are dropped when the library is full.
  *
- * Files: .experience/examples/<hash of owner>.json under the bench's workspace directory, written atomically.
+ * Files: .experience/examples/<hash of owner>.json under the bench's workspace directory, written atomically and
+ * changed under the file's lock (several servers, one per Claude Code window or studio, can share a bench's folder).
+ * The folders and the files are readable by the person running the bench alone.
  */
 
 export interface ProvenModule {
@@ -49,30 +53,39 @@ function fileOf(workspaceDir: string, owner: string): string {
   return path.join(workspaceDir, ".experience", "examples", `${name}.json`);
 }
 
+const modules = (all: unknown): ProvenModule[] => (Array.isArray(all) ? (all as ProvenModule[]).filter((m) => m && typeof m.code === "string" && typeof m.path === "string") : []);
+
 async function load(file: string): Promise<ProvenModule[]> {
   try {
-    const all = JSON.parse(await readFile(file, "utf8")) as ProvenModule[];
-    return Array.isArray(all) ? all.filter((m) => m && typeof m.code === "string" && typeof m.path === "string") : [];
+    return modules(JSON.parse(await readFile(file, "utf8")));
   } catch {
     return [];
   }
 }
 
-/** One change at a time per library file: two runs of one owner ending together must not lose each other's write. */
+/** The library read to be changed, under its lock: one that cannot be read is set aside, not written over with less. */
+const loadForUpdate = async (file: string) => modules(await readForUpdate(file, Array.isArray));
+
+/**
+ * One change at a time per library file: two runs of one owner ending together must not lose each other's write. In
+ * this process by a chain, between processes by the file's lock.
+ */
 const chains = new Map<string, Promise<unknown>>();
 function serial<T>(file: string, fn: () => Promise<T>): Promise<T> {
-  const run = (chains.get(file) ?? Promise.resolve()).catch(() => undefined).then(fn);
+  const run = (chains.get(file) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+    // Code out of a person's projects: the folders it is kept in are for them alone, from before the first file.
+    await privateDir(path.dirname(path.dirname(file)));
+    await privateDir(path.dirname(file));
+    return withFileLock(file, fn);
+  });
   const tail = run.catch(() => undefined);
   chains.set(file, tail);
   void tail.then(() => { if (chains.get(file) === tail) chains.delete(file); });
   return run;
 }
 
-async function save(file: string, modules: ProvenModule[]): Promise<void> {
-  await mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  await writeFile(tmp, JSON.stringify(modules, null, 1), { mode: 0o600 });
-  await rename(tmp, file);
+async function save(file: string, all: ProvenModule[]): Promise<void> {
+  await writeAtomic(file, JSON.stringify(all, null, 1), 0o600);
 }
 
 /** The peripheral kinds a C file drives, from its register accesses: ADC1->CR gives ADC. */
@@ -96,9 +109,9 @@ export async function recordExamples(workspaceDir: string, owner: string, input:
   if (!ownerOk(owner)) return { kept: 0 };
   const file = fileOf(workspaceDir, owner);
   return serial(file, async () => {
-  const all = await load(file);
+  const all = await loadForUpdate(file);
   // A bound on how many libraries a bench keeps, so that made-up owner keys cannot fill its disk.
-  if (!all.length && (await readdir(path.dirname(file)).catch(() => [] as string[])).length >= MAX_LIBRARIES) return { kept: 0 };
+  if (!all.length && (await readdir(path.dirname(file)).catch(() => [] as string[])).filter((n) => n.endsWith(".json")).length >= MAX_LIBRARIES) return { kept: 0 };
   const byPath = new Map(input.files.map((f) => [f.path, f.content]));
   let kept = 0;
   for (const f of input.files) {
@@ -154,7 +167,7 @@ export async function scoreExamples(workspaceDir: string, owner: string, ids: st
   if (!ownerOk(owner) || !ids.length) return;
   const file = fileOf(workspaceDir, owner);
   await serial(file, async () => {
-    const all = await load(file);
+    const all = await loadForUpdate(file);
     let changed = false;
     for (const m of all) {
       if (!ids.includes(m.id)) continue;

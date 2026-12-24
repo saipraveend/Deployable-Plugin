@@ -14,8 +14,9 @@
  * Every comparison gives one row, and a row has one of three results: the two agree, they do not, or there is
  * no vendor data for it (which is said, with the reason, and is neither a pass nor a fail).
  *
- * Everything here works on text handed to it: scripts/check-packs.ts fetches the vendor data and the test suite
- * hands it small fixtures. Nothing here is used at run time by a pack, and packs.ts does not import it.
+ * Everything here works on text handed to it: packs.test.ts holds each pack's vector table to the vendor's start-up
+ * files in tests/fixtures/packs/ with these functions. Nothing here is used at run time by a pack, and packs.ts does
+ * not import it.
  */
 import type { BoardPack } from "./packs.js";
 import { clockFacts, parseSvd, parseSvdDevice, svdInPdsc } from "./device.js";

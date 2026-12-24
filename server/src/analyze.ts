@@ -21,6 +21,13 @@ export function pickAnalyzer(dir: string): Analyzer {
   return existsSync(path.join(dir, "Cargo.toml")) ? "clippy" : "cppcheck";
 }
 
+/** The findings in an analyser's output. cargo's own closing lines ("could not compile … due to 2 previous errors", "`x` generated 3 warnings") are not findings. */
+export function countFindings(analyzer: Analyzer, out: string): number {
+  const lines = out.split("\n");
+  if (analyzer === "cppcheck") return lines.filter((l) => /: (error|warning|style|performance|portability): /.test(l)).length;
+  return lines.filter((l) => /^(warning|error)(\[|:)/.test(l) && !/^(warning|error): (could not compile|`[^`]+` (\(.*\) )?generated|aborting due to|build failed)/.test(l)).length;
+}
+
 /** Static analysis: bug patterns and risky constructs found without running the code. */
 export async function analyze(dir: string, analyzer: Analyzer, opts: Pick<RunOptions, "signal" | "onOutput"> = {}): Promise<AnalysisResult> {
   let cmd: string;
@@ -57,13 +64,13 @@ export async function analyze(dir: string, analyzer: Analyzer, opts: Pick<RunOpt
     return { ok: false, findings: 0, command, missingTool: true, report: `Could not start "${cmd}": ${r.spawnError}\nInstall ${analyzer === "clippy" ? "the Rust toolchain with clippy" : "cppcheck"} on this machine to run static analysis.` };
   }
   const out = r.output.trim();
-  const findings = analyzer === "cppcheck" ? out.split("\n").filter((l) => /: (error|warning|style|performance|portability): /.test(l)).length : (out.match(/^(warning|error)(\[|:)/gm) ?? []).length;
+  const findings = countFindings(analyzer, out);
   const ok = r.exitCode === 0 && findings === 0;
   return {
     ok,
     findings,
     command,
     missingTool: false,
-    report: `$ ${command}\n[${analyzer}: ${findings} finding${findings === 1 ? "" : "s"}, exit code ${r.exitCode}]\n${out ? tail(out, 6000) : "No findings."}`,
+    report: `$ ${command}\n[${analyzer}: ${findings} finding${findings === 1 ? "" : "s"}${r.truncated ? " in the last part of its output (it printed more than is kept, so there are more)" : ""}, exit code ${r.exitCode}]\n${out ? tail(out, 6000) : "No findings."}`,
   };
 }

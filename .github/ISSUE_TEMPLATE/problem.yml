@@ -1,0 +1,44 @@
+name: Something went wrong
+description: A request Deployable handled badly, a wrong result, or a tool that failed.
+labels: [beta]
+body:
+  - type: textarea
+    id: asked
+    attributes:
+      label: What you asked Claude for
+      description: Your request, as you typed it.
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened, and what you expected
+      description: Paste the tool reply or the message Claude gave you. If the result was wrong, say what the board or the run really did.
+    validations:
+      required: true
+  - type: input
+    id: board
+    attributes:
+      label: Board and framework
+      placeholder: "nucleo_g431rb, Zephyr  /  Arduino Uno, Arduino  /  no board"
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where Claude Code was running
+      options:
+        - Linux
+        - macOS
+        - Windows (WSL)
+        - Windows (no WSL)
+        - Claude Code on the web (cloud session)
+    validations:
+      required: true
+  - type: textarea
+    id: record
+    attributes:
+      label: The record (optional, but it usually shows the cause)
+      description: >
+        The last lines of `.deployable/evidence.jsonl` from the project folder, or the workbench page
+        (`.deployable/result.html`). Both contain your code and your request: leave out anything private.
