@@ -73,6 +73,12 @@ int main(void)
   check(`${name}: Renode traces the chip's registers`, /The image wrote registers of: .*GPIO/.test(page.text), page.text);
 });
 
+// Zephyr cannot build in a path with a space: the person is told so, before any code is written.
+const spaced = () => session("a spaced folder", async (call) => {
+  const r = await call("plan", { folder: "blinky", request: "Blink the LED.", stated: ['S1 | "Blink the LED" | -'], requirements: [{ title: "LED blinks", statement: "The LED blinks.", from: "S1", method: "simulate" }] });
+  check("a path with a space is named as the problem", r.ok && /path has a space/.test(r.text), r.text);
+});
+
 const bareMetal = () => session("bare metal", async (call, cwd, client) => {
   const skill = readFileSync(path.join(plugin, "skills/firmware/SKILL.md"), "utf8");
   const tools = (await client.listTools()).tools.map((t) => t.name);
@@ -91,9 +97,9 @@ const bareMetal = () => session("bare metal", async (call, cwd, client) => {
   }
 });
 
-await Promise.all([bareMetal(), blink("correct blink", 250, { board: "nucleo_g431rb", part: "STM32G431RB" })]);
+await Promise.all([bareMetal(), spaced(), blink("correct-blink", 250, { board: "nucleo_g431rb", part: "STM32G431RB" })]);
 // After the first, so that two sessions never install Zephyr at once.
-await blink("faulty blink", 500);
+await blink("faulty-blink", 500);
 const failed = results.filter((ok) => !ok).length;
 console.log(`\n${results.length - failed} of ${results.length} passed`);
 if (failed) console.log(`Projects kept in ${root}`); else rmSync(root, { recursive: true, force: true });

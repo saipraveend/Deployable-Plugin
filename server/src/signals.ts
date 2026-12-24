@@ -14,7 +14,7 @@
 import { existsSync, readdirSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { ensureZephyr } from "./build.js";
+import { ensureZephyr, zephyrPathProblem } from "./build.js";
 import { run } from "./exec.js";
 
 export const SIM_BOARD = "native_sim/native/64";
@@ -553,7 +553,7 @@ export interface SignalsResult { ok: boolean; report: string; run?: SignalRun; b
 export async function runSignals(dir: string, p: { seconds: number; inputs?: Stimulus[]; signal?: AbortSignal; onOutput?: (chunk: string) => void }): Promise<SignalsResult> {
   const command = `west build -b ${SIM_BOARD} + recorder; zephyr.exe -no-rt -stop_at=${p.seconds}`;
   if (!existsSync(path.join(dir, "prj.conf"))) return { ok: false, command, report: "Signals need a Zephyr project (a prj.conf beside CMakeLists.txt). For other projects use simulate or trace." };
-  const problem = await ensureZephyr(undefined, p.onOutput, p.signal);
+  const problem = zephyrPathProblem(dir) ?? await ensureZephyr(undefined, p.onOutput, p.signal);
   if (problem) return { ok: false, command, report: problem };
   const probeDir = path.join(dir, ".deployable", "sim");
   await mkdir(path.join(probeDir, "zephyr"), { recursive: true });

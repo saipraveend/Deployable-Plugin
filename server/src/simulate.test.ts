@@ -13,6 +13,8 @@ describe("a Renode run", () => {
     expect(renodeFailed(svd)).toBe(false);
     expect(renodeFailed(`${svd}\n[ERROR] cpu: CPU abort [PC=0x0]`)).toBe(true);
     expect(renodeFailed("There was an error executing command 'sysbus LoadELF'")).toBe(true);
+    // From a real run: the firmware was never loaded, and the run was recorded as passed.
+    expect(renodeFailed(`${svd}\nCould not tokenize here:\nsysbus LoadELF @/home/me/my project/firmware.elf`)).toBe(true);
     expect(renodeFailed("[ERROR] Failed to download from https://example.com/firmware.elf, reason: gone")).toBe(true);
   });
 

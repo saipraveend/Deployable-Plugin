@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { ensureRenode } from "./build.js";
@@ -56,7 +56,7 @@ export async function projectClockHz(dir: string, firmware: string): Promise<num
  * register names out of its log: the firmware runs the same without it, so that is not a failure of the run.
  */
 export function renodeFailed(log: string): boolean {
-  return log.split("\n").some((l) => /\[ERROR\]|There was an error/i.test(l) && !/\[ERROR\] (?:Failed to download from \S+\.svd(?:\.gz)?,|Download failed \d+ times, aborting)/i.test(l));
+  return log.split("\n").some((l) => /\[ERROR\]|There was an error|Could not tokenize|No such command or device/i.test(l) && !/\[ERROR\] (?:Failed to download from \S+\.svd(?:\.gz)?,|Download failed \d+ times, aborting)/i.test(l));
 }
 
 const RENODE_PLATFORM = /^platforms\/[A-Za-z0-9_\-/.]{1,160}\.repl$/;
@@ -145,14 +145,17 @@ async function simulateRenode(req: SimRequest): Promise<SimResult> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "deployable-renode-"));
   const log = path.join(dir, "uart.log");
   const script = path.join(dir, "run.resc");
+  // Renode's script language ends a path at a space, so the image is loaded from a folder whose name has none.
+  const image = path.join(dir, "firmware.elf");
   try {
+    await copyFile(req.firmware, image);
     await writeFile(
       script,
       [
         'mach create "deployable"',
         `machine LoadPlatformDescription @${req.machine}`,
         ...(req.clockHz ? [`sysbus.nvic Frequency ${req.clockHz}`] : []),
-        `sysbus LoadELF @${req.firmware}`,
+        `sysbus LoadELF @${image}`,
         `${uart} CreateFileBackend @${log} true`,
         `emulation RunFor "${req.seconds}"`,
         "quit",

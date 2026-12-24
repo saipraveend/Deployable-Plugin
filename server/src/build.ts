@@ -85,6 +85,10 @@ export async function ensureRenode(signal?: AbortSignal): Promise<string | undef
   return undefined;
 }
 
+/** Zephyr's own build files split a path at a space, and the error that follows does not say so. Said here instead. */
+export const zephyrPathProblem = (dir: string): string | undefined =>
+  /\s/.test(dir) ? `Zephyr cannot build in a folder whose path has a space in it: ${dir}\nMove the project to a path without spaces, or start Claude Code in one, and call plan again there. Nothing was built.` : undefined;
+
 /** What to do when Zephyr is not installed and could not be installed here. */
 export const ZEPHYR_MISSING = (): string => {
   const script = installer();
