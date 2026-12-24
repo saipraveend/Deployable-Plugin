@@ -387,13 +387,14 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         firmware: z.string().optional().describe("Path of the ELF inside the project. Defaults to the newest .elf artifact"),
         seconds: z.number().min(1).max(60).optional().describe("How long to run, default 5"),
         uart: z.string().optional().describe("Renode only: UART to capture, default sysbus.usart2"),
+        clockHz: z.number().int().min(1000).max(1_000_000_000).optional().describe("Renode only: the core clock. Read from the project when omitted; give it where the firmware changes its clock"),
         send: z.string().min(1).max(400).optional().describe("QEMU only: text sent to the firmware's console after it has started, as typed (printable characters, tabs and line ends). The report says it was sent; an emulator that cannot send refuses the run"),
         sendAfterMs: z.number().min(0).max(30000).optional().describe("How long after the start the text is sent, default 1000"),
       },
       annotations: READ,
     },
-    ({ project, engine: sim, machine, firmware, seconds, uart, send, sendAfterMs }, extra) =>
-      guard(() => store.exclusive(resolve(project), async () => fromAction(await engine.simulate(await dirOf(project), { engine: sim, machine, firmware, seconds, uart, ...(send !== undefined ? { send } : {}), ...(sendAfterMs !== undefined ? { sendAfterMs } : {}) }, { signal: extra.signal, onOutput: progressOf(extra as Extra) })))),
+    ({ project, engine: sim, machine, firmware, seconds, uart, clockHz, send, sendAfterMs }, extra) =>
+      guard(() => store.exclusive(resolve(project), async () => fromAction(await engine.simulate(await dirOf(project), { engine: sim, machine, firmware, seconds, uart, clockHz, ...(send !== undefined ? { send } : {}), ...(sendAfterMs !== undefined ? { sendAfterMs } : {}) }, { signal: extra.signal, onOutput: progressOf(extra as Extra) })))),
   );
 
   if (opts.trace) server.registerTool(

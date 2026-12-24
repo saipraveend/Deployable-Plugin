@@ -4,7 +4,7 @@ import { detectBuildSystem, detectToolchains, ensureZephyr, planBuild, planFlash
 import { STEP_NAME, recordEvidence, type Actor, type Evidence, type EvidenceKind, type EvidenceLevel } from "./canvas.js";
 import { scpiExchange, type Instrument } from "./scpi.js";
 import { captureSerial } from "./serial.js";
-import { simulate, type SimEngine } from "./simulate.js";
+import { projectClockHz, simulate, type SimEngine } from "./simulate.js";
 import { artifactsIn, insideProject } from "./workspace.js";
 
 /**
@@ -46,6 +46,8 @@ export interface SimulateParams {
   firmware?: string;
   seconds?: number;
   uart?: string;
+  /** Renode only: the core clock, where the project does not say it. */
+  clockHz?: number;
   /** Text sent to the firmware's console after it has started (see SimRequest.send). */
   send?: string;
   sendAfterMs?: number;
@@ -145,7 +147,8 @@ export class Engine {
     const full = await insideProject(dir, rel);
     if (!full) return { ok: false, report: "Firmware path escapes the project directory." };
     const seconds = p.seconds ?? 5;
-    const r = await simulate({ engine: p.engine, machine: p.machine, firmware: full, seconds, uart: p.uart, ...(p.send !== undefined ? { send: p.send } : {}), ...(p.sendAfterMs !== undefined ? { sendAfterMs: p.sendAfterMs } : {}), signal: ctx.signal, onOutput: ctx.onOutput });
+    const clockHz = p.engine === "renode" ? p.clockHz ?? (await projectClockHz(dir, full)) : undefined;
+    const r = await simulate({ ...(clockHz ? { clockHz } : {}), engine: p.engine, machine: p.machine, firmware: full, seconds, uart: p.uart, ...(p.send !== undefined ? { send: p.send } : {}), ...(p.sendAfterMs !== undefined ? { sendAfterMs: p.sendAfterMs } : {}), signal: ctx.signal, onOutput: ctx.onOutput });
     return this.finish(dir, ctx, "simulate", "simulated", r, r.ok ? `${p.engine} ${p.machine}: ran ${seconds} s` : `${p.engine} ${p.machine}: failed`, `${p.engine} ${p.machine} ${rel}`, { engine: p.engine, machine: p.machine, firmware: rel, seconds });
   }
 

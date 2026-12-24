@@ -1,0 +1,100 @@
+// Runs the plugin's server the way Claude Code does, on real toolchains. Usage: node tests/e2e.mjs [plugin folder]
+// Correct firmware must pass, faulty firmware must fail, and a bare-metal program must keep time in both emulators.
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const plugin = path.resolve(process.argv[2] ?? "plugin");
+const root = mkdtempSync(path.join(os.tmpdir(), "deployable-e2e-"));
+const results = [];
+const check = (name, ok, detail) => { results.push(ok); console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : `\n${detail}`}`); };
+
+async function session(name, work) {
+  const cwd = path.join(root, name);
+  mkdirSync(cwd);
+  const client = new Client({ name: "e2e", version: "1" });
+  try {
+    const mcp = JSON.parse(readFileSync(path.join(plugin, ".mcp.json"), "utf8")).mcpServers.deployable;
+    await client.connect(new StdioClientTransport({ command: mcp.command, args: mcp.args.map((a) => a.replace("${CLAUDE_PLUGIN_ROOT}", plugin)), cwd, env: process.env, stderr: "ignore" }));
+    await work(async (tool, args) => {
+      const r = await client.callTool({ name: tool, arguments: args }, undefined, { timeout: 15 * 60_000 });
+      return { ok: !r.isError, text: r.content.map((c) => c.text).join("\n") };
+    }, cwd, client);
+  } catch (e) { check(name, false, String(e)); }
+  await client.close();
+}
+
+const blink = (name, halfMs, board) => session(name, async (call, cwd) => {
+  const plan = await call("plan", {
+    folder: "blinky", request: "Blink the LED twice a second and print a counter once a second.",
+    stated: ['S1 | "Blink the LED twice a second" | 2 Hz', 'S2 | "print a counter once a second" | 1 s'],
+    values: [{ name: "BLINK_HZ", value: "2", unit: "Hz", from: "S1" }, { name: "COUNT_S", value: "1", unit: "s", from: "S2" }],
+    requirements: [
+      { title: "LED blinks", statement: "The LED blinks BLINK_HZ full cycles a second.", from: "S1", method: "simulate" },
+      { title: "Counter", statement: "A counter is printed every COUNT_S.", from: "S2", method: "simulate" },
+    ],
+    ...board,
+  });
+  check(`${name}: the plan is accepted`, plan.ok, plan.text);
+  const dir = path.join(cwd, "blinky");
+  mkdirSync(path.join(dir, "src"));
+  writeFileSync(path.join(dir, "CMakeLists.txt"), "cmake_minimum_required(VERSION 3.20.0)\nfind_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})\nproject(blinky)\ntarget_sources(app PRIVATE src/main.c)\n");
+  writeFileSync(path.join(dir, "prj.conf"), "CONFIG_GPIO=y\nCONFIG_PRINTK=y\n");
+  writeFileSync(path.join(dir, "src/main.c"), `#include <zephyr/kernel.h>
+#include <zephyr/drivers/gpio.h>
+static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
+int main(void)
+{
+	int64_t t = k_uptime_get();
+	unsigned int n = 0;
+
+	gpio_pin_configure_dt(&led, GPIO_OUTPUT_ACTIVE);
+	for (unsigned int i = 0;; i++) {
+		if (i % ${1000 / halfMs} == 0) {
+			printk("count %u\\n", n++);
+		}
+		t += ${halfMs};
+		k_sleep(K_TIMEOUT_ABS_MS(t));
+		gpio_pin_toggle_dt(&led);
+	}
+}
+`);
+  const args = { seconds: 5, open: false, checks: [{ requirement: "R1", pin: "led0", measure: "period_ms", expect: 500 }, { requirement: "R2", line: "^count \\d+$", measure: "interval_ms", expect: 1000 }] };
+  let v = await call("verify", args);
+  if (/still running/.test(v.text)) v = await call("verify", args);
+  const wanted = halfMs === 250 ? "pass" : "fail";
+  check(`${name}: the blink is judged ${wanted}`, v.text.includes(`R1: ${wanted}, decided by rule`) && v.text.includes("R2: pass, decided by rule"), v.text);
+  if (!board) return;
+  check(`${name}: it builds for ${board.board}`, v.text.includes(`BUILD for ${board.board}: succeeded`), v.text);
+  let page = await call("result_page", { open: false });
+  for (let i = 0; i < 4 && /still running/.test(page.text); i++) page = await call("result_page", { open: false });
+  check(`${name}: Renode traces the chip's registers`, /The image wrote registers of: .*GPIO/.test(page.text), page.text);
+});
+
+const bareMetal = () => session("bare metal", async (call, cwd, client) => {
+  const skill = readFileSync(path.join(plugin, "skills/firmware/SKILL.md"), "utf8");
+  const tools = (await client.listTools()).tools.map((t) => t.name);
+  const lost = ["plan", "verify", "starter", "build", "simulate", "trace", "flash", "recording", "serial_capture", "requirement_link", "requirement_witness", "device_facts", "device_registers", "device_settings_check"].filter((t) => !tools.includes(t) || !skill.includes(`\`${t}\``));
+  check("the skill and the server name the same tools", lost.length === 0, lost.join(", "));
+  await call("starter", { board: "stm32f405-baremetal" });
+  mkdirSync(path.join(cwd, "src"));
+  writeFileSync(path.join(cwd, "src/main.c"), '#include <stdio.h>\n#include "board.h"\nint main(void)\n{\n\tboard_init();\n\tfor (unsigned n = 0;; n++) {\n\t\tprintf("count %u\\n", n);\n\t\tdelay_ms(500);\n\t}\n}\n');
+  const built = await call("build", {});
+  check("bare metal: it builds", built.ok, built.text);
+  // 500 ms apart for 3 s: 6 lines, or 7 where the last falls on the end.
+  for (const [engine, args] of [["renode", { machine: "platforms/cpus/stm32f4.repl", uart: "sysbus.usart1" }], ["qemu", { machine: "olimex-stm32-h405" }]]) {
+    const r = await call("simulate", { engine, seconds: 3, ...args });
+    const n = (r.text.match(/^count \d+$/gm) ?? []).length;
+    check(`bare metal: ${engine} runs it in time`, r.ok && n >= 5 && n <= 7, `${n} lines\n${r.text}`);
+  }
+});
+
+await Promise.all([bareMetal(), blink("correct blink", 250, { board: "nucleo_g431rb", part: "STM32G431RB" })]);
+// After the first, so that two sessions never install Zephyr at once.
+await blink("faulty blink", 500);
+const failed = results.filter((ok) => !ok).length;
+console.log(`\n${results.length - failed} of ${results.length} passed`);
+if (failed) console.log(`Projects kept in ${root}`); else rmSync(root, { recursive: true, force: true });
+process.exit(failed ? 1 : 0);
