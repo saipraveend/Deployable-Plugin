@@ -1,6 +1,6 @@
 import path from "node:path";
 import { analyze, pickAnalyzer, type Analyzer } from "./analyze.js";
-import { detectBuildSystem, detectToolchains, ensureZephyr, planBuild, planFlash, runSteps, safeArg, type BuildAction, type BuildSystem } from "./build.js";
+import { detectBuildSystem, detectToolchains, ensureZephyr, planBuild, planFlash, runSteps, safeArg, zephyrPathProblem, type BuildAction, type BuildSystem } from "./build.js";
 import { STEP_NAME, recordEvidence, type Actor, type Evidence, type EvidenceKind, type EvidenceLevel } from "./canvas.js";
 import { scpiExchange, type Instrument } from "./scpi.js";
 import { captureSerial } from "./serial.js";
@@ -111,7 +111,7 @@ export class Engine {
     const system = this.system(dir, p.system);
     const action = p.action ?? "build";
     if (system === "zephyr" && action === "build") {
-      const problem = await ensureZephyr(p.board, ctx.onOutput, ctx.signal);
+      const problem = zephyrPathProblem(dir) ?? await ensureZephyr(p.board, ctx.onOutput, ctx.signal);
       if (problem) return { ok: false, report: problem };
     }
     const result = await runSteps(planBuild(action, { system, board: p.board, environment: p.environment }), dir, ctx.signal, undefined, ctx.onOutput);
