@@ -816,6 +816,7 @@ const HEADERS_OF: [RegExp, string][] = [
   [/^(?:ff|ffconf|diskio)\.h$/, "FATFS"], [/^(?:lvgl\/|lvgl\.h$|lv_\w+\.h$)/, "LVGL"], [/^lfs(?:_util)?\.h$/, "LITTLEFS"], [/^pb(?:_\w+)?\.h$/, "NANOPB"], [/^zcbor_\w+\.h$/, "ZCBOR"],
   [/^mbedtls\//, "MBEDTLS"], [/^(?:psa|tf-psa-crypto)\//, "TF_PSA_CRYPTO"], [/^(?:arm_math(?:_\w+)?\.h$|dsp\/)/, "CMSIS_DSP"], [/^arm_nn\w*\.h$/, "CMSIS_NN"], [/^openthread\//, "OPENTHREAD"],
   [/^LoRaMac\.h$/, "LORAMAC_NODE"], [/^smtc_\w+\.h$/, "LORA_BASICS_MODEM"], [/^openamp\//, "OPEN_AMP"], [/^metal\//, "LIBMETAL"], [/^SEGGER_\w+\.h$/, "SEGGER"], [/^bootutil\//, "MCUBOOT"], [/^lc3\.h$/, "LIBLC3"],
+  [/^acpi\.h$/, "ACPICA"], [/^sbc\/|^oi_\w+\.h$/, "LIBSBC"],
 ];
 
 /**

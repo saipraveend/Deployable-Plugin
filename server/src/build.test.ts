@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { countFindings } from "./analyze.js";
-import { boardFilesChanged, buildFailureKind, buildWithLibraries, ensureRenode, ensureToolchain, ensureZephyr, explainBuildFailure, findZephyr, foreignWestNote, forgetInstallFailures, hostTestProblem, installFailure, parseYaml, planBuild, planFlash, renodeOnPath, runSteps, safePort, simulatedRunProblem, summarize, toolchainEnv, toolchainProblem, zephyrBoard } from "./build.js";
+import { boardFilesChanged, buildFailureKind, buildWithLibraries, ensureRenode, ensureToolchain, ensureZephyr, explainBuildFailure, findZephyr, foreignWestNote, forgetInstallFailures, hostTestProblem, installFailure, parseYaml, planBuild, planFlash, renodeOnPath, runSteps, safePort, simulatedRunProblem, summarize, toolchainEnv, toolchainProblem, zephyrBoard, zephyrBoardRows } from "./build.js";
 import { Engine, missingFlashTool } from "./engine.js";
 import { FAULT, simulate } from "./simulate.js";
 
@@ -91,6 +91,15 @@ describe.skipIf(!hasTree)("a board, as the Zephyr tree describes it", () => {
     expect(board("esp32_devkitc/esp32/procpu")).toMatchObject({ arch: "xtensa", toolchain: "xtensa-espressif_esp32_zephyr-elf" });
     expect(board("siwx917_rb4338a")).toMatchObject({ soc: "siwg917m111mgtba", module: "hal_silabs", targets: ["siwx917_rb4338a/siwg917m111mgtba"] });
     expect(board("no_such_board")).toBeUndefined();
+  });
+  it.skipIf(!existsSync(path.join(TREE, "boards", "raspberrypi", "rpi_pico2", "rpi_pico2_rp2350a_m33_0.dts")))("is found by the name it had before it was renamed, with its compiler and chip support", () => {
+    // Guides written for Zephyr 4.1 name the Pico 2's processor m33; the tree calls it m33_0 since.
+    for (const [was, is] of [["rpi_pico2/rp2350a/m33", "rpi_pico2/rp2350a/m33_0"], ["rpi_pico2/rp2350a/m33/w", "rpi_pico2/rp2350a/m33_0/w"], ["esp32s3_devkitm/esp32s3/procpu", "esp32s3_devkitc/esp32s3/procpu"]] as const) expect(board(was), was).toEqual(board(is));
+    expect(board("rpi_pico2/rp2350a/m33")).toMatchObject({ arch: "arm", toolchain: "arm-zephyr-eabi", modules: ["cmsis_6", "hal_rpi_pico"] });
+  });
+  it("has its processor's type and a compiler under every name it can be built as", () => {
+    const lacking = zephyrBoardRows(TREE).filter((b) => !/^(?:native_|qemu_|unit_testing|nrf\w+bsim$|nrf52_bsim$)/.test(b.name)).flatMap((b) => b.targets).filter((t) => { const b = board(t); return !b?.arch || !b.toolchain; });
+    expect(lacking).toEqual([]);
   });
   it("gets the devicetree file Zephyr picks for the name", () => {
     const dts = (name: string) => path.basename(board(name)?.dts ?? "none");
@@ -241,6 +250,26 @@ describe("the steps of a build", () => {
     expect(board("native_posix")).toBe("native_posix/native/64");
     expect(board("native_sim/native/64")).toBe("native_sim/native/64");
   });
+  it("start the build folder afresh once chip support its board needs was fetched after it was set up", () => {
+    const dir = tmp("project");
+    const ws = path.join(tmp("ws"), "ws");
+    mkdirSync(ws, { recursive: true });
+    symlinkSync(TREE, path.join(ws, "zephyr"));
+    mkdirSync(path.join(dir, "build"));
+    writeFileSync(path.join(dir, "build", "CMakeCache.txt"), "CONF_FILE:STRING=\n");
+    writeFileSync(path.join(dir, "build", "zephyr_modules.txt"), '"cmsis_6":"/w/modules/hal/cmsis_6":"x"\n');
+    const kept = process.env.ZEPHYR_BASE;
+    process.env.ZEPHYR_BASE = path.join(ws, "zephyr");
+    try {
+      // Not fetched: nothing a folder set up afresh would find.
+      expect(boardFilesChanged(dir, "nucleo_g431rb")).toBe(false);
+      mkdirSync(path.join(ws, "modules", "hal", "stm32", "zephyr"), { recursive: true });
+      expect(boardFilesChanged(dir, "nucleo_g431rb")).toBe(true);
+      expect(boardFilesChanged(dir, "nrf52840dk")).toBe(false);
+      writeFileSync(path.join(dir, "build", "zephyr_modules.txt"), '"cmsis_6":"/w/modules/hal/cmsis_6":"x"\n"hal_stm32":"/w/modules/hal/stm32":"/w/modules/hal/stm32/zephyr"\n');
+      expect(boardFilesChanged(dir, "nucleo_g431rb")).toBe(false);
+    } finally { if (kept === undefined) delete process.env.ZEPHYR_BASE; else process.env.ZEPHYR_BASE = kept; }
+  });
   it("start the build folder afresh once the board's overlay or settings files are not the ones it was set up with", () => {
     // Zephyr lists these files once, when it sets the folder up: an overlay written after a failed build is otherwise never read.
     const dir = tmp("project");
@@ -385,7 +414,7 @@ describe.skipIf(!hasBash)("the installers", () => {
     expect(calls).toMatch(/^west update hal_stm32 --narrow -o=--depth=1$/m);
     // Every Python package is one of a version named here, or on Zephyr's own list.
     expect(calls).toMatch(/^pip install --quiet west==\d+\.\d+\.\d+$/m);
-    expect(calls).toMatch(/^pip install --quiet -r \S+requirements-base\.txt lpc-checksum==\d+\.\d+\.\d+$/m);
+    expect(calls).toMatch(/^pip install --quiet -r \S+requirements-base\.txt lpc-checksum==\d+\.\d+\.\d+ imgtool==\d+\.\d+\.\d+$/m);
     // The compiler's files come from the SDK's release by name, without asking GitHub's API for a list first.
     const sdk = path.join(root, "zephyr-sdk-9.9.9");
     expect(release.downloads()).toEqual(["sha256.sum", ...release.files.slice(0, 2)]);

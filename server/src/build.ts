@@ -459,9 +459,15 @@ export function zephyrBoardRows(base: string): BoardRow[] {
   return [...boardIndex(base)].map(([name, e]) => ({ name, full: e.full, maker: e.maker, revisions: e.revisions, targets: buildable(e, name, targetsOf(base, name, e)) }));
 }
 
+const renames = new Map<string, Map<string, string>>();
+
 /** The names the tree still takes for boards that were given another name, with that name (boards/deprecated.cmake). */
 export function renamedBoards(base: string): Map<string, string> {
-  return new Map([...readText(path.join(base, "boards", "deprecated.cmake")).matchAll(/^\s*set\(\s*([\w/@.-]+)_DEPRECATED\s+([\w/@.-]+)\s*\)/gm)].map((m) => [m[1]!, m[2]!]));
+  const known = renames.get(base);
+  if (known) return known;
+  const read = new Map([...readText(path.join(base, "boards", "deprecated.cmake")).matchAll(/^\s*set\(\s*([\w/@.-]+)_DEPRECATED\s+([\w/@.-]+)\s*\)/gm)].map((m) => [m[1]!, m[2]!]));
+  renames.set(base, read);
+  return read;
 }
 
 /** The tree's version ("4.1.0"), from its VERSION file; undefined where there is none. */
@@ -503,7 +509,7 @@ export function socIndex(base: string): Map<string, SocEntry> {
  * The Zephyr module that holds the drivers of each maker's chips, by the folder of soc/ their SoC is described in.
  * Zephyr's own names; an empty name is a chip Zephyr's own drivers cover (the emulated Stellaris of qemu_cortex_m3).
  */
-const SOC_MODULE: Record<string, string> = { st: "hal_stm32", oct: "hal_stm32", nordic: "hal_nordic", nxp: "hal_nxp", espressif: "hal_espressif", raspberrypi: "hal_rpi_pico", ti: "hal_ti", "ti/lm3s6965": "", silabs: "hal_silabs", infineon: "hal_infineon", renesas: "hal_renesas", microchip: "hal_microchip", "microchip/miv": "", atmel: "hal_atmel", gd: "hal_gigadevice", adi: "hal_adi", ambiq: "hal_ambiq", nuvoton: "hal_nuvoton", wch: "hal_wch", telink: "hal_telink", openisa: "hal_openisa", quicklogic: "hal_quicklogic", bflb: "hal_bouffalolab", realtek: "hal_realtek", "realtek/ec": "", sifli: "hal_sifli" };
+const SOC_MODULE: Record<string, string> = { st: "hal_stm32", oct: "hal_stm32", nordic: "hal_nordic", nxp: "hal_nxp", espressif: "hal_espressif", raspberrypi: "hal_rpi_pico", ti: "hal_ti", "ti/lm3s6965": "", silabs: "hal_silabs", infineon: "hal_infineon", renesas: "hal_renesas", microchip: "hal_microchip", "microchip/miv": "", atmel: "hal_atmel", gd: "hal_gigadevice", adi: "hal_adi", ambiq: "hal_ambiq", nuvoton: "hal_nuvoton", wch: "hal_wch", telink: "hal_telink", openisa: "hal_openisa", quicklogic: "hal_quicklogic", bflb: "hal_bouffalolab", realtek: "hal_realtek", "realtek/ec": "", sifli: "hal_sifli", "intel/intel_ish": "hal_intel" };
 
 /** One "config" of a Kconfig file: what it selects, and the text defaults it gives, each with the condition it holds under. */
 interface KconfigSymbol { selects: { name: string; when?: string }[]; defaults: { value: string; when?: string }[] }
@@ -516,9 +522,9 @@ export function parseKconfig(files: string[], into: Map<string, KconfigSymbol> =
     for (const line of readText(f).replace(/\\\r?\n/g, " ").split(/\r?\n/)) {
       const config = /^\s*(?:menu)?config\s+(\w+)/.exec(line);
       if (config) { cur = into.get(config[1]!) ?? { selects: [], defaults: [] }; into.set(config[1]!, cur); continue; }
-      const select = /^\s+select\s+(\w+)(?:\s+if\s+(.+))?$/.exec(line.replace(/\s+#.*$/, "").trimEnd());
+      const select = /^\s*select\s+(\w+)(?:\s+if\s+(.+))?$/.exec(line.replace(/\s+#.*$/, "").trimEnd());
       if (select) { cur?.selects.push({ name: select[1]!, ...(select[2] ? { when: select[2] } : {}) }); continue; }
-      const def = /^\s+default\s+"([^"]*)"(?:\s+if\s+(.+))?$/.exec(line.trimEnd());
+      const def = /^\s*default\s+"([^"]*)"(?:\s+if\s+(.+))?$/.exec(line.trimEnd());
       if (def) cur?.defaults.push({ value: def[1]!, ...(def[2] ? { when: def[2] } : {}) });
     }
   }
@@ -633,7 +639,8 @@ const SDK_TOOLCHAIN: Record<string, string> = { arm: "arm-zephyr-eabi", arm64: "
  * tree's board.yml and soc.yml files. Undefined where the tree has no board of that name.
  */
 export function zephyrBoard(base: string, board: string): ZephyrBoard | undefined {
-  const m = /^([^@/]+)(?:@[^/]*)?(?:\/(.*))?$/.exec(board.trim());
+  // A name from before a board or its processor was renamed (rpi_pico2/rp2350a/m33) builds as the name it has now.
+  const m = /^([^@/]+)(?:@[^/]*)?(?:\/(.*))?$/.exec(renamedBoards(base).get(board.trim().replace(/@[^/]*/, "")) ?? board.trim());
   if (!m) return undefined;
   const name = m[1]!;
   const entry = boardIndex(base).get(name);
@@ -734,7 +741,7 @@ export function toolchainEnv(board: string): Record<string, string> {
   const sdk = b?.toolchain ? sdkWith(b.toolchain) : undefined;
   if (sdk) return { ZEPHYR_TOOLCHAIN_VARIANT: "zephyr", ZEPHYR_SDK_INSTALL_DIR: sdk };
   const gcc = process.env.GNUARMEMB_TOOLCHAIN_PATH ? [path.join(process.env.GNUARMEMB_TOOLCHAIN_PATH, "bin", "arm-none-eabi-gcc")].find((f) => existsSync(f) || existsSync(`${f}.exe`)) : which("arm-none-eabi-gcc");
-  if (gcc && (!b?.arch || b.arch === "arm")) return { ZEPHYR_TOOLCHAIN_VARIANT: "gnuarmemb", GNUARMEMB_TOOLCHAIN_PATH: process.env.GNUARMEMB_TOOLCHAIN_PATH ?? path.dirname(path.dirname(gcc)) };
+  if (gcc && (!b || b.arch === "arm")) return { ZEPHYR_TOOLCHAIN_VARIANT: "gnuarmemb", GNUARMEMB_TOOLCHAIN_PATH: process.env.GNUARMEMB_TOOLCHAIN_PATH ?? path.dirname(path.dirname(gcc)) };
   return {};
 }
 
@@ -926,6 +933,14 @@ export function boardFilesChanged(dir: string, board: string, buildDir = path.jo
   const release = text(field(field(made, "zephyr"), "version"));
   const now = process.env.ZEPHYR_BASE ? zephyrVersion(process.env.ZEPHYR_BASE) : undefined;
   if (release && now && release.split("-")[0] !== now) return true;
+  // Chip support that was fetched since: the folder keeps the list of modules it was set up with.
+  const modules = readText(path.join(buildDir, "zephyr_modules.txt"));
+  if (modules && process.env.ZEPHYR_BASE) {
+    const base = process.env.ZEPHYR_BASE;
+    const paths = modulePaths(base);
+    const needs = (zephyrBoard(base, board)?.modules ?? []).filter((m) => paths.has(m) && moduleFetched(base, m, paths));
+    if (needs.some((m) => !modules.includes(`/${paths.get(m)}":`))) return true;
+  }
   const compiler = text(field(field(made, "toolchain"), "path"));
   const sdk = toolchainEnv(board).ZEPHYR_SDK_INSTALL_DIR;
   if (compiler && sdk && path.resolve(compiler) !== path.resolve(sdk)) return true;
