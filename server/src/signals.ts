@@ -1699,7 +1699,7 @@ const DTS_FAILED = /devicetree error|failed to preprocess devicetree|CMake Error
 /** What the simulator writes besides the recorder's files (its own warnings, the program's writes to stderr) is read whole up to this. */
 const REST_LIMIT_CHARS = 4 * 1024 * 1024;
 
-/** The overlays Zephyr 4.1 applies to SIM_BOARD from a project's boards folder: its full and short names, not native_sim.overlay. */
+/** The overlays Zephyr applies to SIM_BOARD from a project's boards folder: its full and short names, not native_sim.overlay. */
 const SIM_BOARD_OVERLAYS = ["native_sim_native_64.overlay", "native_sim_64.overlay"];
 
 /** What the keys of the console's Enter send. */

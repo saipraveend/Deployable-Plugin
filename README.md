@@ -6,29 +6,41 @@ applications on pretend pins, and measures each timing and count from the run. I
 were shown to work, by what (a rule over the run, your word at the board, or a judgement, marked as such), and which
 were not checked at all.
 
-This is a beta, version 0.5.0. [What is supported](#what-is-supported) and [Known limits](#known-limits) say
+This is a beta, version 0.6.0. [What is supported](#what-is-supported) and [Known limits](#known-limits) say
 plainly what has been tried and what has not.
 
 ## Install
+
+In Claude Code, one line:
+
+```
+/plugin install deployable --marketplace saipraveend/deployable-plugin
+```
+
+With a Claude Code older than 2.1.275, two commands in a terminal:
 
 ```bash
 claude plugin marketplace add saipraveend/deployable-plugin
 claude plugin install deployable@deployable
 ```
 
-It needs Node.js 20 or newer on the PATH (`node`). Then, in any folder, start Claude Code and ask:
+It needs Node.js 20 or newer on the PATH (`node`). Then, in any folder, ask:
 
 > Zephyr, no board yet. Blink the LED twice a second and print a counter once a second.
 
 ## The first run
 
-- The first Zephyr request sets Zephyr 4.1.0 up on this computer: **about 500 MB from github.com and pypi.org,
-  once, into `~/.deployable/zephyr`, a few minutes** on a fast line. It needs `python3`, `git`, `cmake`, `ninja`
-  and a C compiler (`gcc`) already installed. Where some are missing, Claude shows you the one command that
-  installs them (Debian and Ubuntu); that is the only step that needs administrator rights. If the download is cut short, the next
-  request carries on where it stopped.
-- The first build for a real board also downloads that board's compiler from the Zephyr SDK (100 to 200 MB) and
-  the chip maker's Zephyr module.
+- The first Zephyr request sets Zephyr 4.5.1 up on this computer: **about 750 MB on the disk, from github.com and
+  pypi.org, once, into `~/.deployable/zephyr`, a few minutes** on a fast line. It needs `git`, `curl` and a C
+  compiler (`gcc`). Where one is missing, Claude shows you the one command that installs it (Debian and Ubuntu);
+  that is the only step that needs administrator rights. Python, CMake and Ninja are fetched into the same folder
+  where yours are missing or too old. If the download is cut short, the next request carries on where it stopped.
+- The first build for a real board also downloads that board's compiler (100 to 200 MB) and the chip maker's files
+  for Zephyr (up to 1.5 GB for the makers with most chips). It starts as soon as you name the board, while the code
+  is being written.
+- A library the code uses (LVGL, Mbed TLS, a file system) is fetched when a build first needs it. Wi-Fi and Bluetooth
+  on many chips need files their maker gives only compiled: under an open licence (Espressif's) they are fetched the
+  same way; under the maker's own (ST, NXP, Silicon Labs, Infineon) you are asked first.
 - The first register trace or Renode run downloads Renode (about 85 MB) into `~/.deployable/renode`.
 - Later runs need no download. Most of a run's time is the build.
 - **Deployable runs the project's build scripts and the built program on your computer, with your rights and
@@ -42,7 +54,9 @@ with stand-ins, but the authors have not run it against the real thing.
 | What | What Deployable does | State |
 |---|---|---|
 | **Zephyr on pretend pins** (`native_sim`, no board) | Builds the application as a program of this computer and runs it with pretend parts: LEDs `led0` to `led3`, buttons `sw0` and `sw1` (pressed and released at times Claude chooses), PWM outputs `pwm_led0` to `pwm_led3`, analogue inputs `ain0` and `ain1` (a voltage, 0 to 3.3 V, set at once or as a ramp), pretend sensors read through Zephyr's sensor API (`ambient_temp0`, `humidity0`, `pressure0`, `light0`, `distance0`, `accel0`, `gyro0`, `magn0` and others, each reading the values Claude scripts for it: steps and ramps), a console that prints and can be typed into (lines typed at times Claude chooses; Zephyr's shell works on it), and printed lines. Each timing and count is measured in simulated time, in steps of 0.1 ms, for up to 600 s, and decided by arithmetic, over the whole run or a part of it ("within 50 ms of the press at 2 s", "nothing toggles in the first second", "the fan pin turns on within 100 ms of the temperature passing 30 °C", "typing led on turns the LED on and prints OK"). A PWM output's period, pulse width and duty are read as the program set them; printed lines are timed (one every 1000 ms, one within 20 ms of another). A program that loops without ever sleeping is stopped after a few seconds and reported as that. | Tested. Linux only (Windows: inside WSL). |
-| **Zephyr build for your board** | Builds the image for any board Zephyr 4.1.0 knows (`nucleo_g431rb`, `nrf52840dk/nrf52840`, `rpi_pico`, …), installs the compiler it needs, and gives you the firmware file with how to put it on the board. | Tested for Arm boards (STM32, nRF52, RP2040). A board whose compiler cannot be installed is said so, and the rest of the result stands. |
+| **Zephyr build for your board** | Builds the image for any of the 1,191 boards of Zephyr 4.5.1, from 61 chip makers, by its everyday name ("Pico 2 W", "ESP32-S3 DevKitC") or Zephyr's own; installs the compiler it needs; and gives you the firmware file with how to put it on the board. A build that fails is explained: a name Zephyr changed is quoted from its own guide, a missing function or driver comes with the setting that builds it. | Building: tested, one board of each chip family, by the authors. No image has been run on a real board. |
+| **Parts you wire to it** (`part_driver`) | Looks a sensor, display, radio, memory or converter up among the 1,188 parts Zephyr 4.5.1 describes and gives Claude its driver, the wiring to your board's own bus and pins, and the settings. Says so where Zephyr has no driver for it. | Tested by building 62 popular parts for boards they fit. Not tested with a real part. |
+| **Chip makers' documentation servers** | Six makers' servers for agents, and the Zephyr project's, can be added with one command each: see [below](#the-chip-makers-own-servers). | Adding them: tested. The servers themselves: not tested. |
 | **Register trace** (Renode) | Runs the board image on a bare processor core and lists the registers it writes, by name, and the interrupts it enables: a check that the image sets up the parts your request needs. Nothing the hardware would do in answer is modelled, and it is not a run on the board. | Tested. Chips with an Arm Cortex-M0, M0+, M3, M4, M7, M23 or M33 core that have a description (SVD) in an Arm CMSIS pack. Linux x86-64 only. |
 | **Flash** | Programs a board plugged into this computer, with the project's own tool: `west flash` (Zephyr; the board's programmer, such as OpenOCD, pyOCD or J-Link, must be installed), `pio run -t upload`, `idf.py flash`, `make flash`, `cmake --build build --target flash`, `cargo flash`. Asks you first, every time. | Not tested on a real board. |
 | **Serial** | Reads a board's serial port for up to 60 s, can send text to it, and decides a printed-line requirement by what the board really printed: a matching line, how many, the time between them, or one line within so many ms of another. Those times are when each line reached this computer, with the USB link's own jitter of a few ms, not the board's clock. Asks you first, every time. | Tested against a pretend port only, not a real board. |
@@ -91,7 +105,7 @@ requirements are recorded, the sketch is written as a sketch, and nothing is rep
 - The register trace shows what the image writes to the chip, not what the chip does. An interrupt an input would
   raise does not fire, and no timing is modelled.
 - An emulated run of the bare-metal starter code returns printed text only.
-- Boards are the ones in Zephyr 4.1.0. A board Zephyr does not have is said so and not built for.
+- Boards are the ones in Zephyr 4.5.1. A board Zephyr does not have is said so and not built for.
 - **Not tested by the authors:** a real board (flashing, a real serial port, a real analyser capture); macOS;
   Windows; builds with PlatformIO, ESP-IDF, cargo or for Arduino. Reports from these are what the beta is for.
 - The requirement rules read your words by fixed rules, not by a model. They can ask for a correction that looks
@@ -139,8 +153,27 @@ board, reading or writing a serial port, and recording what you saw at the board
    (Renode, set up on first use) and the page lists which peripherals it set up and which interrupts it enabled: a
    check that the image starts the parts your request needs, not a run on the board.
 
-Where a chip maker's documentation server is set up in `~/.deployable/knowledge.json` (the format is at the top of
-`server/src/knowledge.ts`), Claude can also check the chip's known errata and search the maker's own documentation.
+## The chip makers' own servers
+
+Several chip makers run a server that Claude can ask about their chips: data sheets, reference manuals, SDK
+documentation. Each is a small extra plugin here that holds nothing but the maker's address:
+
+| Your chip | Add it with | Account |
+|---|---|---|
+| Nordic (nRF) | `/plugin install nordic-docs@deployable` | free myNordic account |
+| Espressif (ESP32) | `/plugin install espressif-docs@deployable` | GitHub or WeChat |
+| NXP (i.MX RT, LPC, Kinetis, MCX) | `/plugin install nxp-docs@deployable` | free NXP account |
+| Silicon Labs (EFR32, SiWx) | `/plugin install silabs-docs@deployable` | as its page shows |
+| Renesas (RA, RX, RZ) | `/plugin install renesas-docs@deployable` | none |
+| Microchip and Atmel (SAM, PIC) | `/plugin install microchip-docs@deployable` | none |
+| Any, for Zephyr itself | `/plugin install zephyr-docs@deployable` | as its page shows |
+
+Then `/mcp` signs you in where an account is wanted. ST and Texas Instruments install theirs their own way:
+[makers/README.md](makers/README.md) has the links and terms. We found none by Infineon, Analog Devices, Raspberry Pi,
+GigaDevice, Nuvoton, Ambiq or Realtek. What you ask goes to the company that runs the server, and nothing goes to any
+of them before you add it. Claude says once which one fits your chip.
+
+A source of your own can be listed in `~/.deployable/knowledge.json` (the format is at the top of `server/src/knowledge.ts`).
 
 What decided each result is always shown: a rule over the run's own figures, your word at the board, or (marked
 as such) Claude's judgement. A simulated run is never reported as a run on hardware, and a judgement never
@@ -171,7 +204,8 @@ overrules a failed check.
 | `plugin/` | What Claude Code installs: the skill, the server as one file, the Zephyr and Renode installers |
 | `server/src/` | The server's source: the request rules, the simulated run and its checks, the workbench page, builds |
 | `plugin/evals/` | Cases for `claude plugin eval`: Claude plans before coding, asks about what is left open, never reports a failed check as passed |
-| `.claude-plugin/` | The list that lets `claude plugin install` find the plugin |
+| `makers/` | The chip makers' own servers, one small plugin each |
+| `.claude-plugin/` | The list that lets `claude plugin install` find the plugins |
 
 ## Working on it
 

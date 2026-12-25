@@ -1578,7 +1578,7 @@ Write the application in src/main.c (add more .c and .h files under src/ if usef
 - k_msleep(ms) sleeps; k_uptime_get_32() returns milliseconds since start. Threads (K_THREAD_DEFINE), timers, semaphores, mutexes, message queues and work queues from the Zephyr kernel are available.
 - prj.conf: keep the lines it has (the console), and add the options the code needs, one per line (CONFIG_GPIO=y for pins, CONFIG_ADC=y, CONFIG_PWM=y and so on). Enable nothing the code does not use.
 - Reach pins only through the board's devicetree names, never by port and number: ${ZEPHYR_PINS}.
-- Use only APIs that exist in Zephyr 4.1.`;
+- Use only APIs that exist in Zephyr 4.5.`;
 
 interface ZephyrSpec {
   id: string;
@@ -1590,7 +1590,7 @@ interface ZephyrSpec {
   hardware?: BoardPack["hardware"];
   /**
    * Settings for this board's builds alone, each with a comment that says why. They go in boards/<board>.conf (the
-   * board's name and qualifiers joined with _, as Zephyr 4.1 looks for it), which Zephyr adds to prj.conf when it
+   * board's name and qualifiers joined with _, as Zephyr looks for it), which Zephyr adds to prj.conf when it
    * builds for this board and for no other: not for the native_sim board verify also builds the project for.
    */
   conf?: string;

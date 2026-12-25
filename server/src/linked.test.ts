@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { builtWith, compiledWith, linkedText, undriven, whyNotBuilt } from "./linked.js";
@@ -206,6 +206,19 @@ describe("a device without a driver", () => {
     expect(undriven(base, undefinedRefs("__device_dts_ord_41"), build)).toEqual(["The program uses the device acme1@48 (acme,acme1), whose driver was not built: prj.conf lacks CONFIG_SENSOR=y (and CONFIG_ACME1=y, where it does not follow by itself)."]);
     settings("CONFIG_SENSOR=y\n");
     expect(undriven(base, undefinedRefs("__device_dts_ord_41"), build)).toEqual(["The program uses the device acme1@48 (acme,acme1), whose driver was not built: prj.conf lacks CONFIG_ACME1=y."]);
+    settings("CONFIG_GPIO=y\n");
+  });
+  it("is given what its driver's setting depends on, which Zephyr leaves out without a word where it is off", () => {
+    const own = readFileSync(path.join(base, "Kconfig.all"), "utf8");
+    const more = "\tdepends on DT_HAS_ACME_ACME1_ENABLED\n\tdepends on ACMEBUS && !ACMEOLD\n\tdepends on ACMEA || ACMEB\n";
+    put(base, "Kconfig.all", own.replace("\tbool \"Acme's thermometer\"\n", (m) => m + more));
+    put(base, "drivers/bus/Kconfig", "config ACMEBUS\n\tbool \"Bus\"\nconfig ACMEOLD\n\tbool \"Old\"\nconfig ACMEA\n\tbool \"A\"\nconfig ACMEB\n\tbool \"B\"\n");
+    settings("CONFIG_SENSOR=y\n");
+    // The settings of a tree are read once for each release.
+    put(base, "VERSION", "VERSION_MAJOR = 4\nVERSION_MINOR = 6\nPATCHLEVEL = 9\n");
+    expect(undriven(base, undefinedRefs("__device_dts_ord_41"), build)[0]).toMatch(/lacks CONFIG_ACMEBUS=y \(and CONFIG_ACME1=y, where it does not follow by itself\)\.$/);
+    put(base, "Kconfig.all", own);
+    put(base, "VERSION", "VERSION_MAJOR = 4\nVERSION_MINOR = 5\nPATCHLEVEL = 1\n");
     settings("CONFIG_GPIO=y\n");
   });
   it("is said to be turned off where its node is, with the line that turns it on", () => {

@@ -41,7 +41,7 @@ import { NOT_SUPPORTED, PRETEND_SENSOR_NAMES, boardToName, contextAsks, hostLimi
 import { qemuMachines } from "./simulate.js";
 import { WorkspaceStore } from "./workspace.js";
 
-export const BRIDGE_VERSION = "0.5.0";
+export const BRIDGE_VERSION = "0.6.0";
 /**
  * The protocol this bench speaks. A studio states the number it needs and
  * does not start a run on a bench below it. Raise both together whenever the conductor comes to rely on
@@ -168,7 +168,7 @@ const FETCHES = { readOnlyHint: false, destructiveHint: false, openWorldHint: tr
 const LOOKUP = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } as const;
 /** Said in the description of every tool that builds or runs the project: what that means on the person's computer. */
 const RUNS_HERE = "It runs the project's own build scripts and its program on this computer, with the person's rights and without a sandbox: only for a project the person trusts.";
-const FIRST_ZEPHYR = "The first Zephyr build on a computer downloads about 500 MB from github.com and pypi.org into ~/.deployable/zephyr.";
+const FIRST_ZEPHYR = "The first Zephyr build on a computer downloads Zephyr (about 750 MB on the disk) from github.com and pypi.org into ~/.deployable/zephyr.";
 
 /**
  * Work that outlives the tool call that started it, and what this process told the agent about the page, by project

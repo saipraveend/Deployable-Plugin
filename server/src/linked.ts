@@ -118,7 +118,7 @@ export function builtWith(base: string, names: string[]): Map<string, Built> {
   return given();
 }
 
-interface Setting { /** It can be written in prj.conf: one without a question of its own only follows from others. */ asked: boolean; /** The settings that turn it on. */ by: string[] }
+interface Setting { /** It can be written in prj.conf: one without a question of its own only follows from others. */ asked: boolean; /** The settings that turn it on. */ by: string[]; /** The settings it depends on, each by itself; undefined where it is defined in more ways than one. */ on?: string[] }
 const settingIndexes = new Map<string, Map<string, Setting>>();
 /** Every setting of the tree: whether a project can set it, and what turns it on. Read once for each release. */
 function settings(base: string): Map<string, Setting> {
@@ -127,6 +127,7 @@ function settings(base: string): Map<string, Setting> {
   if (out) return out;
   out = new Map();
   const at = (n: string) => { let s = out!.get(n); if (!s) out!.set(n, s = { asked: false, by: [] }); return s; };
+  const twice = new Set<string>();
   const into = (dir: string) => {
     let all;
     try { all = readdirSync(dir, { withFileTypes: true }); } catch { return; }
@@ -138,12 +139,19 @@ function settings(base: string): Map<string, Setting> {
         if (!name) continue;
         at(name);
         const said = block.replace(/^(\s*)(?:help|---help---)\s*\n(?:\1\s+[^\n]*\n|\s*\n)*/gm, "");
-        if (/^\s*(?:bool|tristate|int|hex|string|prompt)\s+"/m.test(said)) at(name).asked = true;
+        if (/^\s*(?:bool|tristate|int|hex|string|prompt)\s+"/m.test(said)) {
+          const s = at(name);
+          if (s.asked) twice.add(name);
+          s.asked = true;
+          // Only what must be on whatever else is: a choice (||), a comparison or a negation is not one setting to name.
+          s.on = [...said.matchAll(/^\s*depends on\s+([^\n]*)$/gm)].flatMap((m) => (/\|\|/.test(m[1]!) ? [] : m[1]!.split("&&").map((x) => x.replace(/#.*$/, "").trim()).filter((x) => /^[A-Z]\w*$/.test(x) && !x.startsWith("DT_"))));
+        }
         for (const m of said.matchAll(/^\s*select\s+(\w+)/gm)) { const s = at(m[1]!); if (!s.by.includes(name)) s.by.push(name); }
       }
     }
   };
   into(base);
+  for (const name of twice) delete at(name).on;
   settingIndexes.set(key, out);
   return out;
 }
@@ -159,6 +167,9 @@ function lacking(base: string, needs: string[], has: Map<string, string>): strin
   for (const need of needs) {
     const ways = need.split(" or ");
     if (ways.some((w) => has.has(w) && has.get(w) !== "n")) continue;
+    // What it depends on and is off comes first: a setting whose needs are not met is left out without a word.
+    const before = (n: string, depth: number): string[] => (depth > 3 ? [] : (settings(base).get(n)?.on ?? []).filter((d) => settings(base).get(d)?.asked && !has.has(`CONFIG_${d}`)).flatMap((d) => [...before(d, depth + 1), `CONFIG_${d}=y`]));
+    if (ways.length === 1) out.push(...before(ways[0]!.slice(7), 0));
     const written = ways.flatMap((w) => {
       const s = settings(base).get(w.slice(7));
       return !s || s.asked ? [`${w}=y`] : s.by.filter((b) => settings(base).get(b)?.asked).slice(0, 3).map((b) => `CONFIG_${b}=y`);

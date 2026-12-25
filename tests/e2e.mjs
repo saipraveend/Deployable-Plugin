@@ -76,7 +76,7 @@ int main(void)
 const bareMetal = () => session("bare metal", async (call, cwd, client) => {
   const skill = readFileSync(path.join(plugin, "skills/firmware/SKILL.md"), "utf8");
   const tools = (await client.listTools()).tools.map((t) => t.name);
-  const lost = ["plan", "verify", "starter", "build", "simulate", "trace", "flash", "recording", "serial_capture", "requirement_link", "requirement_witness", "device_facts", "device_registers", "device_settings_check"].filter((t) => !tools.includes(t) || !new RegExp(`\\b${t}\\b`).test(skill));
+  const lost = ["plan", "verify", "starter", "build", "simulate", "trace", "flash", "recording", "serial_capture", "requirement_link", "requirement_witness", "part_driver", "device_facts", "device_registers", "device_settings_check"].filter((t) => !tools.includes(t) || !new RegExp(`\\b${t}\\b`).test(skill));
   check("the skill and the server name the same tools", lost.length === 0, lost.join(", "));
   await call("starter", { board: "stm32f405-baremetal" });
   mkdirSync(path.join(cwd, "src"));

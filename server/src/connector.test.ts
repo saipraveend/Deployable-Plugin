@@ -547,7 +547,7 @@ describe("what the person is asked, and what the tools say of themselves", () =>
     for (const name of ["verify", "build"]) {
       const t = lean.find((x) => x.name === name)!;
       expect(t.description, name).toMatch(/runs the project's own build scripts and its program on this computer, with the person's rights/);
-      expect(t.description, name).toMatch(/about 500 MB from github\.com and pypi\.org/);
+      expect(t.description, name).toMatch(/downloads Zephyr \(about 750 MB on the disk\) from github\.com and pypi\.org/);
       expect(t.annotations?.readOnlyHint, name).toBe(false);
       expect(t.annotations?.openWorldHint, name).toBe(true);
     }
