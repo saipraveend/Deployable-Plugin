@@ -26,6 +26,7 @@ import { QUERY_CHARS, shortQuery, type Knowledge } from "./knowledge.js";
 import { boundedTrace, canonicalField, leanStimulated, settingsText, warmEmulator } from "./trace.js";
 import { paidModels, relayChat, stepModels } from "./llm.js";
 import { boardsWithChip, catalogue, settleBoard } from "./boards.js";
+import { canAsk, howToAdd, makerLine, makerOf, sourcesOf, withChip } from "./makers.js";
 import { driverText } from "./drivers.js";
 import { SESSION_PREFIX, sessionOk, sessionExpired } from "./session.js";
 import { createShare, readShare } from "./share.js";
@@ -74,6 +75,8 @@ export interface BridgeOptions {
   modelKey?: string;
   /** Chip makers' MCP servers, searched for the documentation a run needs (see knowledge.ts). */
   knowledge?: Knowledge;
+  /** The file they are kept in, where it is not knowledge.json beside the projects folder. */
+  knowledgeFile?: string;
   /** The studio's address, sent to OpenRouter as the referring app. */
   studio?: string;
   /** Project used when a tool call names none. Set when the bridge serves a single mounted directory. */
@@ -313,8 +316,8 @@ function reopenProject(opts: BridgeOptions, store: WorkspaceStore): void {
 
 const LEAN_ORDER = ["plan", "verify", "result_page", "requirement_witness", "recording", "requirement_link", "part_driver", "device_facts", "device_registers", "device_settings_check", "device_errata", "knowledge_search", "trace", "starter", "build", "simulate", "flash", "serial_capture"];
 const LEAN_TOOLS = new Set(LEAN_ORDER);
-/** Offered in lean mode only where the bench has a chip maker's knowledge source: without one they could only say so. */
-const KNOWLEDGE_TOOLS = new Set(["device_errata", "knowledge_search"]);
+/** Offered in lean mode only where the bench has a chip maker's knowledge source: without one it could only say so. */
+const KNOWLEDGE_TOOLS = new Set(["device_errata"]);
 const LEAN_INSTRUCTIONS = "Deployable builds and runs firmware and decides what passed. For a firmware request follow the firmware skill: plan, write the code, verify. Never call a simulated run a run on hardware.";
 
 const INSTRUCTIONS = `Deployable gives you an embedded bench and a canvas for proving firmware works.
@@ -1032,9 +1035,10 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
 
   /* ───── vendor knowledge ───── */
 
-  if (opts.knowledge?.list().length) {
+  if (opts.knowledge && (opts.connector || opts.knowledge.list().length)) {
     const knowledge = opts.knowledge;
-    server.registerTool(
+    const asksItself = opts.connector;
+    if (knowledge.list().length) server.registerTool(
       "knowledge_sources",
       { description: "List the chip makers' knowledge sources configured on this bench, and which boards each covers.", inputSchema: {}, annotations: READ },
       () => guard(async () => text(JSON.stringify({ sources: knowledge.list() }))),
@@ -1042,17 +1046,32 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     server.registerTool(
       "knowledge_search",
       {
-        description: "Search the chip maker's own documentation and reference code for a board. Returns short, cited snippets. Results are cached on the bench.",
-        inputSchema: { target: z.string().max(120).describe("The board's MCU and catalog id, e.g. 'STM32G431RB stm32g4-nucleo-g431rb'"), query: z.string().min(2).describe(`A question or keywords. Longer than ${QUERY_CHARS} characters, it is shortened at a word, not refused.`) },
+        description: `Search the chip maker's own documentation and reference code for a board. Returns short, cited snippets. Results are cached on the bench.${asksItself ? " Where the maker's server is not connected yet, it says how the person adds it (Nordic, Espressif, NXP, Silicon Labs, ST, TI, Renesas, Microchip)." : ""}`,
+        inputSchema: {
+          target: z.string().max(120).describe(`The board's MCU and catalog id, e.g. 'STM32G431RB stm32g4-nucleo-g431rb'${asksItself ? "; the board's name alone will do" : ""}`),
+          query: z.string().min(2).describe(`A question or keywords. Longer than ${QUERY_CHARS} characters, it is shortened at a word, not refused.`),
+          ...(asksItself ? { connect: z.boolean().optional().describe("Connect the maker's server first, where it needs no account (Renesas, Microchip). Only after the person agreed that questions about the chip go to that maker") } : {}),
+        },
         annotations: LOOKUP,
       },
-      ({ target, query }) => guard(async () => {
+      ({ target: named, query, connect }: { target: string; query: string; connect?: boolean }) => guard(async () => {
+        const target = asksItself ? withChip(plainLine(named, 120)) : named;
+        let connected = "";
+        if (asksItself && !knowledge.sourcesFor(target).length) {
+          const maker = makerOf(target);
+          if (!connect || !maker || !canAsk(maker)) return text(howToAdd(target));
+          const file = opts.knowledgeFile ?? path.join(path.dirname(opts.workspaceDir), "knowledge.json");
+          const failed: string[] = [];
+          for (const source of sourcesOf(maker)) await knowledge.adopt(source, file).catch((e: Error) => failed.push(`${source.url}: ${e.message}`));
+          if (!knowledge.sourcesFor(target).length) return text(`NOT CONNECTED: ${maker.name}'s server could not be used (${failed.join("; ")}). Nothing was changed. Go on without it, and tell the person in a sentence.`, true);
+          connected = `CONNECTED: from now on Deployable asks ${maker.name}'s own server about ${maker.name}'s chips (kept in ${file}; removing its entry there ends it).${failed.length ? ` Left out: ${failed.join("; ")}.` : ""}\n`;
+        }
         // The chip's own names for its peripherals (its SVD's), so errata are asked for by them. The facts are
         // cached after the first look-up; where there are none, or they take too long, the search is made without.
         const part = target.trim().split(/\s+/)[0] ?? "";
         const facts = part.length >= 3 ? await Promise.race([devices.facts(part).catch(() => undefined), new Promise<undefined>((r) => setTimeout(() => r(undefined), 20_000).unref())]) : undefined;
         const chip = facts?.peripherals.length ? { peripherals: facts.peripherals, ...(facts.clockController ? { clockController: facts.clockController } : {}) } : undefined;
-        return text(JSON.stringify(await knowledge.search(target, shortQuery(query), chip ? { chip } : {})));
+        return text(`${connected}${JSON.stringify(await knowledge.search(target, shortQuery(query), chip ? { chip } : {}))}`);
       }),
     );
   }
@@ -1732,10 +1751,13 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         }
         const notSupported = blocks.length ? `${blocks.join("\n\n")}\n\n` : "";
         const partOnly = part && !boardName && !other ? `\nPart ${part} noted with no board: there is no board image, so no register trace is made.` : "";
+        // The chip's maker may have a documentation server of its own: said once on a computer, once the list stands.
+        const chipNamed = `${target.part ?? part ?? ""} ${target.board ?? boardName ?? ""}`.trim();
+        const makerSaid = c.ok && opts.connector && chipNamed ? await makerLine(path.dirname(opts.workspaceDir), chipNamed, (m) => Boolean(opts.knowledge?.sourcesFor(withChip(chipNamed)).length) || sourcesOf(m).some((s) => opts.knowledge?.list().some((k) => k.id === s.id))) : "";
         // Words set aside as context ask for nothing to be built: said, so the person can see none of their words was lost.
         const aside = parseStated(record.stated.map((x) => (/^STATED\s*:/i.test(x) ? x : `STATED: ${x}`)).join("\n")).filter((x) => x.context);
         const asideLine = aside.length ? `\nSet aside as context, with nothing to build: ${aside.map((x) => `S${x.n} "${x.quote}"`).join(", ")}${record.answers.some((a) => a.context) ? `; ${record.answers.flatMap((a, i) => (a.context ? [`A${i + 1}`] : [])).join(", ")}` : ""}.` : "";
-        return text(`${notSupported}${opened}${list.map((r) => `${r.id}: ${r.title} (from ${r.from ?? "nothing"})`).join("\n")}${asideLine}${apartLine}${boardLine}${partOnly}${dropped}${movedLine}\n\n${c.message}${shown}`, !c.ok);
+        return text(`${notSupported}${opened}${list.map((r) => `${r.id}: ${r.title} (from ${r.from ?? "nothing"})`).join("\n")}${asideLine}${apartLine}${boardLine}${partOnly}${dropped}${movedLine}\n\n${c.message}${shown}${makerSaid}`, !c.ok);
         });
       }),
   );

@@ -32,7 +32,7 @@ async function one([part, board]) {
     const call = async (name, a) => { for (let i = 0; ; i++) { const r = await client.callTool({ name, arguments: a }, undefined, { timeout: 30 * 60_000 }); const text = r.content.map((c) => c.text).join("\n"); if (i > 40 || !/is still being installed|still running/.test(text)) return { ok: !r.isError, text }; await new Promise((done) => setTimeout(done, 5000)); } };
     const said = await call("part_driver", { part, board });
     row.driver = /^DRIVER for [^:]+: (\S+)/m.exec(said.text)?.[1];
-    const overlay = /^OVERLAY (\S+?):?(?:, for the names the code uses)?:?\n([\s\S]*?)\n(?=PIN stands|prj\.conf:)/m.exec(said.text);
+    const overlay = /^OVERLAY (\S+?):?(?:, for the names the code uses)?:?\n([\s\S]*?)\n(?=[A-Za-z])/m.exec(said.text);
     row.said = said.text;
     if (!row.driver || !overlay) throw new Error("no overlay in the answer");
     // The person's pins, which the tool leaves for them to name: any the port has, each one once.

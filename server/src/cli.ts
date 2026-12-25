@@ -151,9 +151,10 @@ async function main() {
     // Chip makers' knowledge sources, as for a bench: --knowledge <file>, or knowledge.json beside the projects
     // folder (~/.deployable/knowledge.json). A file that cannot be read is reported and the server starts without it.
     const knowledgeFile = o.knowledgeFile ?? (existsSync(path.join(path.dirname(o.workspaceDir), "knowledge.json")) ? path.join(path.dirname(o.workspaceDir), "knowledge.json") : undefined);
-    const knowledge = await Knowledge.load(knowledgeFile, path.join(path.dirname(o.workspaceDir), "knowledge-cache")).catch((e: Error) => {
+    const cache = path.join(path.dirname(o.workspaceDir), "knowledge-cache");
+    const knowledge = await Knowledge.load(knowledgeFile, cache).catch((e: Error) => {
       console.error(`Knowledge sources not loaded from ${knowledgeFile}: ${e.message.slice(0, 300)}`);
-      return undefined;
+      return new Knowledge([], cache);
     });
     const server = buildMcp({ ...o, defaultProject: names.length === 1 ? names[0] : undefined, noSync: true, connector: true, knowledge });
     await server.connect(new StdioServerTransport());

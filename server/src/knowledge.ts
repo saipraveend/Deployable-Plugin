@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -672,6 +673,36 @@ export class Knowledge {
     await this.pruned;
   }
   private pruned?: Promise<void>;
+
+  /**
+   * Adds a source from now on: it is asked what it offers first, and kept in the person's knowledge file only when it
+   * answers and has a search. Everything else in that file stays as it is; a file that is not what this reads is
+   * left alone, and so is everything when the server does not answer.
+   */
+  async adopt(source: SourceConfig, file: string): Promise<{ tools: string[] }> {
+    if (this.sources.some((s) => s.id === source.id || (s.url && s.url === source.url))) return { tools: [] };
+    const said = await readRegular(file, 1024 * 1024);
+    let kept: { sources?: unknown } = {};
+    if (said !== undefined) {
+      try { kept = JSON.parse(said) as { sources?: unknown }; } catch { throw new Error(`${file} is not valid JSON, so nothing was added to it: mend or remove it first`); }
+      if (!kept || typeof kept !== "object" || Array.isArray(kept) || (kept.sources !== undefined && !Array.isArray(kept.sources))) throw new Error(`${file} does not hold a list of sources, so nothing was added to it: mend or remove it first`);
+    } else if (existsSync(file)) throw new Error(`${file} cannot be read as a plain file, so nothing was added to it`);
+    let server: Server | undefined;
+    try {
+      [server] = await this.serversOf(source);
+      if (!server) throw new Error("it has no address to reach it at");
+      const tools = await this.searchTools(server, source);
+      if (!tools.length) throw new Error("it offers no search that takes a question");
+      await privateDir(path.dirname(file));
+      await writePrivate(file, `${JSON.stringify({ ...kept, sources: [...(kept.sources as unknown[] ?? []), source] }, null, 2)}\n`);
+      this.sources.push(source);
+      return { tools: tools.map((t) => t.tool) };
+    } catch (e) {
+      this.servers.delete(source.id);
+      if (server?.client) { const c = server.client; server.client = undefined; this.track(c.close()); }
+      throw new Error(this.said(server, e));
+    }
+  }
 
   list(): { id: string; vendor: string; appliesTo: string }[] {
     return this.sources.map(({ id, vendor, appliesTo }) => ({ id, vendor, appliesTo }));

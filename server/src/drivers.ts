@@ -22,6 +22,8 @@ export interface Binding {
   about: string;
   /** Everything the description says, for names it only mentions (AM2303 in the DHT's). */
   said: string;
+  /** The description as it is written, line by line. */
+  whole: string;
   /** The buses it can be on: i2c, spi, i3c, uart, w1; none for a part on plain pins, or a peripheral of a chip. */
   buses: string[];
   /** What a node of it can say, by the bus it is on ("" where it is on none). */
@@ -124,7 +126,7 @@ export function bindings(base: string): Binding[] {
     const said = `${words(s.get("title"))} ${words(s.get("description"))} ${[...w.properties.keys()].join(" ")}`;
     const group = path.relative(root, file).split(path.sep)[0]!;
     const same = made.get(compatible);
-    if (!same) { made.set(compatible, { compatible, group, about, said, buses: buses.filter(Boolean), on }); continue; }
+    if (!same) { made.set(compatible, { compatible, group, about, said, whole: words(s.get("description")), buses: buses.filter(Boolean), on }); continue; }
     same.buses = [...new Set([...same.buses, ...buses.filter(Boolean)])];
     Object.assign(same.on, on);
   }
@@ -136,9 +138,9 @@ export function bindings(base: string): Binding[] {
 /** Modules and everyday names, by the part that is on them. */
 const KNOWN_AS: [RegExp, string][] = [
   [/^gy521$/, "mpu6050"], [/^(?:neopixels?|ws2812b?|ws2813|sk6812|addressable(?:rgb)?leds?)$/, "ws2812"], [/^rfm9[568]w?$/, "sx1276"],
-  [/^(?:am230[123])$/, "dht"], [/^(?:w25q\w*|spinorflash|mx25\w*|gd25q\w*)$/, "spi-nor"], [/^(?:microsd|sd|sdcard|microsdcard|tfcard)$/, "sdhc-spi-slot"],
+  [/^am230[123]$/, "dht22"], [/^(?:w25q\w*|spinorflash|mx25\w*|gd25q\w*)$/, "spi-nor"], [/^(?:microsd|sd|sdcard|microsdcard|tfcard)$/, "sdhc-spi-slot"],
   [/^(?:lcd1602|lcd2004|1602lcd|2004lcd|16x2lcd|20x4lcd|characterlcd)$/, "hd44780"], [/^(?:neo[678]m\w*|ubloxneo\w*|gps|gnss)$/, "gnss-nmea-generic"],
-  [/^(?:at24c?\w*|24lc\w*|24aa\w*|i2ceeprom)$/, "at24"], [/^(?:at25\w*|25lc\w*|spieeprom)$/, "at25"], [/^pcf857[45]\w*$/, "pcf857x"], [/^(?:28byj48|uln2003)$/, "h-bridge-stepper-ctrl"],
+  [/^(?:(?:at|cat|br|m)?24(?:c|lc|aa|fc|cw|cs|m)\w*|(?:at|m)24\w*|i2ceeprom|eeprom)$/, "at24"], [/^(?:(?:at|cat|br)?25(?:c|lc|aa|cs|m)\w*|at25\d\w*|m95\w*|spieeprom)$/, "at25"], [/^pcf857[45]\w*$/, "pcf857x"], [/^(?:28byj48|uln2003)$/, "h-bridge-stepper-ctrl"],
 ];
 /** Parts that are a plain pin to a program: they need no driver of their own. */
 const PLAIN: [RegExp, string][] = [
@@ -203,7 +205,8 @@ export function findDriver(base: string, part: string): Found {
     return best ? best + (isPart(b) ? 0.5 : 0) : 0;
   };
   const ranked = all.map((b) => ({ b, n: worth(b) })).filter((x) => x.n > 0).sort((x, y) => y.n - x.n || (x.b.compatible < y.b.compatible ? -1 : 1));
-  if (ranked.length) return { driver: ranked[0]!.b, near: ranked.slice(1).filter((x) => x.n >= 60).slice(0, 6).map((x) => x.b) };
+  // Where it is found by its name, a part that only mentions it is no near one.
+  if (ranked.length) return { driver: ranked[0]!.b, near: ranked.slice(1).filter((x) => x.n >= (ranked[0]!.n >= 70 ? 70 : 60)).slice(0, 6).map((x) => x.b) };
   if (/\d/.test(asked) && asked.length >= 4) {
     // A part the driver's own settings name beside the one it is called after (BMP280, in the BME280's).
     const symbol = [...namedInSettings(base)].filter(([, said]) => wants.some((w) => w.length >= 4 && /\d/.test(w) && names(said, w))).map(([sym]) => sym);
@@ -232,13 +235,15 @@ export function findDriver(base: string, part: string): Found {
 
 export interface Example { file: string; text: string; parent: string; reg?: string }
 
-/** The devicetree files of the tree's shields, samples, boards and tests, read once for each release: about 10 MB. */
+/** The devicetree files of the tree's shields, samples, boards and tests, and the examples its descriptions give, read once for each release: about 10 MB. */
 const sources = new Map<string, { file: string; dts: string }[]>();
 function treeFiles(base: string): { file: string; dts: string }[] {
   const key = `${base} ${zephyrVersion(base)}`;
   let out = sources.get(key);
   if (!out) {
-    out = ["boards/shields", "samples", "boards", "tests/drivers"].flatMap((place) => files(path.join(base, place), /\.(?:overlay|dtsi?)$/).filter((f) => place !== "boards" || !f.includes(`${path.sep}shields${path.sep}`)).map((f) => ({ file: path.relative(base, f), dts: read(f) })));
+    const under = (place: string) => files(path.join(base, place), /\.(?:overlay|dtsi?)$/).filter((f) => place !== "boards" || !f.includes(`${path.sep}shields${path.sep}`)).map((f) => ({ file: path.relative(base, f), dts: read(f) }));
+    const told = files(path.join(base, "dts", "bindings"), /\.yaml$/).flatMap((f) => { const said = read(f); const at = said.search(/^examples:/m); return at < 0 ? [] : [{ file: path.relative(base, f), dts: said.slice(at) }]; });
+    out = [...under("boards/shields"), ...under("samples"), ...under("boards"), ...told, ...under("tests/drivers")];
     sources.set(key, out);
   }
   return out;
@@ -254,7 +259,7 @@ export function examples(base: string, compatible: string): Example[] {
       if (!m[1]!.includes(`"${compatible}"`)) continue;
       const block = around(plain, m.index!);
       if (!block) continue;
-      const reg = /^\s*reg\s*=\s*<\s*([^>]*?)\s*>/m.exec(block.text)?.[1];
+      const reg = /<\s*([^>]*?)\s*>/.exec(propertiesIn(block.text).find((p) => p.name === "reg")?.value ?? "")?.[1];
       out.push({ file, text: block.text, parent: around(plain, block.start - 1)?.head ?? "", ...(reg ? { reg } : {}) });
     }
   }
@@ -272,9 +277,9 @@ function around(dts: string, at: number): { head: string; text: string; start: n
   return { head: dts.slice(start, open).replace(/^#.*$/gm, "").trim().split("\n").at(-1)!.trim(), text: dts.slice(start, end), start };
 }
 
-export interface Bus { kind: "i2c" | "spi"; label: string; node: string; pins: string[]; cs?: string; enabled: boolean }
+export interface Bus { kind: "i2c" | "spi" | "uart"; label: string; node: string; pins: string[]; cs?: string; enabled: boolean }
 
-const CONNECTOR = (kind: string) => new RegExp(`^(?:arduino|zephyr|feather|xiao|pico|mikrobus|arduino_nano|arduino_mkr|grove|qwiic|stemma|pmod|m5stack_mbus|nordic_expansion|boosterpack|uext|ext\\d?)(?:_\\d+)?_${kind}\\d*$`);
+const CONNECTOR = (kind: string) => new RegExp(`^(?:arduino|zephyr|feather|xiao|pico|mikrobus|arduino_nano|arduino_mkr|grove|qwiic|stemma|pmod|m5stack_mbus|nordic_expansion|boosterpack|uext|ext|pro_micro|raspberrypi|sparkfun)\\d*(?:_\\d+)?_${kind === "uart" ? "(?:serial|uart)" : kind}\\d*$`);
 /** SDA GPIO21, from however the maker writes a pin and its signal: I2C0_SDA_GPIO21, i2c1_sda_pb9, NRF_PSEL(TWIM_SDA, 0, 26). */
 export function pinSaid(token: string): string {
   const nrf = /NRF_PSEL\w*\((\w+),\s*(\d+),\s*(\d+)\)/.exec(token);
@@ -287,7 +292,19 @@ export function pinSaid(token: string): string {
   return pin ? `${signal ? `${signal} ` : sercom ? `PAD${sercom[1]} ` : ""}${pin}` : token;
 }
 
-/** The I2C and SPI buses a board's own file turns on or gives its connectors, with their pins: a connector's first. */
+/** A pin as devicetree writes it (<&gpiob 6 GPIO_ACTIVE_LOW>), as the board's legend does: PB6, P1.12, D10. */
+export function pinWritten(cell: string, dts = ""): string {
+  return cell.replace(/<\s*&(\w+)\s+(\w+)\s*(?:\([^)]*\)|[^>]*)?>/g, (_, port: string, pin: string) => {
+    if (port === "arduino_header" && /^\d+$/.test(pin)) return Number(pin) < 6 ? `A${pin} of the Arduino header` : `D${Number(pin) - 6} of the Arduino header`;
+    const letter = /^gpio([a-k])$/.exec(port)?.[1];
+    if (letter && /^\d+$/.test(pin)) return `P${/\bnxp\b|kinetis/i.test(dts) ? "T" : ""}${letter.toUpperCase()}${pin}`;
+    const bank = /^gpio(\d+)$/.exec(port)?.[1];
+    if (bank && /^\d+$/.test(pin)) return /<nordic\//.test(dts) ? `P${bank}.${pin.padStart(2, "0")}` : /<raspberrypi\//.test(dts) ? `GP${pin}` : /<espressif\//.test(dts) ? `GPIO${Number(pin) + 32 * Number(bank)}` : `${port} pin ${pin}`;
+    return `${port} pin ${pin}`;
+  });
+}
+
+/** The I2C, SPI and serial buses a board's own file turns on or gives its connectors, with their pins: a connector's first. The serial port the board prints on is not one of them. */
 export function boardBuses(dts: string): Bus[] {
   const plain = dts.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/.*$/gm, "");
   // The pins of Raspberry Pi's chips are GP4 on every board that has one.
@@ -301,14 +318,16 @@ export function boardBuses(dts: string): Bus[] {
     nodes.set(m[2]!, n);
   }
   const out: Bus[] = [];
+  const printsOn = [...plain.matchAll(/zephyr,(?:console|shell-uart)\s*=\s*&(\w+)/g)].map((m) => m[1]!);
   for (const [node, n] of nodes) {
-    for (const kind of ["i2c", "spi"] as const) {
+    for (const kind of ["i2c", "spi", "uart"] as const) {
+      if (kind === "uart" && [node, ...n.names].some((x) => printsOn.includes(x))) continue;
       const names = n.names.filter((x) => CONNECTOR(kind).test(x)).sort((a, b) => rank(a) - rank(b));
       const enabled = /\bstatus\s*=\s*"okay"/.test(n.text);
       // A bus the board gives pins but leaves off (ESP32-S3 DevKitC's i2c0) is as good as one that is on: it is turned on.
       // One for a flash chip (qspi, flexspi, xspi) is not a bus for a part of one's own.
       const called = `${node} ${/compatible\s*=\s*"([^"]+)"/.exec(n.text)?.[1]?.replace(/^[^,]*,/, "") ?? ""}`;
-      const is = names.length > 0 || ((enabled || /\bpinctrl-0\b/.test(n.text)) && (kind === "i2c" ? /i2c|iic|twi(?!st)/i : /(?<![qxoem]|octo|flex|quad|hyper|fl)spi/i).test(called) && !/slave|target|peripheral|cdc|usb/i.test(called));
+      const is = names.length > 0 || ((enabled || /\bpinctrl-0\b/.test(n.text)) && (kind === "i2c" ? /i2c|iic|twi(?!st)/i : kind === "uart" ? /uart|usart|serial/i : /(?<![qxoem]|octo|flex|quad|hyper|fl)spi/i).test(called) && !/slave|target|peripheral|cdc|usb/i.test(called));
       if (!is) continue;
       const controls = [...(/pinctrl-0\s*=\s*([^;]*);/.exec(n.text)?.[1] ?? "").matchAll(/&(\w+)/g)].map((m) => m[1]!);
       const pins = controls.flatMap((c) => {
@@ -325,7 +344,32 @@ export function boardBuses(dts: string): Bus[] {
   return out.sort((a, b) => Number(b.enabled || b.label !== b.node) - Number(a.enabled || a.label !== a.node) || Number(b.label !== b.node) - Number(a.label !== a.node) || rank(a.label) - rank(b.label) || (a.node < b.node ? -1 : 1));
 }
 /** A general connector before one of a kind few people have; Arduino's before the others. */
-const rank = (label: string) => { const i = ["arduino_i2c", "arduino_spi", "zephyr_i2c", "feather", "xiao", "pico", "arduino_nano", "mikrobus"].findIndex((x) => label.startsWith(x)); return i < 0 ? 9 : i; };
+const rank = (label: string) => { const i = ["arduino_i2c", "arduino_spi", "arduino_serial", "zephyr_i2c", "feather", "xiao", "pico", "arduino_nano", "mikrobus"].findIndex((x) => label.startsWith(x)); return i < 0 ? 9 : i; };
+
+/**
+ * I2C addresses parts answer to with their address pins left as most modules leave them: for a part whose node no
+ * board of the tree has, and for those where the tree's boards set another.
+ */
+const ADDRESS: [RegExp, string][] = [
+  [/^ti,tmp11x$/, "0x48"], [/^ti,ina2(?:19|26)$/, "0x40"], [/^adi,adxl345$/, "0x53"], [/^ams,tsl2561$/, "0x39"], [/^nxp,pcf857x$/, "0x20"],
+  [/^ti,(?:ads1(?:01[345]|11[345])|tmp112)$/, "0x48"], [/^ti,(?:hdc202[12]|tmp007)$/, "0x40"], [/^ti,(?:hdc302x|opt3004)$/, "0x44"], [/^ti,(?:lp5009|lp5012)$/, "0x14"], [/^ti,(?:lp5018|lp5024)$/, "0x28"], [/^ti,lp5036$/, "0x30"],
+  [/^solomon,ssd13(?:05|06b?|09|27)$/, "0x3c"], [/^nintendo,nunchuk$/, "0x52"], [/^microchip,mcp230(?:08|09|16|18)$/, "0x20"], [/^(?:nxp,pca(?:9554|6408)|ti,tca9554)$/, "0x20"], [/^nxp,pca9539$/, "0x74"],
+  [/^maxim,ds13(?:07|37)$/, "0x68"], [/^microcrystal,rv-8263-c8$/, "0x51"], [/^ams,(?:as5600)$/, "0x36"], [/^ams,tcs34725$/, "0x29"], [/^aosong,(?:dht20|am2301b)$/, "0x38"], [/^asahi-kasei,(?:ak8975|akm09918c)$/, "0x0c"],
+  [/^bosch,(?:bmi323|bmi08x-gyro)$/, "0x68"], [/^bosch,(?:bma280|bmi08x-accel)$/, "0x18"], [/^honeywell,hmc5883l$/, "0x1e"], [/^honeywell,mpr$/, "0x18"], [/^invensense,(?:mpu9250|icm4\w+)$/, "0x68"], [/^maxim,max30102$/, "0x57"], [/^maxim,max17055$/, "0x36"], [/^maxim,max44009$/, "0x4a"],
+  [/^meas,ms5(?:607|837)\S*$/, "0x76"], [/^plantower,pmsa003i$/, "0x12"], [/^sensirion,scd4[01]$/, "0x62"], [/^sensirion,sht21$/, "0x40"], [/^st,(?:iis2dh|lis2dh12)$/, "0x18"], [/^st,lsm6ds\w+$/, "0x6a"], [/^adi,adt74\w+$/, "0x48"], [/^fujitsu,mb85rcxx$/, "0x50"],
+];
+
+/** An EEPROM's own figures, from its number: 24C256 holds 256 kbit in pages of 64 bytes, 25LC040 holds 4. */
+export function eepromIn(part: string): { size: number; pagesize: number; width: number } | undefined {
+  const m = /(?:^|[^0-9])(24|25|95)(?:c|lc|aa|fc|cw|cs)?(m0[124]|\d{2,4})(?![0-9])/.exec(squash(part));
+  if (!m) return undefined;
+  const n = Number(m[2]!.replace(/^m/, ""));
+  const kbit = m[2]!.startsWith("m") ? n * 1024 : /^(?:0[1248]|16|32|64)0$/.test(m[2]!) ? n / 10 : /^102[456]$/.test(m[2]!) ? 1024 : n;
+  if (!Number.isInteger(Math.log2(kbit)) || kbit > 4096) return undefined;
+  // The smallest page any maker gives that size: a write within it is within every maker's.
+  const page = kbit <= (m[1] === "24" ? 2 : 4) ? 8 : kbit <= 16 ? 16 : kbit <= 64 ? 32 : kbit <= 256 ? 64 : kbit === 512 || (kbit === 1024 && m[1] === "24") ? 128 : 256;
+  return { size: kbit * 128, pagesize: page, width: m[1] === "24" ? (kbit <= 16 ? 8 : 16) : kbit <= 4 ? 8 : kbit <= 512 ? 16 : 24 };
+}
 
 /** The names the simulated board gives its pretend sensors, by the channel each stands for. */
 const PRETEND: [RegExp, string][] = [
@@ -333,38 +377,76 @@ const PRETEND: [RegExp, string][] = [
   [/^ACCEL_/, "accel0"], [/^GYRO_/, "gyro0"], [/^MAGN_/, "magn0"], [/^DIE_TEMP$/, "die_temp0"],
 ];
 
-/** What a driver's own source says: the channels it answers, and the modules outside Zephyr it is built from. */
-export function driverFacts(base: string, b: Binding): { channels: string[]; modules: string[]; setting?: string } {
-  const symbol = b.compatible.replace(/[^A-Za-z0-9]+/g, "_");
-  const groups = [b.group.replace(/-/g, "_"), b.group, ""];
-  let mine: string[] = [];
-  for (const g of groups) {
-    const all = files(path.join(base, "drivers", g), /\.[ch]$/);
-    const hits = all.filter((f) => new RegExp(`\\bDT_DRV_COMPAT\\s+${symbol}\\b|\\b(?:DT_FOREACH_STATUS_OKAY\\w*|DT_INST_FOREACH\\w*|DT_COMPAT_GET_ANY\\w*|DT_HAS_COMPAT\\w*)\\(${symbol}\\b`, "i").test(read(f)));
-    if (!hits.length) { if (g === "") break; continue; }
-    const dirs = [...new Set(hits.map((f) => path.dirname(f)))];
-    // A driver has a folder of its own as a rule; in a folder that many share, only its own files are read.
-    mine = dirs.flatMap((d) => { const beside = all.filter((f) => path.dirname(f) === d); const drivers = new Set(beside.flatMap((f) => [...read(f).matchAll(/DT_DRV_COMPAT\s+(\w+)/g)].map((m) => m[1]!))); return drivers.size <= 3 ? beside : hits.filter((f) => path.dirname(f) === d); });
-    break;
+interface Drivers { /** The files that make a driver for a compatible, by its symbol (bosch_bme280). */ sources: Map<string, string[]>; /** The settings that turn on with a compatible, by its symbol (BOSCH_BME280), and the libraries outside Zephyr each needs. */ settings: Map<string, Setting[]>; }
+interface Setting { name: string; /** How many parts it is for: one for few of them says most. */ parts: number; /** It is on wherever the part is, as a driver's own setting is. */ own: boolean; /** The choice it is one way of. */ choice?: string; modules: string[] }
+const driverIndexes = new Map<string, Drivers>();
+/** Every driver of the tree, by what it is a driver for. Read once for each release. */
+function drivers(base: string): Drivers {
+  const key = `${base} ${zephyrVersion(base)}`;
+  let out = driverIndexes.get(key);
+  if (out) return out;
+  out = { sources: new Map(), settings: new Map() };
+  let choices = 0;
+  const add = <T,>(map: Map<string, T[]>, k: string, v: T) => { const had = map.get(k); if (!had) map.set(k, [v]); else if (!had.includes(v)) had.push(v); };
+  for (const place of ["drivers", "subsys", "modules"]) {
+    for (const f of files(path.join(base, place), /\.[ch]$|^Kconfig/)) {
+      const said = read(f);
+      if (/^Kconfig/.test(path.basename(f))) {
+        let choice = "";
+        for (const block of said.split(/^(?=\s*(?:(?:menu)?config\s|choice\b|endchoice\b|if\s|endif\b))/m)) {
+          if (/^\s*(?:end)?choice\b/.test(block)) { choice = /^\s*choice/.test(block) ? `${f} ${++choices}` : ""; continue; }
+          const name = /^\s*(?:menu)?config\s+(\w+)/.exec(block)?.[1];
+          if (!name) continue;
+          const on = [...new Set([...block.matchAll(/\bDT_HAS_(\w+?)_ENABLED\b/g)].map((m) => m[1]!))];
+          const made = { name, parts: on.length, own: /^\s*(?:default|def_bool)\s+y\b/m.test(block), ...(choice ? { choice } : {}), modules: [...new Set([...block.matchAll(/\bZEPHYR_(\w+?)_MODULE\b/g)].map((x) => x[1]!))] };
+          for (const c of on) add(out.settings, c, made);
+        }
+      } else for (const m of said.matchAll(/\bDT_DRV_COMPAT\s+(\w+)|\b(?:DT_FOREACH_STATUS_OKAY\w*|DT_COMPAT_GET_ANY\w*|DT_HAS_COMPAT\w*)\((\w+)/g)) add(out.sources, (m[1] ?? m[2])!.toLowerCase(), f);
+    }
   }
+  driverIndexes.set(key, out);
+  return out;
+}
+const symbolOf = (compatible: string) => compatible.replace(/[^A-Za-z0-9]+/g, "_");
+
+/** What a driver's own source says: the channels it answers, the setting that turns it on, and the libraries outside Zephyr it is built from. */
+export function driverFacts(base: string, b: Binding): { channels: string[]; modules: string[]; setting?: string } {
+  const { sources, settings } = drivers(base);
+  const hits = sources.get(symbolOf(b.compatible).toLowerCase()) ?? [];
+  // A driver has a folder of its own as a rule; in a folder that many share, only its own files are read.
+  const mine = [...new Set(hits.map((f) => path.dirname(f)))].flatMap((d) => {
+    const beside = list(d).filter((f) => /\.[ch]$/.test(f)).map((f) => path.join(d, f));
+    const others = new Set(beside.flatMap((f) => [...read(f).matchAll(/DT_DRV_COMPAT\s+(\w+)/g)].map((m) => m[1]!)));
+    return others.size <= 3 ? beside : hits.filter((f) => path.dirname(f) === d);
+  });
   // What a sensor hub reads is another part's, wired behind this one: the lines for it are left out.
   const ownLines = (c: string) => c.replace(/^#if.*(?:SENSORHUB|EXT\d_).*$[\s\S]*?^#endif.*$/gm, "");
   const channels = [...new Set(mine.filter((f) => !/shub|sensorhub/.test(path.basename(f))).flatMap((f) => [...ownLines(read(f)).matchAll(/\bSENSOR_CHAN_([A-Z][A-Z0-9_]*)\b/g)].map((m) => m[1]!)))].filter((c) => !/^(?:ALL|COMMON_COUNT|PRIV_START|MAX|COUNT)$/.test(c)).sort();
-  const kconfigs = [...new Set(mine.map((f) => path.dirname(f)))].flatMap((d) => [path.join(d, "Kconfig"), ...list(d).filter((f) => /^Kconfig\./.test(f)).map((f) => path.join(d, f)), path.join(path.dirname(d), "Kconfig")]).filter((f) => existsSync(f));
-  let setting: string | undefined;
-  const modules = new Set<string>();
-  for (const k of kconfigs) {
-    for (const block of read(k).split(/^(?=\s*(?:menu)?config\s)/m)) {
-      if (!new RegExp(`\\bDT_HAS_${symbol}_ENABLED\\b`, "i").test(block)) continue;
-      setting ??= /config\s+(\w+)/.exec(block)?.[1];
-      for (const m of block.matchAll(/\bZEPHYR_(\w+?)_MODULE\b/g)) modules.add(m[1]!);
-    }
-    if (setting) break;
-  }
-  return { channels, modules: [...modules], ...(setting ? { setting } : {}) };
+  const on = [...(settings.get(symbolOf(b.compatible).toUpperCase()) ?? [])].sort((x, y) => Number(y.own) - Number(x.own) || x.parts - y.parts);
+  // Of the ways one choice gives, one without a library outside Zephyr is enough.
+  const needed = on.filter((x) => x.modules.length && !(x.choice && on.some((y) => y.choice === x.choice && !y.modules.length)));
+  return { channels, modules: [...new Set(needed.flatMap((x) => x.modules))], ...(on[0] ? { setting: on[0].name } : {}) };
 }
 
-const GROUP_USE: Record<string, { conf: string; name?: string; how: string }> = {
+/**
+ * The names a node of a part must carry, the most telling first. Some parts are only a name on another's driver
+ * (st,lis3dh, on st,lis2dh's): a node that says its own name alone gets no driver, and the build fails at the link.
+ */
+function namesFor(base: string, d: Binding, nodes: Example[]): { names: string[]; by?: Binding } {
+  const { settings, sources } = drivers(base);
+  const served = (c: string) => settings.has(symbolOf(c).toUpperCase()) || sources.has(symbolOf(c).toLowerCase());
+  const has = (c: string) => settings.has(symbolOf(c).toUpperCase());
+  if (has(d.compatible)) return { names: [d.compatible], by: d };
+  for (const n of nodes) {
+    const names = [...(/compatible\s*=\s*([^;{}=]*)/.exec(n.text)?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
+    const by = names.find((c) => c !== d.compatible && has(c));
+    if (names.includes(d.compatible) && by) return { names, by: bindings(base).find((b) => b.compatible === by) ?? d };
+  }
+  return { names: [d.compatible], ...(served(d.compatible) ? { by: d } : {}) };
+}
+
+interface Use { /** What it is, where its folder's name does not say. */ kind?: string; conf: string; /** Settings it is of no use without. */ also?: string[]; name?: string; how: string; sample?: string }
+const GROUP_USE: Record<string, Use> = {
   sensor: { conf: "SENSOR", how: "read with sensor_sample_fetch and sensor_channel_get" },
   display: { conf: "DISPLAY", name: "chosen", how: "drawn on with display_write, or with LVGL (CONFIG_LVGL=y)" },
   auxdisplay: { conf: "AUXDISPLAY", name: "auxdisplay-0", how: "written to with auxdisplay_write" },
@@ -384,14 +466,18 @@ const GROUP_USE: Record<string, { conf: string; name?: string; how: string }> = 
   pwm: { conf: "PWM", how: "its outputs are used as any PWM (pwms = <&name channel period flags>)" },
   can: { conf: "CAN", name: "chosen", how: "used with can_send and can_add_rx_filter" },
   wifi: { conf: "WIFI", how: "used through Zephyr's network stack" },
-  ethernet: { conf: "NETWORKING", how: "used through Zephyr's network stack (CONFIG_NET_L2_ETHERNET=y)" },
+  ethernet: { conf: "NETWORKING", also: ["NET_L2_ETHERNET", "NET_IPV4", "NET_DHCPV4"], how: "used through Zephyr's network stack: sockets (CONFIG_NET_SOCKETS=y) once net_dhcpv4_start has an address", sample: "samples/net/dhcpv4_client" },
   w1: { conf: "W1", how: "the 1-Wire bus other parts sit on" },
   regulator: { conf: "REGULATOR", how: "set with regulator_enable and regulator_set_voltage" },
-  sdhc: { conf: "DISK_ACCESS", how: "a disk: with CONFIG_FILE_SYSTEM=y and CONFIG_FAT_FILESYSTEM_ELM=y its files are used through fs_open, fs_read and fs_write" },
-  mtd: { conf: "FLASH", how: "read and written with the flash API, or kept settings on with NVS (an EEPROM: CONFIG_EEPROM=y and eeprom_read, eeprom_write)" },
+  sdhc: { kind: "disk", conf: "DISK_ACCESS", also: ["FILE_SYSTEM", "FAT_FILESYSTEM_ELM"], how: "fs_mount (FS_FATFS, \"/SD:\"), then fs_open, fs_read and fs_write", sample: "samples/subsys/fs/fs_sample" },
+  mtd: { kind: "flash memory", conf: "FLASH", how: "read and written with flash_read, flash_erase and flash_write", sample: "samples/drivers/spi_flash" },
   audio: { conf: "AUDIO", how: "used with the audio codec or microphone API" },
   haptic: { conf: "HAPTICS", how: "started with haptics_start_output" },
 };
+const EEPROM: Use = { kind: "eeprom", conf: "EEPROM", name: "eeprom-0", how: "read and written with eeprom_read and eeprom_write", sample: "samples/drivers/eeprom" };
+/** A flash chip that tells its own size and commands: nothing about it has to be written down. */
+const TELLS_ITSELF = "SPI_NOR_SFDP_RUNTIME";
+const useOf = (b: Binding): Use | undefined => (/^(?:atmel,at2[45]\w*|fujitsu,mb85\w+)$/.test(b.compatible) ? EEPROM : GROUP_USE[b.group]);
 const CHOSEN: Record<string, string> = { display: "zephyr,display", can: "zephyr,canbus" };
 
 export interface OnBoard { label: string; binding: Binding; /** For a node with no label of its own: its bus and its name, by which an overlay gives it one. */ under?: string; node?: string }
@@ -425,6 +511,7 @@ function propertiesIn(node: string): { name: string; value: string }[] {
 /** What the person or the part must give a node: not what every node has. */
 const demanded = (props: Property[] | undefined) => (props ?? []).filter((p) => p.required && !/^(?:reg|compatible|status|#(?:address|size)-cells)$/.test(p.name));
 
+const EEPROM_FIGURES: Record<string, "size" | "pagesize" | "width"> = { size: "size", pagesize: "pagesize", "address-width": "width" };
 const LAYOUT = new Set(["display", "led_strip", "auxdisplay"]);
 const isPin = (name: string) => /(?:^|-)gpios?$/.test(name);
 
@@ -432,11 +519,13 @@ const isPin = (name: string) => /(?:^|-)gpios?$/.test(name);
  * A node for the part, with what its description demands on this bus: the values of a real module of it where the tree
  * has one, and the person's own pins left for them to name.
  */
-function nodeOf(b: Binding, kind: string, nodes: Example[], label: string, controller: string, header: boolean): { lines: string[]; pins: string[]; model?: Example } {
+function nodeOf(b: Binding, kind: string, nodes: Example[], label: string, controller: string, header: boolean, asked: string[]): { lines: string[]; pins: string[]; model?: Example } {
   const parentIs = (n: Example) => (kind === "mipi-dbi" ? /mipi_?dbi/i.test(n.parent) : kind ? new RegExp(kind, "i").test(n.parent) || !/i2c|spi|i3c/i.test(n.parent) : true);
   const named = squash(b.compatible.replace(/^[^,]*,/, "")).slice(0, 7);
   const size = (n: Example) => (n.text.match(/\b(?:height|width)\s*=\s*<(\d+)>/g) ?? []).reduce((x, m) => x * Number(/\d+/.exec(m)![0]), 1);
-  const real = nodes.filter((n) => !/^tests/.test(n.file) && parentIs(n)).sort((x, y) => Number(squash(y.file.split("/")[2] ?? "").includes(named)) - Number(squash(x.file.split("/")[2] ?? "").includes(named)) || size(y) - size(x));
+  const own = nodes.filter((n) => !/^tests/.test(n.file) && parentIs(n));
+  const usual = (n: Example) => own.filter((x) => size(x) === size(n)).length;
+  const real = [...own].sort((x, y) => Number(/yaml$/.test(x.file)) - Number(/yaml$/.test(y.file)) || Number(squash(y.file.split("/")[2] ?? "").includes(named)) - Number(squash(x.file.split("/")[2] ?? "").includes(named)) || usual(y) - usual(x) || size(y) - size(x));
   const tests = nodes.filter((n) => /^tests/.test(n.file));
   const model = real[0];
   const needs = demanded(b.on[kind] ?? b.on[""] ?? Object.values(b.on)[0]);
@@ -445,28 +534,33 @@ function nodeOf(b: Binding, kind: string, nodes: Example[], label: string, contr
   const pins: string[] = [];
   const lines: string[] = [];
   const put = (name: string, value: string | undefined, note = "") => lines.push(`${name}${value ? ` = ${value}` : ""};${note ? ` /* ${note} */` : ""}`);
-  const pinOf = (name: string, was: string | undefined) => {
+  const short = (t: string) => { const one = t.replace(/\s+/g, " ").replace(/\*\//g, "").trim().split(/(?<=\w{3})\.\s/)[0]!.replace(/\.$/, ""); return one.length <= 110 ? one : `${one.slice(0, one.lastIndexOf(" ", 107))} …`; };
+  const pinOf = (name: string, was: string | undefined, about: string) => {
     // A shield's own pin stands where the board has that connector; a pin of the person's own wiring is theirs to name.
     if (was && header && /&arduino_header\b/.test(was)) { put(name, was, "the pin of Zephyr's own shield for it: change it to the one wired"); return; }
     const count = Math.max(1, (was?.match(/<\s*&/g) ?? []).length);
     const flags = /\(?((?:GPIO_\w+(?:\s*\|\s*)?)+)\)?/.exec(was ?? "")?.[1]?.trim() ?? "GPIO_ACTIVE_HIGH";
     pins.push(name);
-    put(name, Array.from({ length: count }, () => `<&${controller} PIN ${flags.includes("|") ? `(${flags})` : flags}>`).join(", "), "the pin it is wired to");
+    put(name, Array.from({ length: count }, () => `<&${controller} PIN ${flags.includes("|") ? `(${flags})` : flags}>`).join(", "), short(about) || "the pin it is wired to");
   };
   const done = new Set<string>();
   for (const p of needs) {
     done.add(p.name);
-    if (isPin(p.name)) { pinOf(p.name, has.get(p.name) ?? test.get(p.name)); continue; }
+    if (isPin(p.name)) { pinOf(p.name, has.get(p.name) ?? test.get(p.name), p.about); continue; }
+    const eeprom = EEPROM_FIGURES[p.name] && eepromIn(asked.join(" "));
+    if (eeprom) { put(p.name, `<${eeprom[EEPROM_FIGURES[p.name]!]}>`); continue; }
     if (has.has(p.name)) { put(p.name, has.get(p.name)); continue; }
-    if (test.has(p.name) && !/&/.test(test.get(p.name)!)) { put(p.name, test.get(p.name), "from a test of the driver: check it against the part"); continue; }
+    if (test.has(p.name) && !/&/.test(test.get(p.name)!)) { put(p.name, test.get(p.name), p.name.startsWith("#") ? "" : "from a test of the driver: check it against the part"); continue; }
     put(p.name, p.type === "boolean" ? undefined : "<…>", p.about.slice(0, 90) || "the part needs it");
   }
+  // A driver for several parts can have a property that says which it is (dht22, where the default is the DHT11).
+  for (const p of b.on[kind] ?? b.on[""] ?? Object.values(b.on)[0] ?? []) if (p.type === "boolean" && !done.has(p.name) && asked.includes(squash(p.name))) { done.add(p.name); put(p.name, undefined); }
   // How a display or a strip is laid out is not demanded by its description, and nothing is seen without it.
   if (LAYOUT.has(b.group)) for (const [name, value] of has) if (!done.has(name) && !isPin(name) && !/&/.test(value) && !/^(?:compatible|reg|status|label|pinctrl.*|#.*|interrupt.*|duplex)$/.test(name)) put(name, value);
   // A node inside it that is a device of its own (the disk of an SD card slot) goes with it.
   for (const m of (model?.text.slice(model.text.indexOf("{") + 1) ?? "").matchAll(/([\w-]+(?::\s*[\w-]+)?(?:@\w+)?)\s*\{([^{}]*)\}/g)) {
     const compatible = /compatible\s*=\s*"([^"]+)"/.exec(m[2]!)?.[1];
-    if (compatible && !/partition/.test(compatible) && !/&/.test(m[2]!)) lines.push(`${m[1]} {`, ...m[2]!.split(";").map((x) => x.trim().replace(/\s+/g, " ")).filter(Boolean).map((x) => `${x};`), "};");
+    if (compatible && !/partition/.test(compatible) && !/&|^\s*reg\s*=/m.test(m[2]!)) lines.push(`${m[1]} {`, ...m[2]!.split(";").map((x) => x.trim().replace(/\s+/g, " ")).filter(Boolean).map((x) => `${x};`), "};");
   }
   return { lines, pins, ...(model ? { model } : {}) };
 }
@@ -492,6 +586,13 @@ function forChip(base: string, first: Binding, near: Binding[], dts: string | un
   return best.n ? best.b : ways.find((b) => b.buses.includes("spi")) ?? first;
 }
 
+/** What a part's description says of how it is wired, where that is not plain from its bus (an HX711 on SPI's two data lines). */
+function wiringSaid(b: Binding): string {
+  const said = b.whole.replace(/\/\*|\*\//g, "\n").split(/\n\s*\n|\n(?=\s*[-*]\s)|(?<=\.)\s+(?=[A-Z])|;\s*\n|\{\s*\n|\n(?=\s*GPIO\d)/).map((x) => x.replace(/\s+/g, " ").trim());
+  const kept = said.filter((x) => x.length < 260 && !/[{}=;<>]/.test(x) && /\bconnect(?:s|ed)? to\b|\bwired to\b|\bpull-?ups?\b|\bresistors?\b|\bnot used\b|\blevel shift/i.test(x));
+  return kept.slice(0, 3).map((x) => x.replace(/[.;,]$/, "")).join("; ").slice(0, 420);
+}
+
 /** What the agent is told: the driver, the overlay for the board, the wiring, the settings; or that Zephyr has none, and what comes near. */
 export function driverText(base: string, part: string, asked?: string): string {
   const version = zephyrVersion(base) ?? "";
@@ -513,19 +614,24 @@ export function driverText(base: string, part: string, asked?: string): string {
     if (near.length > 6 || (near.length && !/\d/.test(part))) return `Parts Zephyr ${version} has drivers for that match "${part}": ${near.map((b) => b.compatible).join(", ")}. Ask the person which part they have, then call part_driver with its name.`;
     return `Zephyr ${version} has no driver for "${part}" by that name.${near.length ? ` Near names it has: ${near.map(line).join("; ")}. One of these serves only if the person's part really is that one, or its data sheet says it answers the same registers.` : ""} Check the part number with the person. A part with no driver is used over its bus directly (i2c_write_read_dt, spi_transceive_dt), from its data sheet: tell the person that is what it takes, and that the simulated run does not model it.`;
   }
-  const use = GROUP_USE[d.group];
-  const facts = driverFacts(base, d);
+  const nodes = examples(base, d.compatible);
+  const { names: compatibles, by } = namesFor(base, d, nodes);
+  const use = useOf(d);
+  const facts = driverFacts(base, by ?? d);
+  // Described, and no driver answers for it: a node of it would be a device that is never there.
+  if (!by) return `Zephyr ${version} describes ${line(d)}, but has no driver of its own that answers for it.${near.length ? ` Near names: ${near.slice(0, 6).map(line).join("; ")}.` : ""} Check the part number with the person; a part with no driver is used over its bus directly, from its data sheet, and the simulated run does not model it.`;
   const own = here.find((h) => h.binding.compatible === d.compatible);
   const buses = dts ? boardBuses(dts) : [];
   const can = (k: string) => d.buses.includes(k);
   // I2C first, as it takes no pin of its own; then SPI, and a display that hangs on SPI through Zephyr's mipi-dbi.
-  const wanted = [...(can("i2c") ? ["i2c"] : []), ...(can("spi") ? ["spi"] : []), ...(can("mipi-dbi") ? ["mipi-dbi"] : [])];
-  const kind = wanted.find((k) => buses.some((b) => b.kind === (k === "i2c" ? "i2c" : "spi"))) ?? wanted[0] ?? "";
-  const wire = kind === "i2c" ? "i2c" : kind ? "spi" : undefined;
+  const wanted = [...(can("i2c") ? ["i2c"] : []), ...(can("spi") ? ["spi"] : []), ...(can("mipi-dbi") ? ["mipi-dbi"] : []), ...(can("uart") ? ["uart"] : [])];
+  const over = (k: string) => (k === "mipi-dbi" ? "spi" : k);
+  const kind = wanted.find((k) => buses.some((b) => b.kind === over(k))) ?? wanted[0] ?? (can("w1") ? "w1" : "");
+  const wire = kind && kind !== "w1" ? over(kind) as "i2c" | "spi" | "uart" : undefined;
   const bus = wire ? buses.find((b) => b.kind === wire) : undefined;
   const out: string[] = [];
   const kinds = d.buses.map((b) => (b === "w1" ? "1-Wire" : b === "mipi-dbi" ? "SPI" : b.toUpperCase()));
-  out.push(`DRIVER for ${part}: ${line(d)}, in Zephyr ${version}${kinds.length ? `, on ${[...new Set(kinds)].join(" or ")}` : ""}.${use ? ` Its kind is ${d.group}: ${use.how}.` : ""}${near.length ? ` Other parts of nearly that name: ${near.slice(0, 4).map((b) => b.compatible).join(", ")}.` : ""}`);
+  out.push(`DRIVER for ${part}: ${line(d)}, in Zephyr ${version}${kinds.length ? `, on ${[...new Set(kinds)].join(" or ")}` : ""}.${use ? ` Its kind is ${use.kind ?? d.group.replace(/_/g, " ")}: ${use.how}.` : ""}${near.length ? ` Other parts of nearly that name: ${near.slice(0, 4).map((b) => b.compatible).join(", ")}.` : ""}`);
   if (d.group === "sensor" && facts.channels.length) out.push(`Channels its driver answers: ${facts.channels.slice(0, 20).map((c) => c.toLowerCase()).join(", ")}${facts.channels.length > 20 ? ", …" : ""}.`);
   if (asked && !dts) out.push(`BOARD: ${settled?.problem ?? `Zephyr has no board named ${asked}`}. The overlay below is not written for it.`);
 
@@ -544,25 +650,29 @@ export function driverText(base: string, part: string, asked?: string): string {
 
   let pins: string[] = [];
   let model: Example | undefined;
-  const nodes = own ? [] : examples(base, d.compatible);
   if (own) {
     out.push(`It is on ${board} already (node ${own.node ?? own.label} of its own file): nothing to wire.`);
     const label = own.under ? [`&${own.under} {`, `${own.label}: ${own.node} {`, "};", "};"] : [];
     if (root.length || label.length) out.push(`OVERLAY ${overlayFile(board!)}, for the names the code uses:\n${laidOut([...label, ...(root.length ? ["/ {", ...root, "};"] : [])].join("\n"))}`);
   } else {
     const controller = /&(gpio\w*|port[a-z]|pio\w)\s+\d/.exec(dts ?? "")?.[1] ?? "gpio0";
-    const made = nodeOf(d, kind, nodes, label, controller, /\barduino_header:/.test(dts ?? ""));
+    const alsoCalled = squash(part.replace(/\b(?:sensor|module|breakout|board)s?\b/gi, " "));
+    const made = nodeOf(d, kind, nodes, label, controller, /\barduino_header:/.test(dts ?? ""), [alsoCalled, ...KNOWN_AS.filter(([re]) => re.test(alsoCalled)).map(([, to]) => to)]);
     pins = made.pins; model = made.model ?? nodes[0];
-    const addresses = [...new Set(nodes.filter((n) => !/^tests/.test(n.file) && /i2c/i.test(n.parent)).map((n) => n.reg ?? "").filter((r) => /^0x[0-9a-f]+$/i.test(r)))];
+    // The address most boards have it at first: one board can carry several, each set to its own.
+    const carried = nodes.filter((n) => !/^tests/.test(n.file) && /i2c/i.test(n.parent)).map((n) => (n.reg ?? "").toLowerCase()).filter((r) => /^0x[0-9a-f]+$/.test(r));
+    const usual = ADDRESS.find(([re]) => re.test(d.compatible))?.[1];
+    const addresses = [...new Set([...(usual && carried.length ? [usual] : []), ...carried])].sort((x, y) => Number(y === usual) - Number(x === usual) || carried.filter((r) => r === y).length - carried.filter((r) => r === x).length);
     // A driver's description may give the part's address where no board of the tree carries it.
-    const told = /(?:address|reg\s*=\s*<)[^\n]{0,40}?(0x[1-7][0-9a-f])\b/i.exec(d.said)?.[1];
-    const reg = kind === "i2c" ? addresses[0] ?? told : kind ? "0" : undefined;
-    if (model?.reg && kind === "i2c" && addresses.includes(model.reg)) { addresses.splice(addresses.indexOf(model.reg), 1); addresses.unshift(model.reg); }
+    const told = /(?:address|reg\s*=\s*<)[^\n]{0,40}?(0x[1-7][0-9a-f])\b/i.exec(d.said)?.[1] ?? usual;
+    const others = addresses.length > 1 ? `or ${addresses.slice(1, 4).join(", ")}, as the module is set` : addresses.length ? "" : told ? "its usual address: a module can be set to another" : "the part's I2C address, from its data sheet";
+    const addressed = kind === "i2c" || wire === "spi";
+    const reg = kind === "i2c" ? addresses[0] ?? told : addressed ? "0" : undefined;
     const at = kind === "i2c" ? addresses[0] ?? told : reg;
     const node = [
-      `${label}: ${label}${kind ? `@${(at ?? "0xADDRESS").replace(/^0x/, "")}` : ""} {`,
-      `compatible = "${d.compatible}";`,
-      ...(kind ? [`reg = <${at ?? "0xADDRESS"}>;${kind !== "i2c" ? "" : !at ? " /* the part's I2C address, from its data sheet */" : addresses.length > 1 ? ` /* or ${addresses.slice(1, 4).join(", ")}, as the module is set */` : ""}`] : []),
+      `${label}: ${label}${addressed ? `@${(at ?? "0xADDRESS").replace(/^0x/, "")}` : ""} {`,
+      `compatible = ${compatibles.map((c) => `"${c}"`).join(", ")};`,
+      ...(addressed ? [`reg = <${at ?? "0xADDRESS"}>;${kind === "i2c" && others ? ` /* ${others} */` : ""}`] : []),
       ...made.lines,
       ...inside.flatMap((b) => [`${label}_${b.group.replace(/-/g, "_")}: ${label}_${b.group.replace(/-/g, "_")} {`, `compatible = "${b.compatible}";`, "};"]),
       "};",
@@ -572,6 +682,7 @@ export function driverText(base: string, part: string, asked?: string): string {
     const on = [
       ...(bus?.enabled ? [] : ['status = "okay";']),
       ...(cs ? [`cs-gpios = <&${controller} PIN GPIO_ACTIVE_LOW>; /* the pin its chip select is wired to */`] : []),
+      ...(d.group === "gnss" ? ["current-speed = <9600>; /* what most GPS modules speak: see its data sheet */"] : []),
     ];
     const busName = bus?.label ?? `${wire}0`;
     const blocks: string[] = [];
@@ -579,23 +690,31 @@ export function driverText(base: string, part: string, asked?: string): string {
       pins.push("dc-gpios", "reset-gpios");
       if (on.length) blocks.push(`&${busName} {`, ...on, "};");
       blocks.push("/ {", "mipi_dbi {", 'compatible = "zephyr,mipi-dbi-spi";', `spi-dev = <&${busName}>;`, `dc-gpios = <&${controller} PIN GPIO_ACTIVE_HIGH>; /* the pin its DC (data/command, RS) is wired to */`, `reset-gpios = <&${controller} PIN GPIO_ACTIVE_LOW>; /* the pin its RST is wired to; leave the line out where it has none */`, "write-only;", "#address-cells = <1>;", "#size-cells = <0>;", ...node, "};", ...root, "};");
+    } else if (kind === "w1") {
+      // A 1-Wire part hangs on a bus of its own, which any pin of the chip can be.
+      pins.push("gpios");
+      blocks.push("/ {", "w1_bus: w1 {", 'compatible = "zephyr,w1-gpio";', `gpios = <&${controller} PIN (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN | GPIO_PULL_UP)>; /* the pin its data line is wired to, with a 4.7 kOhm resistor from there to its supply */`, ...node, "};", ...root, "};");
     } else if (kind) blocks.push(`&${busName} {`, ...on, ...node, "};", ...(root.length ? ["/ {", ...root, "};"] : []));
     else blocks.push("/ {", ...node, ...root, "};");
     const text = blocks.join("\n");
     const heads = [/\bGPIO_\w+/.test(text) ? "zephyr/dt-bindings/gpio/gpio.h" : "", /\bMIPI_DBI_/.test(text) ? "zephyr/dt-bindings/mipi_dbi/mipi_dbi.h" : "", /\bPANEL_PIXEL/.test(text) ? "zephyr/dt-bindings/display/panel.h" : "", /\bLED_COLOR_ID/.test(text) ? "zephyr/dt-bindings/led/led.h" : "", /\bDT_FREQ_/.test(text) ? "freq.h" : "", /\bDT_SIZE_/.test(text) ? "mem.h" : ""].filter(Boolean);
-    if (bus) out.push(`On ${board}: the ${wire!.toUpperCase()} bus ${bus.label}${bus.label === bus.node ? "" : ` (${bus.node})`}${bus.pins.length ? `, pins ${bus.pins.join(", ")}` : ""}${bus.cs && wire === "spi" ? `, chip select ${bus.cs}` : ""}. Tell the person to wire the part to these pins, with its supply as its data sheet says and ground. If theirs is wired elsewhere, change the bus.`);
-    else if (dts && wire) out.push(`${board}: its own file gives no ${wire.toUpperCase()} bus pins. The overlay must also give one its pins (pinctrl-0 and pinctrl-names, as another board with this chip does: see ${path.relative(base, target!.dir)}); ask the person which pins they use.`);
+    if (bus) out.push(`On ${board}: the ${wire!.toUpperCase()} bus ${bus.label}${bus.label === bus.node ? "" : ` (${bus.node})`}${bus.pins.length ? `, pins ${bus.pins.join(", ")}` : ""}${bus.cs && wire === "spi" ? `, chip select ${pinWritten(bus.cs, dts)}` : ""}. Tell the person to wire the part to these pins${wire === "uart" ? " (its TX to the board's RX, its RX to the board's TX)" : ""}, with its supply as its data sheet says and ground. If theirs is wired elsewhere, change the bus.`);
+    else if (dts && wire) out.push(`${board}: its own file gives no ${wire === "uart" ? "serial port beside the one it prints on" : `${wire.toUpperCase()} bus`} its pins. The overlay must also give one its pins (pinctrl-0 and pinctrl-names, as another board with this chip does: see ${path.relative(base, target!.dir)}); ask the person which pins they use.`);
     out.push(`OVERLAY ${board ? overlayFile(board) : "boards/<board>.overlay"}:\n${heads.map((h) => `#include <${h}>\n`).join("")}${laidOut(text)}`);
+    if (d.group === "display" && model) out.push(`Its width, height and offsets are those of ${model.file}: set them to the person's own module.`);
+    const wiring = wiringSaid(d);
+    if (wiring) out.push(`Its description on wiring: ${wiring}.`);
     if (pins.length) out.push(`PIN stands for a pin the person must name (${[...new Set(pins)].join(", ")}), and &${controller} for the port it is on: ask them, never pick one.`);
   }
-  const conf = [...new Set([use ? `CONFIG_${use.conf}=y` : "", ...inside.map((b) => (GROUP_USE[b.group] ? `CONFIG_${GROUP_USE[b.group]!.conf}=y` : "")), d.group === "mfd" ? "CONFIG_MFD=y" : "", wire ? `CONFIG_${wire.toUpperCase()}=y` : "", pins.length ? "CONFIG_GPIO=y" : "", can("w1") ? "CONFIG_W1=y" : "", can("uart") ? "CONFIG_SERIAL=y" : ""].filter(Boolean))];
+  const written = out.find((x) => x.startsWith("OVERLAY")) ?? "";
+  const conf = [...new Set([use ? `CONFIG_${use.conf}=y` : "", ...(use?.also ?? []).map((x) => `CONFIG_${x}=y`), d.compatible === "jedec,spi-nor" && !own ? `CONFIG_${TELLS_ITSELF}=y` : "", ...inside.map((b) => (useOf(b) ? `CONFIG_${useOf(b)!.conf}=y` : "")), d.group === "mfd" ? "CONFIG_MFD=y" : "", wire ? (wire === "uart" ? "CONFIG_SERIAL=y" : `CONFIG_${wire.toUpperCase()}=y`) : "", pins.length ? "CONFIG_GPIO=y" : "", kind === "w1" ? "CONFIG_W1=y" : ""].filter(Boolean))];
   out.push(`prj.conf: ${conf.join(", ") || "the option of its kind"}.${facts.setting ? ` Its driver (CONFIG_${facts.setting}) turns on by itself with the node.` : ""}${facts.modules.length ? ` It is built from a library outside Zephyr (${facts.modules.map((m) => m.toLowerCase()).join(", ")}), which Deployable fetches when a build needs it.` : ""}`);
   if (names.some((n) => PRETEND.some(([, x]) => x === n.alias))) out.push(`The aliases are the names the simulated board gives its pretend sensors, so the same code (DEVICE_DT_GET(DT_ALIAS(${names[0]!.alias}))) runs simulated and on the board.`);
   else if (!["gpio", "pwm", "led"].includes(d.group)) out.push("The simulated board has no such part: code that uses it does not run there. Keep that code in a file of its own, built only where the devicetree has the part, so that the rest is still checked.");
-  const optional = [...new Set(Object.values(d.on).flat().filter((p) => !p.required && !/^(?:reg|ranges|status|compatible|label|interrupts?|interrupt|friendly-name|zephyr,|supply-|vin-|wakeup|power-domain|pinctrl|clock|dma|io-channel|mbox|hwlock|memory-region|#|duplex|frame-format|spi-|easydma)/.test(p.name)).map((p) => p.name))];
+  const optional = [...new Set(Object.values(d.on).flat().filter((p) => !p.required && !/^(?:reg|ranges|status|compatible|label|interrupts?|interrupt|friendly-name|zephyr,|supply-|vin-|wakeup|power-domain|pinctrl|clock|dma|io-channel|mbox|hwlock|memory-region|#|duplex|frame-format|spi-|easydma)/.test(p.name)).map((p) => p.name).filter((n) => !new RegExp(`^\\s*${n.replace(/[.+]/g, "\\$&")}(?: =|;)`, "m").test(written)))];
   if (optional.length) out.push(`It can also be given: ${optional.slice(0, 14).join(", ")}${optional.length > 14 ? ", …" : ""}.`);
   const kindOf = d.group === "sensor" ? "sensor" : `drivers/${d.group}`;
-  const sample = [`samples/${kindOf}/${squash(part)}`, ...nodes.filter((n) => n.file.startsWith("samples")).map((n) => n.file.replace(/\/(?:boards\/)?[^/]*$/, "")), `samples/drivers/${d.group}`].find((x) => existsSync(path.join(base, x, "src")));
+  const sample = [`samples/${kindOf}/${squash(part)}`, ...(use?.sample ? [use.sample] : []), ...nodes.filter((n) => n.file.startsWith("samples")).map((n) => n.file.replace(/\/(?:boards\/)?[^/]*$/, "")), `samples/drivers/${d.group}`].find((x) => existsSync(path.join(base, x, "src")));
   const shields = [...new Set(nodes.filter((n) => n.file.startsWith("boards/shields")).map((n) => n.file.split("/")[2]!))];
   out.push(`More, in ${base}: ${[`dts/bindings/${d.group} (what each property means)`, sample ? `${sample} (a sample)` : "", model ? `${model.file} (a node for it)` : "", shields.length > 1 ? `boards/shields/{${shields.slice(0, 5).join(",")}} (modules that carry it)` : ""].filter(Boolean).join("; ")}.`);
   return out.join("\n");
