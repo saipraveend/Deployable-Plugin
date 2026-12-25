@@ -6,7 +6,7 @@ import { BOARD_PACKS } from "./packs.js";
 import { analyze, pickAnalyzer, type Analyzer } from "./analyze.js";
 import { settleBoard } from "./boards.js";
 import { librariesLacking } from "./drivers.js";
-import { arduinoBoard, arduinoMissing, coreListed, saysCoreMissing, which, boardFilesChanged, detectBuildSystem, detectToolchains, ensureLibraries, ensureToolchain, ensureZephyr, explainBuildFailure, foreignWestNote, hostTestProblem, installsFinished, planBuild, planFlash, ensureRenode, runSteps, safeArg, type BuildAction, type BuildSystem } from "./build.js";
+import { arduinoBoard, arduinoMissing, coreListed, saysCoreMissing, which, boardFilesChanged, detectBuildSystem, detectToolchains, buildWithLibraries, ensureToolchain, ensureZephyr, explainBuildFailure, foreignWestNote, hostTestProblem, installsFinished, planBuild, planFlash, ensureRenode, runSteps, safeArg, type BuildAction, type BuildSystem } from "./build.js";
 import { cleanOutput } from "./clean.js";
 import { run } from "./exec.js";
 import { STEP_NAME, recordEvidence, type Actor, type Evidence, type EvidenceKind, type EvidenceLevel } from "./canvas.js";
@@ -346,13 +346,14 @@ export class Engine {
     // A library the code uses that is not on this computer yet (LVGL, a file system, a sensor maker's code) is fetched,
     // and the build made again: nothing in the code was at fault.
     let library = "";
-    if (system === "zephyr" && action === "build" && !result.ok && process.env.ZEPHYR_BASE) {
-      const got = await ensureLibraries(librariesLacking(process.env.ZEPHYR_BASE, result.report, path.join(dir, "build")), ctx.onOutput, ctx.signal);
-      if (got.problem) library = `\n\nLIBRARY: ${got.problem}`;
-      if (got.fetched.length) {
-        library = `\n\nLIBRARY: the code uses ${got.fetched.join(", ")}, which was fetched for it (once for this computer).`;
-        result = await runSteps(planBuild(action, { system, board, environment: p.environment, pristine: true }, dir), dir, ctx.signal, undefined, ctx.onOutput);
-      }
+    const base = process.env.ZEPHYR_BASE;
+    if (system === "zephyr" && action === "build" && !result.ok && base) {
+      const got = await buildWithLibraries(result,
+        () => runSteps(planBuild(action, { system, board, environment: p.environment, pristine: true }, dir), dir, ctx.signal, undefined, ctx.onOutput),
+        (failed) => librariesLacking(base, failed.report, path.join(dir, "build")), ctx.onOutput, ctx.signal);
+      result = got.result;
+      if (got.fetched.length) library = `\n\nLIBRARY: the code uses ${got.fetched.join(", ")}, which was fetched for it (once for this computer).`;
+      if (got.problem) library += `\n\nLIBRARY: ${got.problem}`;
     }
     if (action === "clean") return { ok: result.ok, report: result.brief };
     // arduino-cli itself saying the board's core is not installed: the same limit, found late.

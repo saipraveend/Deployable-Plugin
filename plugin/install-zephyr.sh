@@ -26,6 +26,7 @@ esac
 WEST_VERSION="1.5.0"
 CMAKE_VERSION="3.31.10"
 NINJA_VERSION="1.13.0"
+LPC_CHECKSUM_VERSION="3.0.0"
 UV_VERSION="0.14.0"
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 DONE="$ROOT/.installed-$VERSION"
@@ -182,7 +183,8 @@ if [ ! -f "$DONE" ]; then
     mv "$ROOT/ws.new" "$ROOT/ws"
   fi
   [ -f "$ROOT/ws/.west/config" ] || (cd "$ROOT/ws" && "$ROOT/venv/bin/west" init -l zephyr >/dev/null)
-  "$ROOT/venv/bin/pip" install --quiet -r "$ROOT/ws/zephyr/scripts/requirements-base.txt"
+  # lpc_checksum: the images of NXP's LPC11U6x are finished with it, and Zephyr lists it only for its own developers.
+  "$ROOT/venv/bin/pip" install --quiet -r "$ROOT/ws/zephyr/scripts/requirements-base.txt" "lpc-checksum==$LPC_CHECKSUM_VERSION"
   touch "$DONE"
 fi
 if [ "${#modules[@]}" -gt 0 ]; then

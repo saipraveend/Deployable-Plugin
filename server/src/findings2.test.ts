@@ -361,7 +361,7 @@ describe("F12: what plan's schema says a simulated run does not model", () => {
 });
 
 describe("F13: a board named by its nickname", () => {
-  it("gets near names from plan, and the page does not ask for a board the person already named", async () => {
+  it.skipIf(!findZephyr())("is taken for the board it stands for, and that is said", async () => {
     const b = await bench();
     const p = await b.call("plan", {
       request: "Zephyr on my bluepill: blink the LED every 500 ms.",
@@ -371,7 +371,23 @@ describe("F13: a board named by its nickname", () => {
       board: "bluepill",
     });
     expect(p.isError, p.text).toBe(false);
-    if (findZephyr()) expect(p.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: building for "bluepill" \(Zephyr [\d.]+, which Deployable builds with, has no board of that name; near names it has: stm32_min_dev@blue/);
+    expect(p.text).toContain('Board: stm32_min_dev@blue ("bluepill" is taken as stm32_min_dev@blue); verify also builds for it.');
+    expect(p.text).not.toContain("NOT SUPPORTED");
+    expect(await b.page()).not.toContain("Name your board to get a firmware file for it.");
+    await rm(b.root, { recursive: true, force: true });
+  });
+
+  it("gets near names from plan where Zephyr has none such, and the page does not ask for a board the person already named", async () => {
+    const b = await bench();
+    const p = await b.call("plan", {
+      request: "Zephyr on my teensy2: blink the LED every 500 ms.",
+      stated: ['S1 | "Zephyr on my teensy2:" | context', 'S2 | "blink the LED every 500 ms." | 500 ms'],
+      requirements: [{ title: "Blink", statement: "led0 changes every TOGGLE_MS.", from: "S2", method: "simulate" }],
+      values: [{ name: "TOGGLE_MS", value: "500", unit: "ms", from: "S2" }],
+      board: "teensy2",
+    });
+    expect(p.isError, p.text).toBe(false);
+    if (findZephyr()) expect(p.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: building for "teensy2" \(Zephyr [\d.]+, which Deployable builds with, has no board of that name; near names it has: teensy4/);
     else return;
     // Every requirement shown by a simulated run: the next step names the board that Zephyr does not have.
     const ev = await recordEvidence(b.dir, { kind: "simulate", level: "simulated", ok: true, summary: "native_sim: 1 of 1 checks pass", command: "sim", actor: "agent", detail: { engine: "native_sim" } }, "out");
@@ -380,7 +396,7 @@ describe("F13: a board named by its nickname", () => {
     await linkEvidence(b.dir, { requirement: "R1", evidence: again.id, verdict: "pass", note: "PASS pin led0 toggle_ms: measured 500, required 500 within 2 %", checks: [{ text: "PASS pin led0 toggle_ms: measured 500, required 500 within 2 %", pass: true }], actor: "agent", byCheck: true });
     expect(ev.id).toBe("E1");
     const html = await b.page();
-    expect(html).toContain("Zephyr has no board named bluepill: tell Claude its Zephyr name, or build the image with your own board files.");
+    expect(html).toContain("Zephyr has no board named teensy2: tell Claude its Zephyr name, or build the image with your own board files.");
     expect(html).not.toContain("Name your board to get a firmware file for it.");
     await rm(b.root, { recursive: true, force: true });
   });

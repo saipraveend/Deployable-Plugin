@@ -948,6 +948,8 @@
 ["sim3u1xx_dk","SiM3U1xx 32-bit MCU USB Development Kit","silabs",{"sim3u167":"0145"}],
 ["siwx917_dk2605a","SiWx917 Wi-Fi 6 and Bluetooth LE SoC Dev Kit (BRD2605A)","silabs",{"siwg917m111mgtba":"01245a"}],
 ["siwx917_ek2708a","SiWx917Y Module Wi-Fi 6 and Bluetooth LE Explorer Kit (BRD2708A)","silabs",{"siwg917y111mgaba":"0145a"}],
+["siwx917_rb4338a","SiWx917 Wi-Fi 6 and Bluetooth LE SoC 8 MB Flash Radio Board (SiWx91x-RB4338A)","silabs",{"siwg917m111mgtba":"0145a"}],
+["siwx917_rb4342a","SiWx917 Wi-Fi 6 and Bluetooth LE 8 MB Flash + 8 MB ext PSRAM Radio Board (SiWx91x-RB4342A)","silabs",{"siwg917m111mgtba":"04a"}],
 ["sixg301_rb4407a","SixG301 +10 dBm, 4 MB Flash Radio Board","silabs",{"simg301m104lil":"014567a"}],
 ["sk_am62","SK-AM62 Evaluation board","ti",{"am6254/m4":"","am6254/a53":"0"}],
 ["sk_am64","SK-AM64","ti",{"am6442/m4":"0","am6442/r5f0_0":"","am6442/r5f0_1":"","am6442/r5f1_0":"","am6442/r5f1_1":""}],

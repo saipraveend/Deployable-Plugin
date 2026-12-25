@@ -224,7 +224,8 @@ K_MSGQ_DEFINE(lines, sizeof(line), 4, 1);
 static void on_uart(const struct device *dev, void *user)
 {
 	uint8_t c;
-	while (uart_irq_update(dev) && uart_irq_rx_ready(dev)) {
+	uart_irq_update(dev);
+	while (uart_irq_rx_ready(dev)) {
 		if (uart_fifo_read(dev, &c, 1) != 1) break;
 		if (c == '\\r' || c == '\\n') { if (n > 0) { line[n] = 0; k_msgq_put(&lines, line, K_NO_WAIT); n = 0; } }
 		else if (n < (int)sizeof(line) - 1) line[n++] = c;

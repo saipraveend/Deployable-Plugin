@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { DATA_NOTE, cleanOutput, shownData } from "./clean.js";
 import { run, tail, type RunResult } from "./exec.js";
+import { movedIn, movedText, settingsNear } from "./moved.js";
 
 export const BUILD_SYSTEMS = ["platformio", "zephyr", "espidf", "cmake", "make", "cargo", "arduino-cli"] as const;
 export type BuildSystem = (typeof BUILD_SYSTEMS)[number];
@@ -289,7 +290,7 @@ export function installFailure(output: string, requested?: string): string {
   // A download that was answered with a refusal: the status and the host say all there is to say.
   const status = /(?:Failed to fetch:?|The requested URL returned error:?|HTTP Error|HTTP error|HTTP status(?: code)?|status code|returned HTTP)\s*:?\s*(\d{3})\b/i.exec(text) ?? /\bcurl: \(\d+\)[^\n]*?\b(\d{3})\b/.exec(text);
   if (status) {
-    const from = host(text.slice(0, status.index + status[0].length)) ?? host(text) ?? (/sdk/i.test(text) ? "api.github.com (the Zephyr SDK's releases)" : undefined);
+    const from = host(text.slice(0, status.index + status[0].length)) ?? host(text) ?? (/sdk/i.test(text) ? "github.com (the Zephyr SDK's releases)" : undefined);
     const code = Number(status[1]);
     const how = code === 401 || code === 403 || code === 407 ? "was refused" : code === 404 ? "was not found" : "failed";
     return `the download${from ? ` from ${from}` : ""} ${how}: HTTP ${code}${code === 403 || code === 407 ? " (this machine's network does not allow it)" : ""}`;
@@ -382,6 +383,13 @@ export function parseYaml(text: string): Yaml {
       const m = /^([^:]+?):(?:\s+(.*))?$/.exec(lines[i]!.text);
       i++;
       if (!m) continue;
+      // A text over several lines (full_name: >-), set in below its key.
+      if (/^[|>][+-]?\d?$/.test(m[2] ?? "")) {
+        const said: string[] = [];
+        while (i < lines.length && lines[i]!.indent > indent) said.push(lines[i++]!.text);
+        out[m[1]!] = said.join(m[2]!.startsWith("|") ? "\n" : " ");
+        continue;
+      }
       const next = lines[i];
       out[m[1]!] = m[2] ? value(m[2]) : next && (next.indent > indent || (next.indent === indent && item(next.text))) ? block(next.indent) : "";
     }
@@ -854,6 +862,27 @@ export async function ensureLibraries(symbols: string[], onOutput?: (chunk: stri
   return { fetched: [], problem: `The code needs ${names.join(", ")}, which could not be fetched from github.com: ${installFailure(r.output)}.${notRetried(r)}` };
 }
 
+/** The times a build is made again with libraries fetched for it: a library can need another, which only the build with the first one says. */
+const LIBRARY_ROUNDS = 4;
+
+/**
+ * Makes a failed build again with the libraries it went without, as often as it names others. `build` is the build,
+ * always from a fresh folder; `lacking` reads what one that failed went without. Returns the last build, the
+ * libraries fetched for it, and what could not be fetched.
+ */
+export async function buildWithLibraries<T extends { ok: boolean }>(first: T, build: () => Promise<T>, lacking: (failed: T) => string[], onOutput?: (chunk: string) => void, signal?: AbortSignal): Promise<{ result: T; fetched: string[]; problem?: string }> {
+  let result = first;
+  const fetched: string[] = [];
+  for (let round = 0; round < LIBRARY_ROUNDS && !result.ok && !signal?.aborted; round++) {
+    const got = await ensureLibraries(lacking(result), onOutput, signal);
+    if (got.problem) return { result, fetched, problem: got.problem };
+    if (!got.fetched.length) break;
+    fetched.push(...got.fetched);
+    result = await build();
+  }
+  return { result, fetched };
+}
+
 /**
  * Starts what a first run on this computer still has to download (Zephyr, the board's chip support, its compiler), so
  * that it goes on while the code is being written, and says what that is; empty where nothing is missing or nothing
@@ -1248,7 +1277,10 @@ export function explainBuildFailure(output: string, board?: string): string {
   for (const m of text.matchAll(/^(?:.*[\\/])?([^\\/\s:]+\.conf):(\d+): warning: attempt to assign the value '([^'\n]*)' to the undefined symbol (\w+)/gm)) {
     if (seen.has(m[4]!) || seen.size >= 4) continue;
     seen.add(m[4]!);
-    out.push(`${m[1]} line ${m[2]} sets CONFIG_${m[4]}, which does not exist in this Zephyr: check its spelling, or remove the line. (Zephyr treats a setting it does not know as an error.)`);
+    // Where Zephyr's guides say what became of it, that is said below; else the settings it has of nearly that name.
+    const base = process.env.ZEPHYR_BASE;
+    const near = base && !movedIn(base, `CONFIG_${m[4]}`).length ? settingsNear(base, m[4]!) : [];
+    out.push(`${m[1]} line ${m[2]} sets CONFIG_${m[4]}, which does not exist in this Zephyr${near.length ? ` (it has ${near.map((n) => `CONFIG_${n}`).join(", ")})` : ""}: check its spelling, or remove the line. (Zephyr treats a setting it does not know as an error.)`);
   }
   for (const m of text.matchAll(/^warning: (\w+) \(defined at ([^)\n]*)\) was assigned the value '([^'\n]*)' but got\s+the value '([^'\n]*)'\.?\s*(?:Check these unsatisfied dependencies: ([^\n]*(?:\n(?!\n)[^\n]*)?))?/gm)) {
     if (seen.has(m[1]!) || seen.size >= 4) continue;
@@ -1276,6 +1308,18 @@ export function explainBuildFailure(output: string, board?: string): string {
     out.push(`The program names ${a} (DT_ALIAS(${a})), which ${board} does not declare (the simulated board does, so the simulated build passed). Declare it in ${overlay}, on a pin the person has agreed to, with the alias ${written}.${pwm}`);
   }
   for (const l of labels) out.push(`The program names the node label ${l} (DT_NODELABEL(${l})), which ${board ?? "the simulated board"} does not have${board ? "" : `. The simulated board has ${SIM_PARTS}`}. Use a name the board has, or declare the node in ${overlay}.`);
+  // A driver that reads a property its description calls optional, and the node does not give.
+  for (const m of [...new Map([...text.matchAll(/['‘`]DT_N_S_(?:\w+?_S_)*(\w+?)_P_([a-z]\w*?)(?:_IDX_\d+\w*|_LEN|_ENUM_IDX|_STRING\w*|_FOREACH\w*|_EXISTS)?['’] undeclared/g)].map((x) => [`${x[1]} ${x[2]}`, x])).values()].slice(0, 4)) {
+    out.push(`The driver of the devicetree node ${m[1]!.replace(/_([0-9a-f]+)$/, "@$1")} reads its property ${m[2]!.replace(/_/g, "-")}, which the node is not given. Add it to the node in ${overlay}; dts/bindings in the Zephyr tree says what it means.`);
+  }
+  // The linker's own words name a region and a number: what to do about it is not in them.
+  for (const m of [...new Map([...text.matchAll(/region [`'‘]([\w.]+)['’] overflowed by (\d+) bytes/g)].map((x) => [x[1]!, x])).values()].slice(0, 2)) {
+    const ram = !/flash|rom|irom|drom/i.test(m[1]!);
+    out.push(`The program does not fit: it needs ${Number(m[2]).toLocaleString("en-US")} bytes more ${ram ? "RAM" : "flash"} than ${board ?? "the board"} has for it. ${ram ? "Stacks and buffers are the usual places to save (CONFIG_MAIN_STACK_SIZE, CONFIG_HEAP_MEM_POOL_SIZE, CONFIG_NET_PKT_RX_COUNT, CONFIG_NET_BUF_RX_COUNT and their TX halves, CONFIG_LOG_BUFFER_SIZE)" : "Logging, the shell and floating-point printing are the usual places to save (CONFIG_LOG=n, CONFIG_SHELL=n, CONFIG_CBPRINTF_FP_SUPPORT=n, CONFIG_SIZE_OPTIMIZATIONS=y)"}; where that is not enough, the person needs a board with more of it, and is told so.`);
+  }
+  // Code written for an earlier Zephyr: what became of the calls and settings the build stopped at, in Zephyr's own words.
+  const moved = movedText(process.env.ZEPHYR_BASE, text);
+  if (moved) out.push(moved);
   return out.join("\n");
 }
 
