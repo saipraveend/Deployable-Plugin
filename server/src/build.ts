@@ -3,6 +3,7 @@ import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DATA_NOTE, cleanOutput, shownData } from "./clean.js";
+import { askText, closedFiles, fetchedText, isThere, needNoYes } from "./closed.js";
 import { run, tail, type RunResult } from "./exec.js";
 import { movedIn, movedText, settingsNear } from "./moved.js";
 
@@ -242,7 +243,7 @@ function installOnce(script: string, args: string[], timeoutMs: number, onOutput
     void promise.then((r) => {
       finished++;
       // What was read of the tree may be of the one this install replaced.
-      for (const index of [boardIndexes, socIndexes, kconfigs]) index.clear();
+      for (const index of [boardIndexes, socIndexes, kconfigs, renames]) index.clear();
       jobs.delete(key);
       if (lanes.get(script) === promise) lanes.delete(script);
       if (r.exitCode === 0) failures.delete(key); else failures.set(key, { at: Date.now(), result: r });
@@ -398,9 +399,9 @@ export function parseYaml(text: string): Yaml {
   return lines.length ? block(lines[0]!.indent) : {};
 }
 
-const field = (y: Yaml | undefined, key: string): Yaml | undefined => (y && typeof y === "object" && !Array.isArray(y) ? y[key] : undefined);
-const items = (y: Yaml | undefined): Yaml[] => (Array.isArray(y) ? y : []);
-const text = (y: Yaml | undefined): string => (typeof y === "string" ? y : "");
+export const field = (y: Yaml | undefined, key: string): Yaml | undefined => (y && typeof y === "object" && !Array.isArray(y) ? y[key] : undefined);
+export const items = (y: Yaml | undefined): Yaml[] => (Array.isArray(y) ? y : []);
+export const text = (y: Yaml | undefined): string => (typeof y === "string" ? y : "");
 
 /** A variant's name is its path below the SoC or processor: a variant of a variant is "sense/uf2". */
 interface BoardEntry { dir: string; full: string; maker: string; revisions: string[]; socs: { name: string; variants: { name: string; cluster?: string }[] }[] }
@@ -799,6 +800,22 @@ function modulePaths(base: string): Map<string, string> {
   return out;
 }
 
+/** The modules the tree lists that are on this computer: the name each gives itself, its folder, and its files on the web at the release the tree takes. */
+export function modulePlaces(base: string): { name: string; dir: string; web?: string }[] {
+  const manifest = field(parseYaml(readText(path.join(base, "west.yml"))), "manifest");
+  const remotes = new Map(items(field(manifest, "remotes")).map((r) => [text(field(r, "name")), text(field(r, "url-base"))]));
+  const usual = text(field(field(manifest, "defaults"), "remote"));
+  return items(field(manifest, "projects")).flatMap((p) => {
+    const listed = text(field(p, "name"));
+    const dir = path.join(path.dirname(base), text(field(p, "path")) || listed);
+    const own = readText(path.join(dir, "zephyr", "module.yml"));
+    if (!listed || !own) return [];
+    const from = remotes.get(text(field(p, "remote")) || usual);
+    const web = from && /^https:\/\/github\.com\//.test(from) ? `${from}/${text(field(p, "repo-path")) || listed}/blob/${text(field(p, "revision"))}` : undefined;
+    return [{ name: /^name:\s*['"]?([\w-]+)/m.exec(own)?.[1] ?? listed, dir, ...(web ? { web } : {}) }];
+  });
+}
+
 /** A module is there once its files are: a fetch that failed leaves its folder with nothing in it but .git. */
 function moduleFetched(base: string, name: string, paths: Map<string, string>): boolean {
   const ws = path.dirname(base);
@@ -869,25 +886,54 @@ export async function ensureLibraries(symbols: string[], onOutput?: (chunk: stri
   return { fetched: [], problem: `The code needs ${names.join(", ")}, which could not be fetched from github.com: ${installFailure(r.output)}.${notRetried(r)}` };
 }
 
-/** The times a build is made again with libraries fetched for it: a library can need another, which only the build with the first one says. */
+/** Whether a tree is the person's own, which is never changed, and not the one Deployable installed. */
+const theirOwn = (base: string): boolean => !installer() || path.resolve(base) !== path.join(zephyrRoot(), "ws", "zephyr");
+
+/**
+ * Fetches the files a chip maker gives only compiled that a failed build stopped for (closed.ts): by itself where they
+ * are under an open licence, and where they are under the maker's own once the person has agreed, which `agreed` says
+ * by the module's name. Fetches nothing otherwise, and never into the person's own Zephyr: explainBuildFailure then
+ * says what to ask, or gives the command.
+ */
+export async function ensureClosedFiles(base: string, output: string, agreed?: string, onOutput?: (chunk: string) => void, signal?: AbortSignal, waitMs?: number): Promise<{ fetched?: string; problem?: string }> {
+  const c = closedFiles(base, output);
+  const script = installer();
+  if (!c || !script || theirOwn(base) || isThere(c)) return {};
+  const free = needNoYes(c);
+  if (!free && agreed !== c.module) return {};
+  onOutput?.(`The program uses files ${c.maker} gives only compiled: fetching ${c.count === 1 ? "one" : c.count} (once)…\n`);
+  const r = await installOnce(script, ["--maker-files", c.module, ...(c.only ? ["--only", c.only] : [])], 30 * 60_000, onOutput, signal, waitMs);
+  if ("waiting" in r) return { problem: stillInstalling(`What ${c.maker} gives only compiled (${c.module})`, r.waiting) };
+  if (isThere(c)) return { fetched: fetchedText(c, !free) };
+  return { problem: `The program uses files ${c.maker} gives only compiled (${c.module}), which could not be fetched: ${installFailure(r.output)}.${notRetried(r)}` };
+}
+
+/** The times a build is made again with what was fetched for it: a library can need another, which only the build with the first one says. */
 const LIBRARY_ROUNDS = 4;
 
 /**
  * Makes a failed build again with the libraries it went without, as often as it names others. `build` is the build,
- * always from a fresh folder; `lacking` reads what one that failed went without. Returns the last build, the
- * libraries fetched for it, and what could not be fetched.
+ * always from a fresh folder; `lacking` reads what one that failed went without, and `closed` fetches the maker's
+ * compiled files one stopped for. Returns the last build, the libraries fetched for it, what is said of the maker's
+ * files, and what could not be fetched.
  */
-export async function buildWithLibraries<T extends { ok: boolean }>(first: T, build: () => Promise<T>, lacking: (failed: T) => string[], onOutput?: (chunk: string) => void, signal?: AbortSignal): Promise<{ result: T; fetched: string[]; problem?: string }> {
+export async function buildWithLibraries<T extends { ok: boolean }>(first: T, build: () => Promise<T>, lacking: (failed: T) => string[], onOutput?: (chunk: string) => void, signal?: AbortSignal, closed?: (failed: T) => Promise<{ fetched?: string; problem?: string }>): Promise<{ result: T; fetched: string[]; files: string[]; problem?: string }> {
   let result = first;
   const fetched: string[] = [];
-  for (let round = 0; round < LIBRARY_ROUNDS && !result.ok && !signal?.aborted; round++) {
+  const files: string[] = [];
+  for (let round = 0; round < (closed ? 2 : 1) * LIBRARY_ROUNDS && !result.ok && !signal?.aborted; round++) {
     const got = await ensureLibraries(lacking(result), onOutput, signal);
-    if (got.problem) return { result, fetched, problem: got.problem };
-    if (!got.fetched.length) break;
-    fetched.push(...got.fetched);
+    if (got.problem) return { result, fetched, files, problem: got.problem };
+    if (got.fetched.length) fetched.push(...got.fetched);
+    else {
+      const more = await closed?.(result);
+      if (more?.problem) return { result, fetched, files, problem: more.problem };
+      if (!more?.fetched) break;
+      if (!files.includes(more.fetched)) files.push(more.fetched);
+    }
     result = await build();
   }
-  return { result, fetched };
+  return { result, fetched, files };
 }
 
 /**
@@ -1304,9 +1350,11 @@ export function explainBuildFailure(output: string, board?: string, there?: Read
     const needs = m[5] ? [...m[5].matchAll(/\b([A-Z][A-Z0-9_]*) \(=/g)].map((d) => `CONFIG_${d[1]}`).slice(0, 6).join(", ") : "";
     out.push(`prj.conf sets CONFIG_${m[1]}=${m[3]}, but it came out as ${m[4] || "unset"}: it depends on settings that are off${board ? " for this board" : " on the simulated board"}${needs ? ` (${needs})` : ""}. Turn those on as well, or remove the line.`);
   }
-  // A radio's firmware is the chip maker's own file, under the maker's licence: taking it is the person's decision.
-  const blobs = /west blobs fetch ([\w-]+)/.exec(text)?.[1];
-  if (blobs) out.push(`This build needs files of the chip maker's that are not open source (the firmware of a radio, as a rule), under the maker's own licence. Tell the person so and ask before fetching them. The command, run in ${process.env.ZEPHYR_BASE ?? "the Zephyr folder"}: ${path.join(zephyrRoot(), "venv", "bin", "west")} blobs fetch ${blobs}`);
+  // A radio's firmware is the chip maker's own file. Under the maker's own licence, taking it is the person's decision.
+  const closed = process.env.ZEPHYR_BASE ? closedFiles(process.env.ZEPHYR_BASE, text) : undefined;
+  const command = closed && theirOwn(process.env.ZEPHYR_BASE!) ? `west blobs fetch ${closed.module}, run in ${process.env.ZEPHYR_BASE}` : undefined;
+  if (closed && !needNoYes(closed)) out.push(askText(closed, { ...(command ? { command } : {}) }));
+  else if (closed && command) out.push(`This build needs files that ${closed.maker} gives only compiled (${closed.count}, under ${closed.licences[0]!.name}, which anybody may use them under). This Zephyr is the person's own, so nothing was changed in it. The command: ${command}`);
   // A name the board's description lacks shows only as a generated macro that is not declared.
   const names = (re: RegExp) => [...new Set([...text.matchAll(re)].map((m) => m[1]!))].slice(0, 4);
   const aliases = names(/DT_N_ALIAS_([a-z0-9_]+?)(?:_P_|_FOREACH|_EXISTS|_ORD|_FULL_NAME|_PATH|\b)/g);

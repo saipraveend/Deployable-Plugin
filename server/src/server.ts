@@ -784,10 +784,11 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         action: (opts.lean ? z.enum(["build", "clean"]) : z.enum(["build", "test", "clean"])).optional().describe("Defaults to build"),
         board: z.string().optional().describe("Zephyr board, ESP-IDF target, or for an Arduino sketch the board by a common name (uno, nano, mega, esp32, pico…) or as arduino-cli names it (arduino:avr:uno); the board the plan named when omitted"),
         environment: z.string().optional().describe("PlatformIO environment name"),
+        maker_files: z.string().max(60).optional().describe("The name a failed build gave (hal_stm32) for files their maker gives only compiled, once the person has said yes to that maker's licence. Never before they have"),
       },
       annotations: FETCHES,
     },
-    ({ project, system, action, board, environment }, extra) =>
+    ({ project, system, action, board, environment, maker_files }, extra) =>
       guard(() => exclusive(project, async () => {
         const dir = await dirOf(project);
         // The board the plan named is the one built for unless another is given.
@@ -795,7 +796,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // What the folder's files are is looked at here too: a project built with another framework's tool is
         // recorded as that framework's, whatever the plan took it for.
         const seen = opts.connector && (action ?? "build") === "build" ? await noteFramework(dir, await frameworkOfFolder(dir).catch(() => undefined)) : "";
-        const r = await engine.build(dir, { system, action, ...(forBoard ? { board: forBoard } : {}), environment }, { signal: extra.signal, onOutput: progressOf(extra as Extra) });
+        const r = await engine.build(dir, { system, action, ...(forBoard ? { board: forBoard } : {}), environment, ...(maker_files ? { makerFiles: maker_files } : {}) }, { signal: extra.signal, onOutput: progressOf(extra as Extra) });
         return fromAction(seen ? { ...r, report: `${r.report}\n\n${seen}` } : r);
       })),
   );

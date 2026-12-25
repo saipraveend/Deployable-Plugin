@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { countFindings } from "./analyze.js";
-import { boardFilesChanged, buildFailureKind, buildWithLibraries, ensureRenode, ensureToolchain, ensureZephyr, explainBuildFailure, findZephyr, foreignWestNote, forgetInstallFailures, hostTestProblem, installFailure, parseYaml, planBuild, planFlash, renodeOnPath, runSteps, safePort, simulatedRunProblem, summarize, toolchainEnv, toolchainProblem, zephyrBoard, zephyrBoardRows } from "./build.js";
+import { boardFilesChanged, buildFailureKind, buildWithLibraries, ensureClosedFiles, ensureRenode, ensureToolchain, ensureZephyr, explainBuildFailure, findZephyr, foreignWestNote, forgetInstallFailures, hostTestProblem, installFailure, parseYaml, planBuild, planFlash, renodeOnPath, runSteps, safePort, simulatedRunProblem, summarize, toolchainEnv, toolchainProblem, zephyrBoard, zephyrBoardRows } from "./build.js";
 import { Engine, missingFlashTool } from "./engine.js";
 import { FAULT, simulate } from "./simulate.js";
 
@@ -910,6 +910,29 @@ describe.skipIf(!hasBash)("the libraries a build went without", () => {
     const next = async () => ({ ok: at >= asks.length, needs: asks[at++] ?? [] });
     return { next, made: () => at };
   };
+  it("are never a maker's closed files without the person's yes to that maker's licence, and never in their own Zephyr", async () => {
+    const z = zephyr(`echo -n fw > "$DEPLOYABLE_ZEPHYR_DIR/ws/modules/hal/st/zephyr/blobs/fw.bin"`);
+    const at = path.join(z.own, "ws", "modules", "hal", "st", "zephyr");
+    const base = path.join(z.own, "ws", "zephyr");
+    mkdirSync(path.join(at, "blobs"), { recursive: true });
+    writeFileSync(path.join(at, "blobs", "licence.txt"), "ACME SOFTWARE LICENSE AGREEMENT\nYou agree to everything.\n");
+    writeFileSync(path.join(at, "module.yml"), `name: hal_st\nblobs:\n  - path: fw.bin\n    sha256: ${createHash("sha256").update("fw").digest("hex")}\n    license-path: zephyr/blobs/licence.txt\n`);
+    const failed = `Blob for path "${path.join(at, "blobs", "fw.bin")}" missing. Update with: west blobs fetch hal_st`;
+    expect(await ensureClosedFiles(base, failed)).toEqual({});
+    expect(await ensureClosedFiles(base, failed, "hal_nxp")).toEqual({});
+    expect(await ensureClosedFiles(base, failed, "yes")).toEqual({});
+    expect(z.runs()).toEqual([]);
+    // One tree is Deployable's; a copy of it elsewhere is the person's.
+    const theirs = path.join(tmp("theirs"), "ws");
+    mkdirSync(theirs);
+    symlinkSync(base, path.join(theirs, "zephyr"));
+    symlinkSync(path.join(z.own, "ws", "modules"), path.join(theirs, "modules"));
+    expect(await ensureClosedFiles(path.join(theirs, "zephyr"), failed.replace(path.join(z.own, "ws"), theirs), "hal_st")).toEqual({});
+    expect(z.runs()).toEqual([]);
+    expect((await ensureClosedFiles(base, failed, "hal_st")).fetched).toContain("which the person agreed to");
+    expect(z.runs()).toEqual(["--maker-files hal_st"]);
+    expect(await ensureClosedFiles(base, failed, "hal_st")).toEqual({});
+  });
   it("are fetched round by round, as the build with the first of them names the next", async () => {
     const z = zephyr();
     const b = build(["MBEDTLS"], ["TF_PSA_CRYPTO"]);
@@ -927,7 +950,7 @@ describe.skipIf(!hasBash)("the libraries a build went without", () => {
     expect(b.made()).toBe(2);
     const other = build([], []);
     expect(await buildWithLibraries(await other.next(), other.next, () => [])).toMatchObject({ result: { ok: false }, fetched: [] });
-    expect(await buildWithLibraries({ ok: false as boolean }, async () => ({ ok: true }), () => ["NO_SUCH_LIBRARY"])).toEqual({ result: { ok: false }, fetched: [] });
+    expect(await buildWithLibraries({ ok: false as boolean }, async () => ({ ok: true }), () => ["NO_SUCH_LIBRARY"])).toEqual({ result: { ok: false }, fetched: [], files: [] });
     expect(z.runs()).toEqual(["hal_st"]);
   });
   it("say why where one could not be fetched, and leave the failed build as it was", async () => {

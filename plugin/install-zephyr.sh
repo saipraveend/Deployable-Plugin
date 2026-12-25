@@ -31,11 +31,13 @@ IMGTOOL_VERSION="2.5.2"
 UV_VERSION="0.14.0"
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 DONE="$ROOT/.installed-$VERSION"
-sdk=""; modules=()
+sdk=""; blobs=""; only=""; modules=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --sdk) sdk="${2:-}"; shift 2 || { echo "--sdk needs a processor kind, such as --sdk arm"; exit 2; } ;;
     --sdk=*) sdk="${1#--sdk=}"; shift ;;
+    --maker-files) blobs="${2:-}"; [[ "$blobs" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "--maker-files needs a module's name, such as --maker-files hal_espressif"; exit 2; }; shift 2 ;;
+    --only) only="${2:-}"; [[ "$only" =~ ^[A-Za-z0-9_./-]+$ ]] || { echo "Not the name of a file: $only"; exit 2; }; shift 2 ;;
     -*) echo "Unknown option: $1"; exit 2 ;;
     *) [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "Not a module name: $1"; exit 2; }; modules+=("$1"); shift ;;
   esac
@@ -199,6 +201,14 @@ if [ "${#modules[@]}" -gt 0 ]; then
     case "$line" in "-r "*/zephyr/scripts/requirements.txt) ;; "-r "*) reqs+=(-r "${line#-r }") ;; esac
   done < <(cd "$ROOT/ws" && "$ROOT/venv/bin/west" packages pip 2>/dev/null || true)
   [ "${#reqs[@]}" -eq 0 ] || "$ROOT/venv/bin/pip" install --quiet "${reqs[@]}"
+fi
+if [ -n "$blobs" ]; then
+  # What a chip maker gives only compiled, without its source (a radio's firmware), under a licence of its choosing.
+  # Deployable asks the person first unless that is an open one; run by hand, this is the yes. Each file is held to the
+  # checksum in Zephyr's own list.
+  echo "Fetching what $blobs gives only compiled…"
+  only="${only//./\\.}"
+  (cd "$ROOT/ws" && "$ROOT/venv/bin/west" blobs fetch "$blobs" --auto-accept ${only:+--allow-regex "^$only\$"})
 fi
 if [ -n "$sdk" ]; then
   # The compilers are files of the Zephyr SDK's release, fetched by name. West asks GitHub's API for a list of releases

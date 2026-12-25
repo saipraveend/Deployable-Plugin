@@ -7,7 +7,7 @@ import { analyze, pickAnalyzer, type Analyzer } from "./analyze.js";
 import { settleBoard } from "./boards.js";
 import { librariesLacking } from "./drivers.js";
 import { whyNotBuilt } from "./linked.js";
-import { arduinoBoard, arduinoMissing, coreListed, saysCoreMissing, which, boardFilesChanged, detectBuildSystem, detectToolchains, buildWithLibraries, ensureToolchain, ensureZephyr, foreignWestNote, hostTestProblem, installsFinished, planBuild, planFlash, ensureRenode, runSteps, safeArg, type BuildAction, type BuildSystem } from "./build.js";
+import { arduinoBoard, arduinoMissing, coreListed, saysCoreMissing, which, boardFilesChanged, detectBuildSystem, detectToolchains, buildWithLibraries, ensureClosedFiles, ensureToolchain, ensureZephyr, foreignWestNote, hostTestProblem, installsFinished, planBuild, planFlash, ensureRenode, runSteps, safeArg, type BuildAction, type BuildSystem } from "./build.js";
 import { cleanOutput } from "./clean.js";
 import { run } from "./exec.js";
 import { STEP_NAME, recordEvidence, type Actor, type Evidence, type EvidenceKind, type EvidenceLevel } from "./canvas.js";
@@ -57,6 +57,8 @@ export interface BuildParams {
   /** Zephyr: the board; defaults to the one given to plan. */
   board?: string;
   environment?: string;
+  /** Zephyr: the module (hal_stm32) whose maker's licence the person has agreed to, for the files it gives only compiled. */
+  makerFiles?: string;
 }
 
 export interface FlashParams {
@@ -351,10 +353,12 @@ export class Engine {
     if (system === "zephyr" && action === "build" && !result.ok && base) {
       const got = await buildWithLibraries(result,
         () => runSteps(planBuild(action, { system, board, environment: p.environment, pristine: true }, dir), dir, ctx.signal, undefined, ctx.onOutput),
-        (failed) => librariesLacking(base, failed.report, path.join(dir, "build")), ctx.onOutput, ctx.signal);
+        (failed) => librariesLacking(base, failed.report, path.join(dir, "build")), ctx.onOutput, ctx.signal,
+        (failed) => ensureClosedFiles(base, failed.report, p.makerFiles, ctx.onOutput, ctx.signal));
       result = got.result;
-      if (got.fetched.length) library = `\n\nLIBRARY: the code uses ${got.fetched.join(", ")}, which was fetched for it (once for this computer).`;
-      if (got.problem) library += `\n\nLIBRARY: ${got.problem}`;
+      library = got.files.map((f) => `\n\n${f}`).join("");
+      if (got.fetched.length) library += `\n\nLIBRARY: the code uses ${got.fetched.join(", ")}, which was fetched for it (once for this computer).`;
+      if (got.problem) library += `\n\nNOT FETCHED: ${got.problem}`;
     }
     if (action === "clean") return { ok: result.ok, report: result.brief };
     // arduino-cli itself saying the board's core is not installed: the same limit, found late.
