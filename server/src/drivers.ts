@@ -625,6 +625,30 @@ function relative(base: string, d: Binding, its: Example[]): { of: Binding; node
     .filter((x) => x.nodes.length).sort((x, y) => shared(y.of) - shared(x.of))[0];
 }
 
+/** The arches a chip's devicetree file is kept under, as the names in angle brackets leave them out. */
+const CHIP_FILES = ["", "arm", "arm64", "riscv", "xtensa", "x86", "arc", "mips", "rx", "sparc", "openrisc", "common", "vendor"];
+/**
+ * The random number generator of a board's chip, which network code cannot do without: "on", the label of one that is
+ * there and turned off, or undefined where the chip has none that Zephyr drives (an RP2040, many small STM32s).
+ */
+export function generatorOf(base: string, dts: string): "on" | { off: string } | undefined {
+  const seen = new Set<string>();
+  // A chip's file takes others by their place under dts/<arch>, or by their name alone where they are beside it.
+  const whole = (text: string, depth: number, from?: string): string => {
+    const more = depth > 9 ? [] : [...text.matchAll(/^\s*#include\s+[<"]([^>"]+\.dtsi?)[>"]/gm)].map((m) => [...(from ? [path.join(from, m[1]!)] : []), ...CHIP_FILES.map((d) => path.join(base, "dts", d, m[1]!))].find((f) => existsSync(f))).filter((f): f is string => Boolean(f) && !seen.has(f!));
+    for (const f of more) seen.add(f);
+    return `${more.map((f) => whole(read(f), depth + 1, path.dirname(f))).join("\n")}\n${text}`;
+  };
+  const all = whole(dts, 0).replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+  const label = [...all.matchAll(/\bzephyr,entropy\s*=\s*&(\w+)/g)].at(-1)?.[1];
+  if (!label) return undefined;
+  // What is said of it last counts: the chip's file turns it off as a rule, and the board's turns it on.
+  const said = [...all.matchAll(new RegExp(`(?:&${label}|\\b${label}\\s*:[^{};]*)\\s*\\{([^{}]*)`, "g"))].flatMap((m) => /\bstatus\s*=\s*"(\w+)"/.exec(m[1]!)?.[1] ?? []).at(-1);
+  return said && !/^ok(?:ay)?$/.test(said) ? { off: label } : "on";
+}
+/** The kinds of part that are used through Zephyr's network code. */
+const NETWORKED = new Set(["wifi", "ethernet", "modem"]);
+
 /** Devicetree lines set out by their brackets. */
 function laidOut(dts: string): string {
   let depth = 0;
@@ -710,6 +734,8 @@ export function driverText(base: string, part: string, asked?: string): string {
     ...(chosen ? ["chosen {", `${chosen} = &${label};`, "};"] : []),
   ];
 
+  // Network code takes its ports and its timing from random numbers, and does not link without a source of them.
+  const generator = NETWORKED.has(d.group) && dts ? generatorOf(base, dts) : "on";
   let pins: string[] = [];
   let model: Example | undefined;
   if (own) {
@@ -758,6 +784,7 @@ export function driverText(base: string, part: string, asked?: string): string {
       blocks.push("/ {", "w1_bus: w1 {", 'compatible = "zephyr,w1-gpio";', `gpios = <&${controller} PIN (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN | GPIO_PULL_UP)>; /* the pin its data line is wired to, with a 4.7 kOhm resistor from there to its supply */`, ...node, "};", ...root, "};");
     } else if (kind) blocks.push(`&${busName} {`, ...on, ...node, "};", ...(root.length ? ["/ {", ...root, "};"] : []));
     else blocks.push("/ {", ...node, ...root, "};");
+    if (generator && generator !== "on") blocks.push(`&${generator.off} {`, 'status = "okay";', "};");
     const text = blocks.join("\n");
     const heads = [/\bGPIO_\w+/.test(text) ? "zephyr/dt-bindings/gpio/gpio.h" : "", /\bMIPI_DBI_/.test(text) ? "zephyr/dt-bindings/mipi_dbi/mipi_dbi.h" : "", /\bPANEL_PIXEL/.test(text) ? "zephyr/dt-bindings/display/panel.h" : "", /\bLED_COLOR_ID/.test(text) ? "zephyr/dt-bindings/led/led.h" : "", /\bDT_FREQ_/.test(text) ? "freq.h" : "", /\bDT_SIZE_/.test(text) ? "mem.h" : ""].filter(Boolean);
     if (bus) out.push(`On ${board}: the ${wire!.toUpperCase()} bus ${bus.label}${bus.label === bus.node ? "" : ` (${bus.node})`}${bus.pins.length ? `, pins ${bus.pins.join(", ")}` : ""}${bus.cs && wire === "spi" ? `, chip select ${pinWritten(bus.cs, dts)}` : ""}. Tell the person to wire the part to these pins${wire === "uart" ? " (its TX to the board's RX, its RX to the board's TX)" : ""}, with its supply as its data sheet says and ground. If theirs is wired elsewhere, change the bus.`);
@@ -770,8 +797,9 @@ export function driverText(base: string, part: string, asked?: string): string {
     if (pins.length) out.push(`PIN stands for a pin the person must name (${[...new Set(pins)].join(", ")}), and &${controller} for the port it is on: ask them, never pick one.`);
   }
   const written = out.find((x) => x.startsWith("OVERLAY")) ?? "";
-  const conf = [...new Set([use ? `CONFIG_${use.conf}=y` : "", ...(use?.also ?? []).map((x) => `CONFIG_${x}=y`), d.compatible === "jedec,spi-nor" && !own ? `CONFIG_${TELLS_ITSELF}=y` : "", ...inside.map((b) => (useOf(b) ? `CONFIG_${useOf(b)!.conf}=y` : "")), d.group === "mfd" ? "CONFIG_MFD=y" : "", facts.byHand ? `CONFIG_${facts.setting}=y` : "", wire ? (wire === "uart" ? "CONFIG_SERIAL=y" : `CONFIG_${wire.toUpperCase()}=y`) : "", pins.length ? "CONFIG_GPIO=y" : "", kind === "w1" ? "CONFIG_W1=y" : ""].filter(Boolean))];
+  const conf = [...new Set([use ? `CONFIG_${use.conf}=y` : "", ...(use?.also ?? []).map((x) => `CONFIG_${x}=y`), d.compatible === "jedec,spi-nor" && !own ? `CONFIG_${TELLS_ITSELF}=y` : "", ...inside.map((b) => (useOf(b) ? `CONFIG_${useOf(b)!.conf}=y` : "")), d.group === "mfd" ? "CONFIG_MFD=y" : "", facts.byHand ? `CONFIG_${facts.setting}=y` : "", wire ? (wire === "uart" ? "CONFIG_SERIAL=y" : `CONFIG_${wire.toUpperCase()}=y`) : "", pins.length ? "CONFIG_GPIO=y" : "", kind === "w1" ? "CONFIG_W1=y" : "", generator ? "" : "CONFIG_TEST_RANDOM_GENERATOR=y"].filter(Boolean))];
   out.push(`prj.conf: ${conf.join(", ") || "the option of its kind"}.${facts.byHand ? ` CONFIG_${facts.setting} is its driver.` : facts.setting ? ` Its driver (CONFIG_${facts.setting}) turns on by itself with the node.` : ""}${facts.leaving ? " Zephyr marks this driver as deprecated: a later release may not have it." : ""}${facts.modules.length ? ` It is built from a library outside Zephyr (${facts.modules.map((m) => m.toLowerCase()).join(", ")}), which Deployable fetches when a build needs it.` : ""}`);
+  if (!generator) out.push(`${board}'s chip has no random number generator that Zephyr drives, and network code needs one: CONFIG_TEST_RANDOM_GENERATOR=y stands in with numbers that can be guessed. Tell the person: it does for a trial, not for a product that keeps secrets (TLS, keys).`);
   if (names.some((n) => PRETEND.some(([, x]) => x === n.alias))) out.push(`The aliases are the names the simulated board gives its pretend sensors, so the same code (DEVICE_DT_GET(DT_ALIAS(${names[0]!.alias}))) runs simulated and on the board.`);
   else if (!["gpio", "pwm", "led"].includes(d.group)) out.push("The simulated board has no such part: code that uses it does not run there. Keep that code in a file of its own, built only where the devicetree has the part, so that the rest is still checked.");
   const optional = [...new Set(Object.values(d.on).flat().filter((p) => !p.required && !/^(?:reg|ranges|status|compatible|label|interrupts?|interrupt|friendly-name|zephyr,|supply-|vin-|wakeup|power-domain|pinctrl|clock|dma|io-channel|mbox|hwlock|memory-region|#|duplex|frame-format|spi-|easydma)/.test(p.name)).map((p) => p.name).filter((n) => !new RegExp(`^\\s*${n.replace(/[.+]/g, "\\$&")}(?: =|;)`, "m").test(written)))];
@@ -800,6 +828,8 @@ export function librariesLacking(base: string, output: string, buildDir: string)
   const out = new Set([...output.matchAll(/\bZEPHYR_(\w+?)_MODULE \(=n\)/g)].map((m) => m[1]!));
   // A setting that a library's own Kconfig defines (modules/loramac-node), selected while the library is not there.
   for (const m of output.matchAll(/\(defined at modules\/([\w.-]+)\/[^)]*\) has direct dependencies 0\b/g)) out.add(m[1]!.toUpperCase().replace(/[^A-Z0-9]+/g, "_"));
+  // LVGL's settings are in LVGL: without it, Zephyr knows none of them.
+  if (/to the undefined symbol LV_/.test(output)) out.add("LVGL");
   // Zephyr's own part for a library (its FAT file system) is compiled without asking whether the library is there.
   for (const m of output.matchAll(/fatal error: ([\w./-]+\.h): No such file/g)) { const lib = HEADERS_OF.find(([re]) => re.test(m[1]!))?.[1]; if (lib) out.add(lib); }
   // A library that takes another by the name Zephyr gives its folder (Mbed TLS takes its cryptography from one of its own).

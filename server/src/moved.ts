@@ -289,6 +289,8 @@ export function declaredNow(base: string, stops: Stop[]): { lines: string[]; kno
   return { lines, known };
 }
 
+const dirsOf = (dir: string): string[] => { try { return readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith(".")).map((e) => e.name); } catch { return []; } };
+const kconfigsOf = (dir: string): string[] => { try { return readdirSync(dir).filter((f) => /^Kconfig/.test(f)).map((f) => path.join(dir, f)); } catch { return []; } };
 const settingNames = new Map<string, string[]>();
 /** Settings of a tree that come near a name it does not have: the same words with one more in front or behind, or a letter or two off. */
 export function settingsNear(base: string, name: string): string[] {
@@ -305,6 +307,17 @@ export function settingsNear(base: string, name: string): string[] {
       }
     };
     into(base);
+    // A library has settings of its own, in its own folder beside the tree (LVGL's are all LV_…).
+    const beside = path.join(path.dirname(base), "modules");
+    const libraries = (dir: string, depth: number) => {
+      for (const e of dirsOf(dir)) {
+        const at = path.join(dir, e);
+        const own = [at, path.join(at, "zephyr")].flatMap((d) => kconfigsOf(d));
+        for (const f of own) for (const m of readText(f).matchAll(/^\s*(?:menu)?config\s+([A-Z]\w*)/gm)) found.add(m[1]!);
+        if (!own.length && depth < 3) libraries(at, depth + 1);
+      }
+    };
+    libraries(beside, 0);
     settingNames.set(key, all = [...found]);
   }
   const parts = name.split("_");

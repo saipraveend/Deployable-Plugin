@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { boardBuses, bindings, driverFacts, driverText, eepromIn, examples, findDriver, librariesLacking, pinSaid, pinWritten } from "./drivers.js";
+import { boardBuses, bindings, driverFacts, driverText, eepromIn, examples, findDriver, generatorOf, librariesLacking, pinSaid, pinWritten } from "./drivers.js";
 
 /**
  * A small Zephyr of the tests' own: one board, and a part of every kind the lookup tells apart, each written the way
@@ -263,12 +263,12 @@ describe("the overlay for a board", () => {
   it("turns on a driver that does not follow from the node, and the settings its kind is of no use without", () => {
     const said = driverText(base, "VGSM", "ac100dk");
     expect(said).toContain("Its kind is cellular modem");
-    expect(said).toMatch(/prj\.conf: CONFIG_MODEM=y, .*CONFIG_UART_INTERRUPT_DRIVEN=y, CONFIG_MODEM_VGSM=y, CONFIG_SERIAL=y\. CONFIG_MODEM_VGSM is its driver\./);
+    expect(said).toMatch(/prj\.conf: CONFIG_MODEM=y, .*CONFIG_UART_INTERRUPT_DRIVEN=y, CONFIG_MODEM_VGSM=y, CONFIG_SERIAL=y, .*\. CONFIG_MODEM_VGSM is its driver\./);
   });
   it("says that Zephyr means to take a driver away", () => {
     const said = driverText(base, "VWIFI", "ac100dk");
     expect(said).toContain("Zephyr marks this driver as deprecated: a later release may not have it.");
-    expect(said).toContain("CONFIG_WIFI=y, CONFIG_NETWORKING=y, CONFIG_NET_IPV4=y, CONFIG_NET_SOCKETS=y, CONFIG_NET_MGMT=y, CONFIG_NET_MGMT_EVENT=y, CONFIG_SPI=y.");
+    expect(said).toContain("CONFIG_WIFI=y, CONFIG_NETWORKING=y, CONFIG_NET_IPV4=y, CONFIG_NET_SOCKETS=y, CONFIG_NET_MGMT=y, CONFIG_NET_MGMT_EVENT=y, CONFIG_SPI=y");
   });
   it("gives an Ethernet chip an address, and says it is to be another for each board", () => {
     const said = driverText(base, "VETH5500", "ac100dk");
@@ -305,6 +305,29 @@ describe("pins as the board's legend has them", () => {
   });
 });
 
+describe("the random number generator of a board's chip", () => {
+  const chip = (name: string, text: string) => { const f = path.join(base, "dts", "arm", "acme", name); mkdirSync(path.dirname(f), { recursive: true }); writeFileSync(f, text); };
+  const board = (name: string, more = "") => `/dts-v1/;\n#include <acme/${name}>\n/ { model = "x"; };\n${more}`;
+  it("is read from the chip's own file, which may take another beside it, and from what the board says of it", () => {
+    chip("common.dtsi", '/ { chosen { zephyr,entropy = &rng; };\n\tsoc { rng: rng@5 { compatible = "acme,rng"; reg = <0x5 0x4>; status = "disabled"; }; };\n};\n');
+    chip("ac200.dtsi", '#include "common.dtsi"\n');
+    chip("ac300.dtsi", '/ { chosen { zephyr,entropy = &trng; };\n\tsoc { trng: trng@5 { compatible = "acme,trng"; }; };\n};\n');
+    chip("ac400.dtsi", "/ { soc { }; }; /* no zephyr,entropy = &rng here */\n");
+    expect(generatorOf(base, board("ac200.dtsi"))).toEqual({ off: "rng" });
+    expect(generatorOf(base, board("ac200.dtsi", '&rng { status = "okay"; };'))).toBe("on");
+    expect(generatorOf(base, board("ac300.dtsi"))).toBe("on");
+    expect(generatorOf(base, board("ac400.dtsi"))).toBeUndefined();
+  });
+  it("is asked for only by a part that is used through the network code, and is stood in for where there is none", () => {
+    const said = driverText(base, "VETH5500", "ac100dk");
+    expect(said).toMatch(/^prj\.conf: .*CONFIG_TEST_RANDOM_GENERATOR=y\./m);
+    expect(said).toContain("ac100dk's chip has no random number generator that Zephyr drives, and network code needs one");
+    expect(driverText(base, "VNDT280", "ac100dk")).not.toContain("RANDOM");
+    // Without a board nothing is known of the chip, and nothing is said of it.
+    expect(driverText(base, "VETH5500")).not.toContain("RANDOM");
+  });
+});
+
 describe("the libraries a failed build went without", () => {
   it("reads them from the settings' own report", () => {
     expect(librariesLacking(base, "warning: LSM6DSO (defined at …) has direct dependencies ZEPHYR_HAL_ST_MODULE (=n) && SENSOR (=y)", "/nowhere")).toEqual(["HAL_ST"]);
@@ -315,6 +338,9 @@ describe("the libraries a failed build went without", () => {
     expect(librariesLacking(base, "fatal error: ff.h: No such file or directory", "/nowhere")).toEqual(["FATFS"]);
     expect(librariesLacking(base, "src/main.c:2:10: fatal error: lvgl.h: No such file or directory", "/nowhere")).toEqual(["LVGL"]);
     expect(librariesLacking(base, "src/main.c:2:10: fatal error: mine.h: No such file or directory", "/nowhere")).toEqual([]);
+    // LVGL's settings are in LVGL, so prj.conf stops the build before any header does.
+    expect(librariesLacking(base, "prj.conf:4: warning: attempt to assign the value 'y' to the undefined symbol LV_USE_LABEL", "/nowhere")).toEqual(["LVGL"]);
+    expect(librariesLacking(base, "prj.conf:4: warning: attempt to assign the value 'y' to the undefined symbol LVOLT", "/nowhere")).toEqual([]);
   });
   it("asks for Mbed TLS and the cryptography it is built on together", () => {
     expect(librariesLacking(base, "warning: MBEDTLS (defined at …) has direct dependencies ZEPHYR_MBEDTLS_MODULE (=n)", "/nowhere").sort()).toEqual(["MBEDTLS", "TF_PSA_CRYPTO"]);

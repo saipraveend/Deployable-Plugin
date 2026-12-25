@@ -187,8 +187,16 @@ describe("what is said of what the linker did not find", () => {
     expect(linkedText(base, "src/main.c:3:1: error: expected ';' before '}' token", build)).toBe("");
     expect(linkedText(undefined, undefinedRefs("k_poll"), build)).toBe("");
   });
-  it("says what random numbers and the kernel's heap take", () => {
-    expect(linkedText(base, undefinedRefs("z_impl_sys_rand_get"), build)).toMatch(/CONFIG_ENTROPY_GENERATOR=y turns it on; where it has none \(many small chips\), CONFIG_TEST_RANDOM_GENERATOR=y gives numbers that can be guessed: right for trying a program out, not for a product/);
+  it("says what random numbers take on the chip built for, by the generator its devicetree names", () => {
+    const asks = undefinedRefs("z_impl_sys_rand_get", "sys_csrand_get");
+    const chip = (text: string) => { const dir = mkdtempSync(path.join(os.tmpdir(), "linked-chip-")); put(dir, "zephyr/include/generated/zephyr/devicetree_generated.h", text); const said = linkedText(base, asks, dir); rmSync(dir, { recursive: true, force: true }); return said; };
+    expect(linkedText(base, asks, path.join(build, "none"))).toMatch(/CONFIG_ENTROPY_GENERATOR=y turns it on; where it has none \(many small chips\), CONFIG_TEST_RANDOM_GENERATOR=y gives numbers that can be guessed: right for trying a program out, not for a product/);
+    expect(linkedText(base, asks, build)).toMatch(/This chip has no generator that Zephyr drives\. CONFIG_TEST_RANDOM_GENERATOR=y gives/);
+    const rng = (status: string) => `#define DT_CHOSEN_zephyr_entropy DT_N_S_soc_S_rng_5\n#define DT_N_S_soc_S_rng_5_FOREACH_NODELABEL(fn) fn(rng)\n#define DT_N_S_soc_S_rng_5_CHILD_NUM_STATUS_OKAY 0\n#define DT_N_S_soc_S_rng_5_STATUS_${status} 1\n`;
+    expect(chip(rng("disabled"))).toMatch(/The chip has a generator, which is turned off\. Turn it on in the overlay: &rng \{ status = "okay"; \};$/);
+    expect(chip(rng("okay"))).toMatch(/Set CONFIG_ENTROPY_GENERATOR=y, which turns the chip's own generator on\.$/);
+  });
+  it("says what the kernel's heap takes", () => {
     expect(linkedText(base, undefinedRefs("k_malloc", "k_free"), build)).toBe("The program takes memory from the kernel's heap (k_malloc), which has no size unless one is set: CONFIG_HEAP_MEM_POOL_SIZE=<bytes>.");
   });
 });

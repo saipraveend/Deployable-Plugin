@@ -8,7 +8,11 @@ import { declaredNow, movedIn, movedText, plainRst, settingsNear, stoppedAt } fr
 let base: string;
 const put = (file: string, text: string) => { const f = path.join(base, file); mkdirSync(path.dirname(f), { recursive: true }); writeFileSync(f, text); };
 beforeAll(() => {
-  base = mkdtempSync(path.join(tmpdir(), "deployable-moved-"));
+  base = path.join(mkdtempSync(path.join(tmpdir(), "deployable-moved-")), "zephyr");
+  // A library beside the tree, with settings of its own.
+  put("../modules/lib/gui/lvgl/Kconfig", "menu \"LVGL configuration\"\nconfig LV_USE_LABEL\n\tbool \"Label\"\nconfig LV_FONT_MONTSERRAT_14\n\tbool \"14\"\nendmenu\n");
+  put("../modules/hal/st/zephyr/Kconfig", "config HAL_ST_THING\n\tbool \"x\"\n");
+  put("../modules/hal/st/sensor/deep/Kconfig", "config NOT_READ_THING\n\tbool \"x\"\n");
   put("VERSION", "VERSION_MAJOR = 4\nVERSION_MINOR = 5\nPATCHLEVEL = 1\n");
   put("doc/releases/migration-guide-4.5.rst", `:orphan:
 
@@ -104,7 +108,7 @@ typedef void (*bt_ready_cb_t)(int err);
   put("tests/x/Kconfig", "config FDTABLE_TEST\n\tbool\n");
   put("dts/bindings/usb/zephyr,hid-device.yaml", "description: HID\n\ncompatible: \"zephyr,hid-device\"\n\nproperties:\n  label:\n    type: string\n  in-report-size:\n    type: int\n    required: true\n");
 });
-afterAll(() => rmSync(base, { recursive: true, force: true }));
+afterAll(() => rmSync(path.dirname(base), { recursive: true, force: true }));
 
 describe("the names a failed build stopped at", () => {
   it("are read from the compiler's, the linker's, Kconfig's and the devicetree's own words, each once", () => {
@@ -186,6 +190,11 @@ describe("what the tree itself says of a name", () => {
     expect(settingsNear(base, "NET_DHCP4")).toEqual(["NET_DHCPV4"]);
     expect(settingsNear(base, "PWN")).toEqual(["PWM"]);
     expect(settingsNear(base, "SOMETHING_ELSE")).toEqual([]);
+  });
+  it("is those of a library fetched beside the tree as well", () => {
+    expect(settingsNear(base, "LV_FONT_MONTSERAT_14")).toEqual(["LV_FONT_MONTSERRAT_14"]);
+    expect(settingsNear(base, "HAL_ST_THINGS")).toEqual(["HAL_ST_THING"]);
+    expect(settingsNear(base, "NOT_READ_THINGS")).toEqual([]);
   });
 });
 

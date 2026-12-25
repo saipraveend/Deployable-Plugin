@@ -216,6 +216,21 @@ export function undriven(base: string | undefined, output: string, buildDir: str
   return out;
 }
 
+/** What a program that needs random numbers takes on this chip, by the generator the build's devicetree names, where it names one. */
+function randomText(buildDir: string | undefined): string {
+  const generated = buildDir ? readText(path.join(buildDir, "zephyr", "include", "generated", "zephyr", "devicetree_generated.h")) : "";
+  const needs = "The program (its network code, as a rule) needs random numbers, and this build has no source of them.";
+  const id = /^#define DT_CHOSEN_zephyr_entropy\s+(\w+)$/m.exec(generated)?.[1];
+  const status = id ? new RegExp(`^#define ${id}_STATUS_(\\w+) 1$`, "m").exec(generated)?.[1] : undefined;
+  if (status && status !== "okay") {
+    const label = new RegExp(`^#define ${id}_FOREACH_NODELABEL\\(fn\\) fn\\((\\w+)\\)`, "m").exec(generated)?.[1];
+    if (label) return `${needs} The chip has a generator, which is turned off. Turn it on in the overlay: &${label} { status = "okay"; };`;
+  }
+  const guessed = "CONFIG_TEST_RANDOM_GENERATOR=y gives numbers that can be guessed: right for trying a program out, not for a product that keeps secrets (TLS, keys). Tell the person when it is used.";
+  if (id) return `${needs} Set CONFIG_ENTROPY_GENERATOR=y, which turns the chip's own generator on.`;
+  return generated ? `${needs} This chip has no generator that Zephyr drives. ${guessed}` : `${needs} Where the chip has a generator, CONFIG_ENTROPY_GENERATOR=y turns it on; where it has none (many small chips), ${guessed}`;
+}
+
 /**
  * What to do about each name the linker did not find, in plain words, at most six lines: the setting that builds a
  * function, and for a device without a driver whether its node is turned off, or which setting its driver lacks.
@@ -226,7 +241,7 @@ export function linkedText(base: string | undefined, output: string, buildDir?: 
   if (!base || !missing.length || !existsSync(base)) return "";
   const has = settingsOf(buildDir);
   const out = undriven(base, output, buildDir);
-  if (missing.some((n) => RANDOM.test(n))) out.push("The program (its network code, as a rule) needs random numbers, and this build has no source of them. Where the chip has a generator, CONFIG_ENTROPY_GENERATOR=y turns it on; where it has none (many small chips), CONFIG_TEST_RANDOM_GENERATOR=y gives numbers that can be guessed: right for trying a program out, not for a product that keeps secrets (TLS, keys). Tell the person when it is used.");
+  if (missing.some((n) => RANDOM.test(n))) out.push(randomText(buildDir));
   if (missing.some((n) => HEAP.test(n))) out.push("The program takes memory from the kernel's heap (k_malloc), which has no size unless one is set: CONFIG_HEAP_MEM_POOL_SIZE=<bytes>.");
   const rest = missing.filter((n) => !/^__device_/.test(n) && !RANDOM.test(n) && !HEAP.test(n));
   const at = new Map<string, { names: string[]; files: string[] }>();

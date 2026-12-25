@@ -270,7 +270,7 @@ Exception: Failed to fetch: 403, {"error":"host_not_allowed","see":"https://docs
     const why = installFailure(REFUSED, "api.github.com");
     expect(why).toBe("the download from api.github.com was refused: HTTP 403 (this machine's network does not allow it)");
     expect(installFailure(REFUSED)).not.toContain("anthropic");
-    expect(installFailure(REFUSED)).toMatch(/^the download from api\.github\.com \(the Zephyr SDK's releases\) was refused: HTTP 403/);
+    expect(installFailure(REFUSED)).toMatch(/^the download from github\.com \(the Zephyr SDK's releases\) was refused: HTTP 403/);
   });
   it("is a short reason inside the NOT SUPPORTED line, whole, and not the long account again", () => {
     const account = `No compiler for Xtensa chips is installed on this machine, so the program cannot be built for esp32s3_devkitc/esp32s3/procpu yet. This is not a fault in the program, and changing its code or settings will not fix it; the simulated run does not need this compiler. Deployable installs it by itself when it builds for the board; to do it now run: bash install-zephyr.sh --sdk xtensa-espressif_esp32s3_zephyr-elf  (Zephyr's own compiler for Xtensa chips: about 100 to 200 MB to download, a few minutes, no administrator rights).\n\nInstalling it now did not work: ${installFailure(REFUSED, "api.github.com")}.`;
@@ -520,7 +520,8 @@ int main(void)
     expect(spin.text).not.toContain("NaN");
     expect(spin.text).toContain("a simulated run that decided nothing]");
     const html = await b.page();
-    expect(html).toContain("<b>This is an older run (E1), not the latest.</b> The latest attempt (E2) did not finish");
+    // Where cppcheck is on this computer, its findings are records of their own, and the runs are numbered past them.
+    expect(html).toMatch(/<b>This is an older run \(E\d+\), not the latest\.<\/b> The latest attempt \(E\d+\) did not finish/);
     expect(html).not.toMatch(/<ul class="checks measured[^"]*"><li class="ok">/);
     await rm(b.root, { recursive: true, force: true });
   }, 600_000);
