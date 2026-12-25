@@ -583,7 +583,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   const chipLines = account.split("\n").map((l) => l.trim()).filter(Boolean);
   const chipHead = /^ON THE CHIP \((.*)\):?$/.exec(chipLines[0] ?? "");
   const traceOld = trace ? trace.fingerprint !== state.fingerprint : false;
-  const notTraced = trace && !trace.ok ? (chipLines.map((l) => /^Not traced: (.*)$/.exec(l)?.[1]).find(Boolean) ?? /not traced \((.*)\)\s*$/.exec(trace.summary)?.[1] ?? "no reason was recorded").replace(/\.$/, "").slice(0, 400) : "";
+  const notTraced = trace && !trace.ok ? (chipLines.map((l) => /^Not traced: (.*)$/.exec(l)?.[1]).find(Boolean) ?? /not traced \((.*)\)\s*$/.exec(trace.summary)?.[1] ?? "no reason was recorded").replace(/\.$/, "").replace(/^([\s\S]{400}\S*)\s[\s\S]*$/, "$1 …") : "";
   // A chip was named and no trace was ever started: said in one line with what it is waiting for, so the person
   // does not look for a panel that will not come.
   const noTraceWhy = trace || !target.part || framework ? ""
