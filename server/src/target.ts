@@ -5,45 +5,71 @@
  *     that uses a name the real board lacks runs simulated and then fails to build for the board;
  *   - the fixes that worked on this board before, kept by this computer: a build that failed and then succeeded
  *     after lines were added to the project's settings is remembered with those lines;
- *   - a short account of a register trace of the board's image.
+ *   - a short account of a register trace of the board's image;
+ *   - the firmware file a person puts on the board, and how, by the way Zephyr says the board is programmed.
  *
- * Nothing here names a board, a chip or a vendor: the facts come from files and from runs.
+ * Nothing here names a board, a chip or a vendor: the facts come from files and from runs (the wording for putting
+ * firmware on a board goes by Zephyr's flash runner).
+ *
+ * The project folder can be someone else's repository. What is read from its `.deployable` is read without following
+ * a link and only in the shape Deployable writes; and what a build fix teaches is worked out from a record this
+ * computer keeps in the person's home, never from a file the folder brought with it.
  */
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { lstat, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
 import path from "node:path";
+import { buildFailureKind, findZephyr, parseYaml, zephyrBoard, type Yaml } from "./build.js";
+import { readCanvasText, removeCanvasFile, writeCanvasText } from "./canvas.js";
+import { NOT_KEPT, redactLessonText, secretName, stateRoot } from "./experience.js";
+import { privateDir, readRegular, writePrivate } from "./safefs.js";
+import { traceLimitText } from "./support.js";
 
-export interface Target { board?: string; part?: string }
+/** What the project is for. `framework` is the one plan found in the request's words ("zephyr", "arduino", "espidf"…). */
+/** `unsupportedBoard`: a board the person named that Zephyr has no definition for. It is shown, and never built for. */
+export interface Target { board?: string; part?: string; framework?: string; unsupportedBoard?: string }
 
-const file = (dir: string, name: string) => path.join(dir, ".deployable", name);
+/** A board's name as Zephyr spells one (with its qualifiers and revision). A name of another shape is not read back as a board. */
+const BOARD_NAME = /^[A-Za-z0-9_][A-Za-z0-9_./:@+-]{0,127}$/;
+/** A chip's name: one line of ordinary characters. */
+const PART_NAME = /^[^\x00-\x1f\x7f]{1,128}$/;
+/** A framework's name as plan records one: a short lower-case word. */
+const FRAMEWORK_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
 
 export async function readTarget(dir: string): Promise<Target> {
   try {
-    const t = JSON.parse(await readFile(file(dir, "target.json"), "utf8")) as Target;
-    return { ...(typeof t.board === "string" ? { board: t.board } : {}), ...(typeof t.part === "string" ? { part: t.part } : {}) };
+    const t = JSON.parse((await readCanvasText(dir, "target.json")) ?? "") as { board?: unknown; part?: unknown; framework?: unknown; unsupportedBoard?: unknown } | null;
+    if (!t || typeof t !== "object") return {};
+    return {
+      ...(typeof t.board === "string" && BOARD_NAME.test(t.board) ? { board: t.board } : {}),
+      ...(typeof t.part === "string" && PART_NAME.test(t.part) ? { part: t.part } : {}),
+      ...(typeof t.framework === "string" && FRAMEWORK_NAME.test(t.framework) ? { framework: t.framework } : {}),
+      ...(typeof t.unsupportedBoard === "string" && BOARD_NAME.test(t.unsupportedBoard) ? { unsupportedBoard: t.unsupportedBoard } : {}),
+    };
   } catch { return {}; }
 }
 
-export async function writeTarget(dir: string, t: Target): Promise<void> {
-  await mkdir(path.join(dir, ".deployable"), { recursive: true });
-  await writeFile(file(dir, "target.json"), JSON.stringify(t));
+/**
+ * Sets the board and chip the project is for. When the board changes or is dropped, the failed build kept for the
+ * old one (see noteBuildFailure) is forgotten: it has nothing left to teach. `root` is where the bench keeps its state.
+ */
+export async function writeTarget(dir: string, t: Target, root: string = stateRoot()): Promise<void> {
+  const before = await readTarget(dir);
+  await writeCanvasText(dir, ["target.json"], JSON.stringify(t));
+  if (before.board && before.board !== t.board) await forgetBuildFailure(dir, root).catch(() => undefined);
 }
 
 /** The names the simulated board gives its pretend parts, as a board file's aliases spell them. */
 export const SIMULATED_NAMES = ["led0", "led1", "led2", "led3", "sw0", "sw1", "pwm-led0", "pwm-led1", "pwm-led2", "pwm-led3"];
 
-/** The board's own file, with the files beside it that it includes. Undefined where the tree has no such board. */
+/**
+ * The board's own devicetree file, as Zephyr picks it for this name (through the tree's board.yml, so a board whose
+ * folder is named differently, a second processor or a variant each get their own file), with the files beside it
+ * that it includes. Undefined where the tree has no such board or the name does not pick one file.
+ */
 export function boardFileText(zephyrBase: string, board: string): string | undefined {
-  const name = board.split("/")[0]!.split("@")[0]!;
-  let dir: string | undefined;
-  try { dir = readdirSync(path.join(zephyrBase, "boards")).map((m) => path.join(zephyrBase, "boards", m, name)).find((d) => existsSync(d)); } catch { return undefined; }
-  if (!dir) return undefined;
-  let main = path.join(dir, `${name}.dts`);
-  if (!existsSync(main)) {
-    const other = readdirSync(dir).filter((f) => f.endsWith(".dts")).sort()[0];
-    if (!other) return undefined;
-    main = path.join(dir, other);
-  }
+  const main = zephyrBoard(zephyrBase, board)?.dts;
+  if (!main) return undefined;
   const seen = new Set<string>();
   const read = (f: string, depth: number): string => {
     if (seen.has(f) || depth > 3) return "";
@@ -56,13 +82,47 @@ export function boardFileText(zephyrBase: string, board: string): string | undef
   return read(main, 0);
 }
 
+/**
+ * Where the project's devicetree overlay for the board goes, relative to the project folder, named as Zephyr looks
+ * for it: the board and its qualifiers joined with _, without the revision (boards/nrf5340dk_nrf5340_cpuapp.overlay).
+ * A file named after the board alone is read only for a board with one chip and no variant.
+ */
+export function overlayFile(board: string): string {
+  // name//cpuapp leaves the chip out: name_cpuapp is the short form Zephyr also reads.
+  return `boards/${board.trim().replace(/@[^/]*/, "").replace(/\/+/g, "_")}.overlay`;
+}
+
+/** What the agent is told about the board before it writes code: what its own file declares, or why that is not known. */
+/**
+ * Boards whose only on-board light is one addressable RGB LED (a WS2812 or SK68xx, driven by a timed data signal on
+ * one pin) and whose Zephyr board file does not say so. Read from the makers' own board descriptions.
+ */
+const ADDRESSABLE_ONLY = /^(?:esp32s3_devkitc|esp32s3_devkitm|esp32c3_devkitm|esp32c3_devkitc|esp32c6_devkitc|esp32h2_devkitm|esp32s2_devkitc|esp32s2_saola)(?:[/@]|$)/;
+
+/** Said of a board whose LED cannot be driven as a plain pin, where the request may be counting on one. */
+const ADDRESSABLE_NOTE = (board: string) => `The LED on ${board} is an addressable RGB LED (a WS2812 or one like it): it is driven by a timed data signal (Zephyr's led_strip driver), not by setting a pin, so a gpio-leds led0 on its pin does not light it. The simulated run does not model an addressable LED either. Before writing an overlay, ask the person which light they mean: that RGB LED (written with led_strip, and not checked by a simulated run), or a plain LED they will wire to a pin they name.`;
+
+export function boardAbout(zephyrBase: string, board: string): string {
+  const b = zephyrBoard(zephyrBase, board);
+  if (!b) return `BOARD ${board}: the installed Zephyr has no board of that name, so the build for it will fail. Check the name with the person; Zephyr's names are listed at docs.zephyrproject.org under Supported Boards.`;
+  if (b.problem) return `BOARD ${board}: ${b.problem}. Ask the person which one, and give plan the full name.`;
+  const dts = boardFileText(zephyrBase, board);
+  if (!dts) return `BOARD ${board}: its devicetree file was not found in the installed Zephyr, so what it declares is not known here.`;
+  const d = boardDeclares(dts);
+  const text = boardText(board, d);
+  // A board with no plain LED of its own and an addressable one: said, so that led0 is not declared on the strip's pin.
+  return !d.has.includes("led0") && (d.strip || ADDRESSABLE_ONLY.test(board)) ? `${text}\n${ADDRESSABLE_NOTE(board)}` : text;
+}
+
 /** Which of the simulated board's names a board file declares, and whether it gives the program an analogue input. */
-export function boardDeclares(dts: string): { has: string[]; lacks: string[]; analogue: boolean } {
+export function boardDeclares(dts: string): { has: string[]; lacks: string[]; analogue: boolean; strip?: boolean } {
   const plain = dts.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
   const names = new Set<string>();
   for (const block of plain.matchAll(/\baliases\s*\{([^}]*)\}/g)) for (const a of block[1]!.matchAll(/([a-z0-9][a-z0-9-]*)\s*=/g)) names.add(a[1]!);
   const analogue = /zephyr,user\s*\{[^}]*io-channels\s*=/.test(plain);
-  return { has: SIMULATED_NAMES.filter((n) => names.has(n)), lacks: SIMULATED_NAMES.filter((n) => !names.has(n)), analogue };
+  // An addressable LED: by the alias Zephyr's samples use for one, or by the driver its node names.
+  const strip = names.has("led-strip") || /compatible\s*=\s*"(?:worldsemi,ws2812[\w-]*|apa,apa102|greeled,lpd880\d|ti,tlc5971)"/.test(plain);
+  return { has: SIMULATED_NAMES.filter((n) => names.has(n)), lacks: SIMULATED_NAMES.filter((n) => !names.has(n)), analogue, ...(strip ? { strip } : {}) };
 }
 
 /** What the agent is told about the board before it writes code. */
@@ -71,7 +131,7 @@ export function boardText(board: string, d: { has: string[]; lacks: string[]; an
   const lacks = [...d.lacks.map(spell), ...(d.analogue ? [] : ["an analogue input (io-channels under zephyr,user)"])];
   const has = [...d.has.map(spell), ...(d.analogue ? ["an analogue input under zephyr,user"] : [])];
   if (!lacks.length) return `BOARD ${board}: its own file declares every name the simulated board has.`;
-  return `BOARD ${board}: its own file declares ${has.length ? has.join(", ") : "none of the simulated board's names"}. It does not declare ${lacks.join(", ")}. The simulated board has them all, so code that uses a missing one runs simulated and then fails to build for the board. For each one the request needs, write boards/${board.split("/")[0]}.overlay declaring it, and tell the person which pin you put it on: a pin is theirs to choose. The simulated run does not read that file.`;
+  return `BOARD ${board}: its own file declares ${has.length ? has.join(", ") : "none of the simulated board's names"}. It does not declare ${lacks.join(", ")}. The simulated board has them all, so code that uses a missing one runs simulated and then fails to build for the board. For each one the request needs, write ${overlayFile(board)} declaring it (the name Zephyr looks for with this board), and tell the person which pin you put it on: a pin is theirs to choose. The simulated run does not read that file.`;
 }
 
 /* ───── fixes that worked ───── */
@@ -85,52 +145,253 @@ export function buildSignature(report: string): string | undefined {
 }
 
 const SETTINGS = /^(prj\.conf|app\.overlay|CMakeLists\.txt|Kconfig|boards\/[^/]+\.(overlay|conf))$/;
+const MAX_SETTINGS_FILE_BYTES = 1024 * 1024;
 
-/** The project's settings files (not its program): what a build fix that is no change of behaviour changes. */
+/**
+ * The project's settings files (not its program): what a build fix that is no change of behaviour changes. Only
+ * regular files of the project are read. A link at one of these names is skipped: it can lead to any file on this
+ * computer, and what it leads to would end up in a lesson.
+ */
 export async function settingsOf(dir: string): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
   const names = ["prj.conf", "app.overlay", "CMakeLists.txt", "Kconfig"];
-  try { for (const f of await readdir(path.join(dir, "boards"))) names.push(`boards/${f}`); } catch { /* no boards folder */ }
+  const boards = path.join(dir, "boards");
+  if ((await lstat(boards).catch(() => undefined))?.isDirectory()) {
+    try { for (const f of (await readdir(boards)).sort().slice(0, 200)) names.push(`boards/${f}`); } catch { /* not readable */ }
+  }
   for (const rel of names) {
     if (!SETTINGS.test(rel)) continue;
-    try { out[rel] = (await readFile(path.join(dir, rel), "utf8")).slice(0, 8000); } catch { /* not in this project */ }
+    const text = await readRegular(path.join(dir, rel), MAX_SETTINGS_FILE_BYTES);
+    if (text !== undefined) out[rel] = text.slice(0, 8000);
   }
   return out;
 }
 
-/** The lines the settings gained between a failed build and the one that succeeded, file by file. */
-export function settingsAdded(before: Record<string, string>, after: Record<string, string>): string {
+/** The part of a line before a # that is outside a quoted string. */
+function beforeHash(line: string): string {
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (c === "\\") i++;
+    else if (c === '"') quoted = !quoted;
+    else if (c === "#" && !quoted) return line.slice(0, i);
+  }
+  return line;
+}
+
+/**
+ * The lines of a settings file that set something: comments are taken out first (they are a person's notes, and
+ * nothing a build reads), each kind of file by its own rule, then each line is trimmed and the empty ones dropped.
+ */
+function settingLines(rel: string, text: string): string[] {
+  let lines: string[];
+  if (rel.endsWith(".overlay")) lines = text.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/.*$/gm, "").split("\n");
+  // In a Kconfig fragment a # starts a comment only at the start of a line, and "# CONFIG_X is not set" is a setting.
+  else if (rel.endsWith(".conf")) lines = text.split("\n").filter((l) => !/^\s*#/.test(l) || /^\s*# CONFIG_\w+ is not set\s*$/.test(l));
+  else lines = text.replace(/#\[(=*)\[[\s\S]*?\]\1\]/g, " ").split("\n").map(beforeHash);
+  return lines.map((l) => l.trim()).filter(Boolean);
+}
+
+const MAX_LESSON_LINE = 160;
+/** A quoted string longer than a name or a path is not kept: it is words, not a setting. */
+const longStrings = (s: string, most: number) => s.replace(/"(?:[^"\\]|\\.)*"?/g, (q) => (q.length > most + 2 ? `"${NOT_KEPT}"` : q));
+
+/**
+ * One added settings line as it may be kept in a lesson, or "" when it is not kept at all. A lesson is shown later
+ * to a model working on another project, so what is the project's own is taken out: the name of a setting is the
+ * lesson, its value is not. By kind of file:
+ *
+ * - Kconfig fragment (prj.conf, boards/NAME.conf): only CONFIG_NAME=value lines are kept. A string value is always
+ *   taken out; y, n and m are kept; a number is taken out when the name says it is a secret.
+ * - devicetree overlay: the value of a property whose name says it is a secret is taken out, and any long string.
+ * - CMakeLists.txt: a line that reads the environment or names a secret is dropped.
+ * - Kconfig: a default string is taken out.
+ */
+export function redactSettingLine(rel: string, line: string): string {
+  const text = line.trim();
+  // A line this long is not a setting anyone would copy.
+  if (text.length > 400) return "";
+  let kept: string;
+  if (rel.endsWith(".conf")) {
+    if (/^# CONFIG_\w+ is not set$/.test(text)) return text;
+    const m = /^(CONFIG_\w+)\s*=\s*(.*)$/.exec(text);
+    if (!m) return "";
+    const [, name, value] = m as unknown as [string, string, string];
+    if (/^[ynm]$/.test(value)) kept = `${name}=${value}`;
+    else if (value.startsWith('"')) kept = `${name}="${NOT_KEPT}"`;
+    else kept = `${name}=${secretName(name) || !/^[\w.+-]{1,40}$/.test(value) ? NOT_KEPT : value}`;
+  } else if (rel.endsWith(".overlay")) {
+    kept = longStrings(text, 48).replace(/([A-Za-z0-9,#._+-]+)(\s*=\s*)([^;]*)/g, (all: string, name: string, eq: string) => (secretName(name) ? `${name}${eq}${NOT_KEPT}` : all));
+  } else if (rel === "CMakeLists.txt") {
+    // PRIVATE, PUBLIC and INTERFACE are CMake's own words for who sees a setting.
+    if (/\$ENV\{/.test(text) || secretName(text.replace(/\b(?:PRIVATE|PUBLIC|INTERFACE)\b/g, " "))) return "";
+    kept = longStrings(text, 80);
+  } else {
+    kept = longStrings(text.replace(/\b(default\s+)"(?:[^"\\]|\\.)*"?/g, `$1"${NOT_KEPT}"`), 48);
+  }
+  return redactLessonText(kept).slice(0, MAX_LESSON_LINE).trim();
+}
+
+const lineHash = (line: string) => createHash("sha256").update(line).digest("hex");
+/** A settings file as the marks of its lines: enough to tell later which lines are new, and nothing that can be read. */
+const linesOf = (settings: Record<string, string>): Record<string, string[]> => Object.fromEntries(Object.entries(settings).map(([rel, text]) => [rel, settingLines(rel, text).map(lineHash)]));
+
+function addedSince(had: Record<string, string[]>, after: Record<string, string>): string {
   const parts: string[] = [];
   for (const [rel, text] of Object.entries(after)) {
-    const had = new Set((before[rel] ?? "").split("\n").map((l) => l.trim()));
-    const added = text.split("\n").filter((l) => l.trim() && !had.has(l.trim()));
-    if (added.length) parts.push(`${rel}${rel in before ? "" : " (new file)"}:\n${added.join("\n")}`);
+    const before = new Set(Object.hasOwn(had, rel) ? had[rel] : []);
+    const added = settingLines(rel, text).filter((l) => !before.has(lineHash(l))).map((l) => redactSettingLine(rel, l)).filter(Boolean);
+    if (added.length) parts.push(`${rel}${Object.hasOwn(had, rel) ? "" : " (new file)"}:\n${added.join("\n")}`);
   }
   return parts.join("\n").slice(0, 900);
 }
 
-interface Pending { board: string; signature: string; settings: Record<string, string> }
+/**
+ * The lines the settings gained between a failed build and the one that succeeded, file by file, as they may be kept
+ * in a lesson: without comments, and with the values that are a project's own taken out (see redactSettingLine).
+ */
+export function settingsAdded(before: Record<string, string>, after: Record<string, string>): string {
+  return addedSince(linesOf(before), after);
+}
 
-/** A failed build for the board is kept until a build succeeds: the first failure, since that is what the fix answered. */
-export async function noteBuildFailure(dir: string, board: string, report: string): Promise<void> {
-  if (existsSync(file(dir, "build-failure.json"))) return;
+/**
+ * A failed build waiting for the build that fixes it. Kept in the person's home, never in the project: a file in the
+ * project could have come with someone else's repository. It holds no line of the settings, only a mark of each.
+ */
+interface Pending { board: string; signature: string; settings: Record<string, string[]>; program: string; at: string }
+
+/** A fingerprint of the project's program (its sources, not its settings), to tell whether a fix changed it. */
+export async function programOf(dir: string): Promise<string> {
+  const hash = createHash("sha256");
+  const walk = async (rel: string, depth: number) => {
+    let entries;
+    try { entries = await readdir(path.join(dir, rel), { withFileTypes: true }); } catch { return; }
+    for (const e of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      const sub = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory() && depth < 6 && (rel || ["src", "include", "lib"].includes(e.name))) await walk(sub, depth + 1);
+      else if (e.isFile() && /\.(c|h|cc|cpp|hpp|S|s)$/.test(e.name)) hash.update(`${sub}\0`).update(await readFile(path.join(dir, sub)).catch(() => Buffer.alloc(0)));
+    }
+  };
+  await walk("", 0);
+  return hash.digest("hex");
+}
+
+const MAX_PENDING_BYTES = 1024 * 1024;
+/** Where a project's pending record is: named by a hash of where the project really is, in a folder for the person alone. */
+async function pendingFile(root: string, dir: string): Promise<string> {
+  const real = await realpath(dir).catch(() => path.resolve(dir));
+  return path.join(root, ".experience", "pending", `${createHash("sha256").update(real).digest("hex")}.json`);
+}
+
+async function readPending(file: string): Promise<Pending | undefined> {
+  try {
+    const p = JSON.parse((await readRegular(file, MAX_PENDING_BYTES)) ?? "") as Partial<Pending> | null;
+    if (!p || typeof p !== "object" || typeof p.board !== "string" || typeof p.signature !== "string" || typeof p.program !== "string" || !/^[0-9a-f]{64}$/.test(p.program)) return undefined;
+    const settings = p.settings as unknown;
+    if (!settings || typeof settings !== "object" || Array.isArray(settings) || !Object.values(settings).every((v) => Array.isArray(v) && v.every((h) => typeof h === "string"))) return undefined;
+    return { board: p.board, signature: p.signature, settings: settings as Record<string, string[]>, program: p.program, at: typeof p.at === "string" ? p.at : "" };
+  } catch { return undefined; }
+}
+
+/** A build-failure file an earlier Deployable left in the project held the settings files whole. It is never read, and is removed. */
+const dropOldRecord = (dir: string) => removeCanvasFile(dir, "build-failure.json").catch(() => undefined);
+
+/**
+ * A failed build for the board is kept until a build succeeds: the first failure, since that is what the fix answered.
+ * Only a failure in the board's settings (its devicetree or Kconfig) is kept: a missing compiler or module, or a
+ * fault in the program, is not something lines in the settings fixed. `root` is where the bench keeps its state
+ * (its workspace folder); the record goes under it, never into the project.
+ */
+export async function noteBuildFailure(dir: string, board: string, report: string, root: string = stateRoot()): Promise<void> {
+  await dropOldRecord(dir);
+  const file = await pendingFile(root, dir);
+  if ((await readPending(file))?.board === board) return;
+  const kind = buildFailureKind(report);
+  if (kind !== "devicetree" && kind !== "kconfig") return;
   const signature = buildSignature(report);
   const settings = await settingsOf(dir);
   // A folder with no project in it yet failed for want of one: there is nothing to learn from that.
   if (!signature || !("CMakeLists.txt" in settings) || !("prj.conf" in settings)) return;
-  await mkdir(path.join(dir, ".deployable"), { recursive: true });
-  await writeFile(file(dir, "build-failure.json"), JSON.stringify({ board, signature, settings } satisfies Pending));
+  await privateDir(path.dirname(path.dirname(file)));
+  await privateDir(path.dirname(file));
+  await writePrivate(file, JSON.stringify({ board, signature, settings: linesOf(settings), program: await programOf(dir), at: new Date().toISOString() } satisfies Pending));
 }
 
-/** After a build that succeeded: the lesson of the failure before it, where the settings changed in between. */
-export async function lessonOfBuild(dir: string, board: string): Promise<{ signature: string; text: string } | undefined> {
-  let pending: Pending;
-  try { pending = JSON.parse(await readFile(file(dir, "build-failure.json"), "utf8")) as Pending; } catch { return undefined; }
-  await rm(file(dir, "build-failure.json"), { force: true });
-  if (pending.board !== board) return undefined;
-  const added = settingsAdded(pending.settings, await settingsOf(dir));
+/** Forgets the failed build kept for a project: its board changed, or is no longer built for. */
+export async function forgetBuildFailure(dir: string, root: string = stateRoot()): Promise<void> {
+  await dropOldRecord(dir);
+  await rm(await pendingFile(root, dir), { force: true });
+}
+
+/**
+ * After a build that succeeded: the lesson of the failure before it, where the settings changed in between and the
+ * program did not (a fix that also changed the program cannot be put down to the settings lines alone). The failure
+ * is the one this computer noted (see noteBuildFailure), read from the bench's own folder under `root`.
+ */
+export async function lessonOfBuild(dir: string, board: string, root: string = stateRoot()): Promise<{ signature: string; text: string } | undefined> {
+  await dropOldRecord(dir);
+  const file = await pendingFile(root, dir);
+  const pending = await readPending(file);
+  await rm(file, { force: true }).catch(() => undefined);
+  if (!pending || pending.board !== board) return undefined;
+  if (pending.program !== (await programOf(dir))) return undefined;
+  const added = addedSince(pending.settings, await settingsOf(dir));
   if (!added) return undefined;
-  return { signature: pending.signature, text: `After "${pending.signature.slice(0, 110)}", the build for ${board} succeeded once these lines were added (pins in them were that project's choice): ${added.slice(0, 700)}` };
+  return {
+    signature: pending.signature,
+    text: `After "${redactLessonText(pending.signature).slice(0, 110)}", the build for ${board} succeeded once these lines were added to that project's settings. They are an example from another project: its pins, names and values were its own and are never to be copied. ${added.slice(0, 700)}`,
+  };
+}
+
+/* ───── the firmware file for the person ───── */
+
+/** Flash runners that program the board through its own USB bootloader, with no drive to copy a file onto. */
+const BOOTLOADER: Record<string, { ext: string[]; how: string }> = {
+  esp32: { ext: ["bin"], how: "This board has no USB drive to copy firmware onto. Program it over its USB serial port with Deployable's flash tool, or west flash, on a computer it is plugged into: they run esptool with the flash address this chip's image goes at. esptool by hand (pip install esptool) needs that address too; it differs between ESP32 chips, and a wrong one leaves the board not starting." },
+  bossac: { ext: ["bin"], how: "This board has no USB drive to copy firmware onto. Double-tap its reset button so it waits in its bootloader, then program it with bossac, or with Deployable's flash tool on a computer it is plugged into." },
+  teensy: { ext: ["hex"], how: "Open this file in the Teensy Loader app and press the board's program button; or use Deployable's flash tool on a computer it is plugged into." },
+  "dfu-util": { ext: ["bin"], how: "This board has no USB drive to copy firmware onto. Put it in its USB bootloader (on most boards: hold BOOT0 or BOOT while pressing reset), then program it with dfu-util, or with Deployable's flash tool on a computer it is plugged into." },
+};
+
+/** The runners a build of the board can use, the default one, and the name of its UF2 drive: from the build's runners.yaml, else the board's board.cmake. */
+async function runnersOf(dir: string, board: string): Promise<{ runners: string[]; flash?: string; drive?: string }> {
+  const yaml = await readFile(path.join(dir, "build", "zephyr", "runners.yaml"), "utf8").catch(() => "");
+  if (yaml) {
+    const y = parseYaml(yaml) as Record<string, Yaml>;
+    const runners = (Array.isArray(y.runners) ? y.runners : []).filter((r): r is string => typeof r === "string");
+    const uf2 = (y.args as Record<string, Yaml> | undefined)?.uf2;
+    const drive = (Array.isArray(uf2) ? uf2 : []).map((a) => /--board-id=(\S+)/.exec(String(a))?.[1]).find(Boolean);
+    return { runners, ...(typeof y["flash-runner"] === "string" ? { flash: y["flash-runner"] } : {}), ...(drive ? { drive } : {}) };
+  }
+  const base = findZephyr();
+  const where = base ? zephyrBoard(base, board)?.dir : undefined;
+  const cmake = where ? await readFile(path.join(where, "board.cmake"), "utf8").catch(() => "") : "";
+  const runners = [...cmake.matchAll(/boards\/common\/([\w-]+)\.board\.cmake/g)].map((m) => m[1]!);
+  const drive = /board_runner_args\(uf2\s+"--board-id=([^"]+)"/.exec(cmake)?.[1];
+  const flash = /board_set_flasher_ifnset\(([\w-]+)\)/.exec(cmake)?.[1] ?? runners[0];
+  return { runners, ...(flash ? { flash } : {}), ...(drive ? { drive } : {}) };
+}
+
+/**
+ * The firmware file a person puts on the board themselves, and how, chosen by how the board is programmed: a UF2
+ * file for a board with a UF2 bootloader drive; the board's own bootloader tool where it has no drive; otherwise
+ * the .hex (else .bin) that a debugger on the board that shows up as a USB drive takes. Undefined before a build
+ * for the board has produced one.
+ */
+export async function firmwareFor(dir: string, board: string): Promise<{ file: string; how: string } | undefined> {
+  const out = path.join(dir, "build", "zephyr");
+  const exists = async (name: string) => (await stat(path.join(out, name)).catch(() => undefined))?.isFile() ?? false;
+  const { runners, flash, drive } = await runnersOf(dir, board);
+  if ((await exists("zephyr.uf2")) && (runners.includes("uf2") || !runners.length)) {
+    return { file: path.join(out, "zephyr.uf2"), how: `Put the board in its USB bootloader: unplug it, then hold its BOOT (or BOOTSEL) button while plugging it back in; a board with no such button takes a quick double press of its reset button. A USB drive${drive ? ` named ${drive}` : ""} appears: copy this .uf2 file onto it. The board restarts with the new firmware by itself.` };
+  }
+  const own = flash ? BOOTLOADER[flash] : undefined;
+  for (const ext of own?.ext ?? ["hex", "bin"]) {
+    if (!(await exists(`zephyr.${ext}`))) continue;
+    if (own) return { file: path.join(out, `zephyr.${ext}`), how: own.how };
+    return { file: path.join(out, `zephyr.${ext}`), how: `If the board shows up as a USB drive when it is plugged in (a debugger built into the board, such as ST-LINK, DAPLink or J-Link OB, does), copy this file onto that drive; the board restarts with it. Otherwise program it with a debug probe${flash ? ` (Zephyr uses ${flash} for this board)` : ""}, or with Deployable's flash tool on a computer it is plugged into.` };
+  }
+  return undefined;
 }
 
 /* ───── the register trace, in a few lines ───── */
@@ -139,12 +400,16 @@ export interface TraceBrief { ran: boolean; reason?: string; seconds?: number; w
 
 export function traceText(board: string, r: TraceBrief): string {
   const head = `ON THE CHIP (register trace: the image built for ${board}, run on a bare processor core${r.seconds ? ` for ${r.seconds} s` : ""}; no pin, peripheral or clock is modelled, and this is not a run on the board):`;
-  if (!r.ran) return `${head}\nNot traced: ${r.reason ?? "no reason given"}.`;
+  if (!r.ran) {
+    // A trace Deployable cannot make for this chip, or on this computer, is said as that, after the reason.
+    const limit = traceLimitText(r.reason ?? "");
+    return `${head}\nNot traced: ${r.reason ?? "no reason given"}.${limit ? `\n${limit}` : ""}`;
+  }
   const peripherals = [...new Set(Object.keys(r.written ?? {}).map((k) => k.split(".")[0]!))];
   const waits = [...new Set((r.assumedWaits ?? []).map((w) => w.name))];
   return [
     head,
-    peripherals.length ? `The image wrote registers of: ${peripherals.join(", ")}. A peripheral the request needs that is missing here was never set up by this image.` : "The image wrote no register the chip's description names.",
+    peripherals.length ? `The image wrote registers of: ${peripherals.join(", ")}. Any peripheral the request needs that is not in this list was never set up by this image.` : "The image wrote no register the chip's description names.",
     r.irqNamesEnabled?.length ? `Interrupts it enabled: ${r.irqNamesEnabled.slice(0, 20).join(", ")}.` : "",
     r.console ? `Bytes it wrote to the console's data register: ${JSON.stringify(r.console.slice(0, 300))}` : "",
     r.stuck ? `It stopped in a wait on ${r.stuck.name}, which only hardware would end.` : "",

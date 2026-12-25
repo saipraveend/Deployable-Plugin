@@ -15,6 +15,15 @@
  * (`combineBoardFacts`), and the file adds the pins the code does not name and the boards it does not cover.
  */
 import { preprocess } from "./vendor.js";
+import { cleanOutput } from "./clean.js";
+
+/**
+ * A word taken from a vendor's file to be shown: a label or a signal name. The file is fetched, so the word is cut
+ * to the length such names have and cleaned of anything that draws nothing or moves the cursor; it stays one line.
+ */
+const shown = (s: string, max = 60): string => cleanOutput(s).replace(/\s+/g, " ").trim().slice(0, max);
+/** The most lines taken from one board file or header: a real board names a few dozen pins. */
+const MAX_BOARD_LINES = 400;
 
 export interface BoardSupport {
   /** The vendor's repository on GitHub that holds the code (with the folder in it, where the vendor keeps one per board); also where the bench caches it. */
@@ -104,8 +113,8 @@ export function parseNxpBoardSupport(header: string): string[] {
   const macros = [...text.matchAll(/^[ \t]*#[ \t]*define[ \t]+(\w+)\(\w*\)[ \t]+(.+)$/gm)].map((m) => ({ name: m[1]!, body: m[2]! }));
   const out: string[] = [];
   for (const name of raw.keys()) {
-    const stem = /^BOARD_(\w+?)_GPIO_PIN$/.exec(name)?.[1];
-    if (!stem) continue;
+    const stem = /^BOARD_(\w{1,40}?)_GPIO_PIN$/.exec(name)?.[1];
+    if (!stem || out.length >= MAX_BOARD_LINES) continue;
     const pin = number(resolve(name));
     const gpio = resolve(`BOARD_${stem}_GPIO`);
     const port = number(resolve(`BOARD_${stem}_GPIO_PORT`));
@@ -163,8 +172,8 @@ export function parseBoardSupport(header: string, source: string, defines: strin
   const resolve = (name: string, seen = 0): string | undefined => { const v = raw.get(name); return v === undefined ? undefined : raw.has(v) && seen < 4 ? resolve(v, seen + 1) : v; };
   const parts = new Map<string, { pin: string; names: string[] }>();
   for (const name of raw.keys()) {
-    const stem = /^(\w+?)_PIN$/.exec(name)?.[1];
-    if (!stem) continue;
+    const stem = /^(\w{1,40}?)_PIN$/.exec(name)?.[1];
+    if (!stem || parts.size >= MAX_BOARD_LINES) continue;
     const pin = /^GPIO_PIN_(\d{1,2})$/.exec(resolve(name) ?? "")?.[1];
     const port = /^GPIO([A-K])$/.exec(resolve(`${stem}_GPIO_PORT`) ?? "")?.[1];
     if (pin === undefined || !port) continue;
@@ -312,8 +321,9 @@ export function parseIoc(text: string): string[] {
   for (const raw of text.split(/\r?\n/)) {
     const m = /^(P[A-Z]\d{1,2}(?:_C)?)(?![A-Za-z0-9])[^.=]*\.(\w+)=(.*)$/.exec(raw);
     if (!m) continue;
+    if (!pins.has(m[1]!) && pins.size >= MAX_BOARD_LINES) continue;
     const e = pins.get(m[1]!) ?? {};
-    e[m[2]!] ??= m[3]!.replace(/\\(.)/g, "$1").trim();
+    e[m[2]!] ??= shown(m[3]!.replace(/\\(.)/g, "$1"));
     pins.set(m[1]!, e);
   }
   const pulls: Record<string, string> = { GPIO_PULLUP: "pull-up", GPIO_PULLDOWN: "pull-down", GPIO_NOPULL: "none" };

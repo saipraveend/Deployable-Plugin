@@ -1,336 +1,881 @@
 /**
- * The workbench: one self-contained page per project, laid out like a small IDE. Across the top, the stages of the
- * work with what each produced; below, four views: the bench (the run played back on drawn parts, with the
- * timeline), the requirements (each with the person's words it comes from and what showed it), the code, and the
- * log of every build and run. It is written from the record alone, after `plan` and after every `verify`, so
- * whoever has it open sees the same page fill in. Nothing on it is a model's judgement unless it says so.
- * An agent shows it to the person: in Claude as an artifact beside the chat, anywhere else as a file in a browser.
+ * The workbench: one self-contained page per project. At the top, what was found (how many requirements passed)
+ * and the stages of the work; then the bench, drawn as a development board whose lamps, buttons and dials play the
+ * recorded run back beside a logic-analyser timeline and the serial console; then the requirements (each with the
+ * person's words it comes from and what showed it), the code, and the log of every build and run.
+ *
+ * It is written from the record alone, after `plan` and after every `verify`, so whoever has it open sees the same
+ * page fill in. Nothing on it is a model's judgement unless it says so. It is one complete HTML document that loads
+ * nothing it needs from elsewhere (fonts are optional), so it shows the same as a file in a browser and as an
+ * artifact beside the chat in Claude, where an agent publishes it as it is.
  */
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { lstat, readdir } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { CANVAS_DIR, STEP_NAME, canvasState, readEvidenceOutput, readRequest, type EvidenceLevel, type RequirementStatus } from "./canvas.js";
-import { withQuotes, parseStated } from "./rules.js";
-import { timelineSvg, type BoardPins, type CheckResult, type SignalRun } from "./signals.js";
+import { STEP_NAME, canvasState, stepName, readEvidenceOutput, readRequest, type Evidence, type EvidenceLevel, type Link, type RequestRecord, type RequirementStatus, type RequirementView } from "./canvas.js";
+import { cleanDeep, cleanOutput, hasHidden, revealHidden } from "./clean.js";
+import { parseStated, refsOf, type Stated } from "./rules.js";
+import { canvasPath, canvasPathForRead, readRegular, writeWhole } from "./safefs.js";
+import { hideSecretValues } from "./experience.js";
+import { readTarget } from "./target.js";
+import type { BoardPins, CheckResult, SignalRun } from "./signals.js";
+import { SENSOR_CHANNELS, lineText } from "./signals.js";
 
-const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
-const WHERE: Record<EvidenceLevel, string> = { host: "on the build computer", simulated: "simulated, not on hardware", traced: "a traced run of the image, not on hardware", hardware: "on real hardware" };
-const STATUS: Record<RequirementStatus, [string, string]> = { verified: ["Passed", "ok"], failing: ["Failed", "bad"], inconclusive: ["Not decided", "todo"], stale: ["Out of date", "todo"], open: ["Not shown", "todo"] };
+/**
+ * Text as it goes into the page. Much of it comes from outside (what a program printed, a build log, names in a
+ * recording, a file a repository brought with it), and the page is published for others to open: escape sequences
+ * and characters that hide or reorder text are taken out first, then it is escaped for HTML.
+ */
+const esc = (s: unknown): string => cleanOutput(String(s ?? "")).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+/** A figure as it goes into the page: a number, whatever was stored. */
+const num = (v: unknown): number => (Number.isFinite(Number(v)) ? Number(v) : 0);
+const reEsc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const WHERE: Record<EvidenceLevel, string> = { host: "on the build computer", simulated: "in a simulated run, not on hardware", traced: "in a traced run of the image, not on hardware", hardware: "on real hardware" };
+const STATUS: Record<RequirementStatus, [string, string]> = { verified: ["Passed", "ok"], failing: ["Failed", "bad"], inconclusive: ["Not decided", "todo"], stale: ["Out of date", "todo"], open: ["Not shown", "idle"], "not-supported": ["Not checked", "idle"] };
+
+/**
+ * Text as the page shows it: the project's folder written as "." and the home folder as "~". A page is published
+ * and may be shared, and a full path names the person's account (/Users/<name>/…). A folder is known by more than
+ * one spelling (as given, made absolute, with its links resolved, and on Windows with either slash), and each is
+ * replaced, the longest first so the project's folder is not cut short to the home folder it is in.
+ */
+function pathTidier(dir: string, home: string): (text: string) => string {
+  const real = (d: string): string => { try { return realpathSync(d); } catch { return d; } };
+  const spellings = (d: string): string[] => (d ? [d, path.resolve(d), real(d)] : []).flatMap((x) => (x.includes("\\") ? [x, x.replace(/\\/g, "/")] : [x])).map((x) => (x.length > 1 ? x.replace(/[\\/]+$/, "") : x));
+  const pairs = [...spellings(dir).map((d) => [d, "."] as const), ...spellings(home).map((d) => [d, "~"] as const)]
+    .filter(([d]) => d.length > 1)
+    .filter(([d], i, all) => all.findIndex(([x]) => x === d) === i)
+    .sort((a, b) => b[0].length - a[0].length)
+    // Not inside a longer name: /home/al is not the start of /home/alice.
+    .map(([d, to]) => [new RegExp(`${reEsc(d)}(?![A-Za-z0-9_-])`, process.platform === "win32" ? "gi" : "g"), to] as const);
+  return (text) => pairs.reduce((out, [re, to]) => out.replace(re, to), text);
+}
+export function tidyPaths(text: string, dir: string, home = os.homedir()): string {
+  return pathTidier(dir, home)(text);
+}
+
+/** A board that is itself a program on this computer (Zephyr's QEMU targets, native_sim): nothing to copy a file onto. */
+export const isEmulatedBoard = (board: string): boolean => /^(?:qemu_|native_|unit_testing)/i.test(board);
 
 export interface SavedSignals { evidence: string; run: SignalRun; board?: BoardPins; checks: CheckResult[] }
 
-export async function readSignals(dir: string): Promise<SavedSignals | undefined> {
-  try { return JSON.parse(await readFile(path.join(dir, CANVAS_DIR, "signals.json"), "utf8")) as SavedSignals; } catch { return undefined; }
-}
-export async function writeSignals(dir: string, s: SavedSignals): Promise<void> {
-  await mkdir(path.join(dir, CANVAS_DIR), { recursive: true });
-  await writeFile(path.join(dir, CANVAS_DIR, "signals.json"), JSON.stringify(s) + "\n");
+const MAX_SIGNALS_BYTES = 48 * 1024 * 1024;
+/** The longest run the page plays: far above any simulated run, and long enough for a capture left on overnight. */
+const MAX_RUN_SECONDS = 1_000_000;
+const MAX_NAME = 64;
+const MAX_CHECK_TEXT = 4000;
+
+/**
+ * Whether a value read from signals.json has the shape Deployable writes, to the last field the page uses. The file
+ * can come with someone else's repository, and the page puts its figures into arithmetic and its words into HTML:
+ * a file that is off in any part is not used at all.
+ */
+function isSavedSignals(x: unknown): x is SavedSignals {
+  const obj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  const fin = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+  const time = (v: unknown): boolean => fin(v) && v >= 0;
+  const name = (v: unknown): boolean => typeof v === "string" && v.length > 0 && v.length <= MAX_NAME;
+  const list = (v: unknown, each: (e: Record<string, unknown>) => boolean): boolean => Array.isArray(v) && v.every((e) => obj(e) && each(e));
+  const maybe = (v: unknown, ok: (v: unknown) => boolean): boolean => v === undefined || ok(v);
+  if (!obj(x) || typeof x.evidence !== "string" || !/^E\d{1,9}$/.test(x.evidence)) return false;
+  const run = x.run;
+  if (!obj(run) || !fin(run.seconds) || !(run.seconds > 0) || run.seconds > MAX_RUN_SECONDS) return false;
+  const pin = (e: Record<string, unknown>) => name(e.name) && time(e.ms) && (e.level === 0 || e.level === 1) && maybe(e.waiting, (w) => typeof w === "boolean");
+  if (!list(run.pins, pin) || !list(run.inputs, pin)) return false;
+  if (!list(run.lines, (e) => typeof e.text === "string" && maybe(e.source, (s) => typeof s === "string") && maybe(e.ms, time))) return false;
+  if (!maybe(run.pwm, (v) => list(v, (e) => name(e.name) && time(e.ms) && fin(e.periodUs) && fin(e.pulseUs)))) return false;
+  if (!maybe(run.analog, (v) => list(v, (e) => name(e.name) && time(e.ms) && fin(e.mv)))) return false;
+  if (!maybe(run.names, (v) => Array.isArray(v) && v.every(name))) return false;
+  if (!maybe(run.sensors, (v) => list(v, (e) => name(e.name) && name(e.channel) && time(e.ms) && fin(e.value) && maybe(e.rampMs, time)))) return false;
+  if (!maybe(run.typed, (v) => list(v, (e) => time(e.ms) && typeof e.text === "string" && e.text.length <= 4000))) return false;
+  if (!list(x.checks, (e) => typeof e.text === "string" && e.text.length <= MAX_CHECK_TEXT && typeof e.pass === "boolean")) return false;
+  return maybe(x.board, (b) => obj(b) && list(b.pins, (e) => name(e.name) && maybe(e.label, (l) => typeof l === "string" && l.length <= 200)));
 }
 
 /**
- * A run thinned for showing: a PWM output set a hundred times a second gives thousands of points that no drawing
- * needs, and the page is read by an agent before it is published, so its size is the person's cost. Settings that
- * repeat the one before are dropped, and what is left is thinned evenly to a few hundred. The record keeps it all.
+ * The last run as the page plays it. Undefined when there is none, when the file is not a regular file inside the
+ * project's own .deployable (a link is never read through), or when it is not in the shape writeSignals writes.
  */
-function slim(s: SavedSignals | undefined): SavedSignals | undefined {
-  if (!s) return s;
-  const thin = <T>(list: T[], max: number): T[] => (list.length <= max ? list : list.filter((_, i) => i % Math.ceil(list.length / max) === 0 || i === list.length - 1));
-  const names = [...new Set((s.run.pwm ?? []).map((e) => e.name))];
-  const pwm = names.flatMap((n) => thin((s.run.pwm ?? []).filter((e) => e.name === n).filter((e, i, all) => i === 0 || e.pulseUs !== all[i - 1]!.pulseUs || e.periodUs !== all[i - 1]!.periodUs), 160));
-  const pinNames = [...new Set(s.run.pins.map((e) => e.name))];
-  const pins = pinNames.flatMap((n) => { const own = s.run.pins.filter((e) => e.name === n); return own.length > 400 ? own.slice(0, 400) : own; });
-  return { ...s, run: { ...s.run, pwm, pins: pins.sort((a, b) => a.ms - b.ms), lines: s.run.lines.slice(0, 300) } };
+export async function readSignals(dir: string): Promise<SavedSignals | undefined> {
+  try {
+    const at = await canvasPathForRead(dir, "signals.json");
+    const text = at ? await readRegular(at, MAX_SIGNALS_BYTES) : undefined;
+    if (text === undefined) return undefined;
+    const value: unknown = JSON.parse(text);
+    return isSavedSignals(value) ? value : undefined;
+  } catch { return undefined; }
+}
+export async function writeSignals(dir: string, s: SavedSignals): Promise<void> {
+  await writeWhole(await canvasPath(dir, "signals.json"), JSON.stringify({ ...s, run: slimRun(s.run) }) + "\n");
 }
 
-const SOURCES = ["src/main.c", "src/main.cpp", "prj.conf", "CMakeLists.txt", "app.overlay", "platformio.ini"];
-/** Source text with line numbers; comments are dimmed, which is all the colouring a reader needs to find the code. */
-function listing(text: string): string {
-  const lines = (text.length > 16000 ? `${text.slice(0, 16000)}\n/* … the file goes on … */` : text).replace(/\s+$/, "").split("\n");
-  let inBlock = false;
-  return lines.map((raw, i) => {
-    const line = esc(raw);
-    let out = line;
-    if (inBlock) { out = `<i>${line}</i>`; if (raw.includes("*/")) inBlock = false; }
-    else if (/^\s*(\/\/|#\s|#$)/.test(raw)) out = `<i>${line}</i>`;
-    else if (raw.includes("/*")) { const at = line.indexOf("/*"); out = `${line.slice(0, at)}<i>${line.slice(at)}</i>`; if (!raw.includes("*/")) inBlock = true; }
-    else if (raw.includes("//")) { const at = line.indexOf("//"); out = `${line.slice(0, at)}<i>${line.slice(at)}</i>`; }
-    return `<span class="ln">${i + 1}</span>${out}`;
-  }).join("\n");
-}
-
-export async function writeResultPage(dir: string, projectName: string, checked: boolean): Promise<{ path: string; summary: string }> {
-  const state = await canvasState(dir);
-  const request = await readRequest(dir);
-  const signals = slim(await readSignals(dir));
-  const ledger = new Map(state.evidence.map((e) => [e.id, e]));
-  const onHardware = state.requirements.filter((r) => r.status === "verified" && r.level === "hardware").length;
-  const passed = state.counts.verified;
-  const failed = state.counts.failing;
-  const total = state.requirements.length;
-  const stated = request ? parseStated(request.stated.map((x) => (/^STATED\s*:/i.test(x) ? x : `STATED: ${x}`)).join("\n")) : [];
-  /** A source as the person reads it: their own words, and their answers. */
-  const source = (from: string): string => {
-    if (!request) return from;
-    return withQuotes(from, stated, request.request).split(",").map((x) => x.trim()).filter(Boolean).map((part) => {
-      const q = /^S\d+ "(.*)"$/.exec(part);
-      if (q) return `your words "${q[1]}"`;
-      const a = /^A(\d+)$/i.exec(part);
-      const ans = a ? request.answers[Number(a[1]) - 1] : undefined;
-      return ans ? `your answer "${ans.answer}"` : part;
-    }).join("; ");
+/** A pin with more changes than this is kept for the page as its high time in each slice of the run (see slimRun). */
+const KEEP_CHANGES = 20_000;
+/**
+ * A run is read whole, up to about a million pin changes, and its checks are decided from every one of them. The page
+ * draws a pin with more than DENSE changes as BINS bands of the time it spent high, so a pin busier than KEEP_CHANGES
+ * is kept here as that high time in each of BINS × 25 slices: a pulse at the start of each slice, as long as the
+ * pin was high in it. It draws and plays as the raw changes do, and signals.json stays small.
+ */
+export function slimRun(run: SignalRun): SignalRun {
+  const slices = BINS * 25; // at most 12,000 changes kept for a pin, fewer than KEEP_CHANGES
+  const total = Math.max(1, runSeconds(run.seconds) * 1000);
+  const w = total / slices;
+  const slim = (events: SignalRun["pins"]): SignalRun["pins"] => {
+    const byName = new Map<string, SignalRun["pins"]>();
+    for (const e of events) {
+      const list = byName.get(e.name);
+      if (list) list.push(e);
+      else byName.set(e.name, [e]);
+    }
+    if (![...byName.values()].some((l) => l.length > KEEP_CHANGES)) return events;
+    const out: SignalRun["pins"] = [];
+    for (const [name, list] of byName) {
+      if (list.length <= KEEP_CHANGES) { out.push(...list); continue; }
+      // The same reading of the changes as binary(): the level before the first, then a flip at each.
+      const ev = list.filter((e, i) => i === 0 || e.level !== list[i - 1]!.level);
+      const atStart = ev.filter((e) => e.ms <= 0).pop();
+      const v0 = atStart ? atStart.level : ((1 - ev[0]!.level) as 0 | 1);
+      const high = new Float64Array(slices);
+      const fill = (a: number, b: number) => {
+        for (let i = Math.floor(a / w); i < slices && i * w < b; i++) high[i]! += Math.max(0, Math.min(b, (i + 1) * w) - Math.max(a, i * w));
+      };
+      let level: number = v0;
+      let from = 0;
+      for (const at of [...ev.filter((e) => e.ms > 0).map((e) => e.ms), total]) { if (level) fill(from, Math.min(at, total)); from = at; level = 1 - level; }
+      // The level at 0 ms is the first slice's: binary() reads the change at 0 ms as the level before the first flip.
+      let now: 0 | 1 = high[0]! / w > 0.0005 ? 1 : 0;
+      out.push({ name, ms: 0, level: now });
+      const set = (ms: number, to: 0 | 1) => { if (now !== to) { out.push({ name, ms: Math.round(ms * 1e4) / 1e4, level: to }); now = to; } };
+      for (let i = 0; i < slices; i++) {
+        const share = high[i]! / w;
+        if (share >= 0.9995) set(i * w, 1);
+        else if (share <= 0.0005) set(i * w, 0);
+        else { set(i * w, 1); set(i * w + high[i]!, 0); }
+      }
+    }
+    return out;
   };
+  return { ...run, pins: slim(run.pins), inputs: slim(run.inputs) };
+}
 
-  // ── The code ──
-  const files: { rel: string; text: string }[] = [];
-  for (const rel of SOURCES) { try { files.push({ rel, text: await readFile(path.join(dir, rel), "utf8") }); } catch { /* not in this project */ } }
-  const mainFile = files.find((f) => /main\.c(pp)?$/.test(f.rel));
+/**
+ * A run's length as the page reckons with it: a positive, finite number of seconds. The page divides by it and steps
+ * along it, so a length of 0, or one that is not a number, would never finish drawing.
+ */
+const runSeconds = (seconds: unknown): number => (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, 1e9) : 0.001);
 
-  // ── The stages ──
-  const builds = state.evidence.filter((e) => e.kind === "build");
-  const lastBuild = builds.at(-1);
-  const boardBuild = builds.filter((e) => e.ok && typeof e.detail.board === "string" && !/^native_/.test(String(e.detail.board))).at(-1);
-  const simulated = signals ? ledger.get(signals.evidence) : undefined;
-  type Stage = { name: string; state: "done" | "now" | "bad" | "wait"; note: string };
-  const stages: Stage[] = [
-    { name: "Request", state: request ? "done" : "now", note: request ? `${request.answers.length ? `${request.answers.length} answer${request.answers.length === 1 ? "" : "s"}` : "recorded"}` : "not recorded" },
-    { name: "Requirements", state: !total ? "wait" : checked ? "done" : "now", note: !total ? "none yet" : `${total}, ${checked ? "held to your words" : "not yet checked"}` },
-    { name: "Code", state: mainFile ? "done" : total && checked ? "now" : "wait", note: mainFile ? `${mainFile.text.split("\n").length} lines` : "not written" },
-    { name: "Run", state: signals ? (failed ? "bad" : "done") : mainFile ? "now" : "wait", note: signals ? `${signals.run.seconds} s ${simulated?.level === "hardware" ? "recorded on the board" : "on pretend pins"}` : "not run" },
-  ];
-  // The last two belong to a real board: they are shown once one has been built for. A cloud session cannot reach
-  // a board, so the last stage is the person's: they copy the file on and say what they see.
-  const seen = state.requirements.filter((r) => r.links.some((l) => l.by === "user" && l.verdict === "pass")).length;
-  if (lastBuild && typeof lastBuild.detail.board === "string" && !/^native_/.test(String(lastBuild.detail.board))) {
-    stages.push({ name: "Board build", state: boardBuild ? "done" : "bad", note: boardBuild ? `${String(boardBuild.detail.board)}, file ready` : "failed" });
-    stages.push({ name: "On your board", state: onHardware || seen ? "done" : boardBuild ? "now" : "wait", note: onHardware ? `${onHardware} shown by a recording` : seen ? `${seen} seen by you` : boardBuild ? "copy the file on, then say what you see" : "after the build" });
+// ── The run, as the page plays it ───────────────────────────────────────────────────────────────────────────────
+
+/**
+ * One row of the bench. A pin is its level at the start and the times it changed (levels alternate). A pin that
+ * changes so often that its every edge would not fit (a fast blink, software PWM) is kept as the share of each
+ * slice of the run it spent high: drawn as a band, and played back as a lamp at that brightness, as an eye sees it.
+ * PWM outputs and analogue inputs are steps of [ms, value]. The record keeps everything; this is for showing.
+ */
+export interface Series {
+  n: string; k: "led" | "pwm" | "btn" | "ain" | "sen"; c?: string; v0?: number; t?: number[]; w?: number; b?: number[]; p?: [number, number][];
+  /** A pretend sensor's readings: their unit, the least and greatest value of the row, and the figures a check measures a delay from. */
+  u?: string; lo?: number; hi?: number; th?: number[];
+}
+const DENSE = 400;
+const BINS = 240;
+const COLOURS: Record<string, string> = { red: "#ff453a", green: "#32d74b", yellow: "#ffd60a", blue: "#0a84ff", orange: "#ff9f0a", white: "#f2f2f7" };
+
+function binary(events: { ms: number; level: number }[], seconds: number): Pick<Series, "v0" | "t" | "w" | "b"> {
+  const ev = events.filter((e, i) => i === 0 || e.level !== events[i - 1]!.level);
+  // The level at the start is the last one set at 0 ms (a pin configured low, then set high at boot, both at 0 ms),
+  // or else the one before the first change.
+  const atStart = ev.filter((e) => e.ms <= 0).pop();
+  const v0 = atStart ? atStart.level : ev[0] ? 1 - ev[0].level : 0;
+  const t = ev.filter((e) => e.ms > 0).map((e) => Math.round(e.ms * 1000) / 1000);
+  if (t.length <= DENSE) return { v0, t };
+  const total = Math.max(1, runSeconds(seconds) * 1000);
+  const w = total / BINS;
+  const high = new Array<number>(BINS).fill(0);
+  let level = v0;
+  let from = 0;
+  const fill = (a: number, b: number) => {
+    for (let i = Math.floor(a / w); i < BINS && i * w < b; i++) high[i]! += Math.max(0, Math.min(b, (i + 1) * w) - Math.max(a, i * w));
+  };
+  for (const at of [...t, total]) { if (level) fill(from, Math.min(at, total)); from = at; level = 1 - level; }
+  return { w: Math.round(w * 1000) / 1000, b: high.map((h) => Math.round((100 * h) / w)) };
+}
+
+function steps<T>(list: T[], max: number): T[] {
+  return list.length <= max ? list : list.filter((_, i) => i % Math.ceil(list.length / max) === 0 || i === list.length - 1);
+}
+
+/** The run as the page needs it: outputs, inputs, printed lines. Small enough to read before it is published. */
+export function benchData(s: SavedSignals, words: string): { s: number; x: Series[]; l: [number, string][]; y?: [number, string][]; untimed: number } {
+  const run = s.run;
+  const seconds = runSeconds(run.seconds);
+  const colour = (name: string, i: number): string => {
+    // A PWM output that drives an LED has no label of its own: pwm_led0 is the board's led0, lit by a timer.
+    const twin = /^pwm[-_]?(led\d+)$/i.exec(name)?.[1]?.toLowerCase();
+    const label = (s.board?.pins.find((p) => p.name === name)?.label ?? s.board?.pins.find((p) => twin !== undefined && p.name === twin)?.label ?? "").toLowerCase();
+    const n = reEsc(name.toLowerCase());
+    const names = Object.keys(COLOURS).join("|");
+    const near = new RegExp(`\\b(${names})\\b[^.;]{0,30}\\b${n}\\b|\\b${n}\\b[^.;]{0,30}?\\b(${names})\\b`).exec(words);
+    const c = near?.[1] ?? near?.[2] ?? Object.keys(COLOURS).find((k) => label.includes(k)) ?? ["red", "green", "yellow", "blue"][i % 4]!;
+    return COLOURS[c]!;
+  };
+  const x: Series[] = [];
+  const outs = [...new Set(run.pins.map((p) => p.name))];
+  outs.slice(0, 8).forEach((n, i) => x.push({ n, k: "led", c: colour(n, i), ...binary(run.pins.filter((p) => p.name === n), seconds) }));
+  for (const [i, n] of [...new Set((run.pwm ?? []).map((p) => p.name))].slice(0, 4).entries()) {
+    const own = (run.pwm ?? []).filter((p) => p.name === n).map((p) => [Math.round(p.ms * 10) / 10, p.periodUs ? Math.round((1000 * p.pulseUs) / p.periodUs) / 10 : 0] as [number, number]);
+    x.push({ n, k: "pwm", c: colour(n, outs.length + i), p: steps(own.filter((e, j) => j === 0 || e[1] !== own[j - 1]![1]), 240) });
   }
-  const rail = `<ol class="rail">${stages.map((s) => `<li class="${s.state}"><span class="dot">${s.state === "done" ? "✓" : s.state === "bad" ? "!" : ""}</span><b>${s.name}</b><small>${esc(s.note)}</small></li>`).join("")}</ol>`;
-  const headline = !request ? "Waiting for a request" : !total ? "Request recorded" : !signals ? (checked ? `${total} requirement${total === 1 ? "" : "s"} ready for your approval` : `${total} requirement${total === 1 ? "" : "s"} not yet checked`) : failed ? `${failed} of ${total} requirement${total === 1 ? "" : "s"} failing` : `${passed} of ${total} requirement${total === 1 ? "" : "s"} passed`;
-  const sub = signals ? (onHardware ? `${onHardware} shown on real hardware by a recording.` : seen ? `Shown in a simulated run. ${seen} seen by you on the board.` : "Shown in a simulated run, not on real hardware.") : request ? "No code has been run yet." : "";
+  // A button is shown when the run pressed it; its resting level, set at the start, says nothing.
+  const pressed = [...new Set(run.inputs.filter((p) => p.ms > 1).map((p) => p.name))].slice(0, 4);
+  for (const n of pressed) x.push({ n, k: "btn", ...binary(run.inputs.filter((p) => p.name === n), seconds) });
+  for (const n of [...new Set((run.analog ?? []).map((a) => a.name))].slice(0, 2)) x.push({ n, k: "ain", p: steps((run.analog ?? []).filter((a) => a.name === n).map((a) => [a.ms, a.mv] as [number, number]), 120) });
+  // What the run gave a pretend sensor drove the program as much as a button does: a row of its readings, with the
+  // figure any check measures a delay from (above or below it) drawn across it.
+  const round = (v: number) => Math.round(v * 1000) / 1000;
+  for (const key of [...new Set((run.sensors ?? []).map((e) => `${e.name} ${e.channel}`))].slice(0, 3)) {
+    const [n, channel] = key.split(" ") as [string, string];
+    const own = (run.sensors ?? []).filter((e) => e.name === n && e.channel === channel).sort((a, b) => a.ms - b.ms);
+    // The value starts at 0, as the pretend parts do. A ramp is drawn as short steps along its line.
+    const p: [number, number][] = [[0, 0]];
+    let cur = 0;
+    for (const e of own) {
+      const ramp = e.rampMs ?? 0;
+      if (ramp > 0) for (let k = 1; k <= 12; k++) p.push([round(e.ms + (ramp * k) / 12), round(cur + ((e.value - cur) * k) / 12)]);
+      else p.push([round(e.ms), round(e.value)]);
+      cur = e.value;
+    }
+    const th = [...new Set(s.checks.flatMap((c) => {
+      const k = c.check as { after?: unknown; above?: unknown; below?: unknown } | undefined;
+      if (!k || (k.after !== n && k.after !== `${n}.${channel}`)) return [];
+      return [k.above, k.below].filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+    }))].slice(0, 4);
+    const values = [...p.map((e) => e[1]), ...th];
+    x.push({ n: (run.sensors ?? []).some((e) => e.name === n && e.channel !== channel) ? `${n}.${channel}` : n, k: "sen", p: steps(p, 240), u: SENSOR_CHANNELS[channel] ?? "", lo: Math.min(...values), hi: Math.max(...values), ...(th.length ? { th } : {}) });
+  }
+  const timed = run.lines.filter((l) => l.ms !== undefined);
+  // What the run typed on the console, each line at its moment.
+  const typed = (run.typed ?? []).slice(0, 100).map((t) => [round(t.ms), t.text.replace(/[\r\n]+$/, "").slice(0, 160)] as [number, string]);
+  return { s: seconds, x, l: timed.slice(0, 200).map((l) => [l.ms!, lineText(l).slice(0, 160)]), ...(typed.length ? { y: typed } : {}), untimed: run.lines.length - timed.length };
+}
+
+// ── The code ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+const CODE_EXT = new Set([".c", ".h", ".cpp", ".hpp", ".cc", ".ino", ".rs", ".py", ".toml", ".conf", ".defaults", ".overlay", ".dts", ".dtsi", ".txt", ".ini", ".s", ".ld", ".yml", ".yaml", ".v", ".sv", ".vhd", ".vhdl", ".pcf", ".xdc", ".lpf", ".ioc"]);
+const CODE_NAMES = /^(CMakeLists\.txt|prj\.conf|Kconfig.*|Makefile|platformio\.ini|Cargo\.toml|sdkconfig\.defaults|app\.overlay|.*\.(c|h|cpp|hpp|cc|ino|rs|py|conf|overlay|dtsi?|s|ld|v|sv|vhdl?|pcf|xdc|lpf))$/i;
+/** The file a person would open first: the program's entry, by the names the frameworks give it. */
+const MAIN_FILE = /(^|\/)(main\.(c|cpp|cc|rs|py)|code\.py|[^/]+\.(?:ino|v|sv|vhdl?))$/i;
+
+/** A file whose name says it holds secrets (secrets.h, credentials.conf, private_key.c) is not put on the page at all. */
+const SECRET_FILE = /secret|credential|passw|token|private|(?:^|[._-])(?:api[._-]?)?keys?(?:[._-]|$)/i;
+/** A setting's name that says its value is a password, a key or a token: any value it is given is hidden. */
+const SECRET_SURE = /(?<!BY|LOW|HIGH|BAND|ALL)PASS(?!IVE|THROUGH|ED|ES)|PWD|PSK|SECRET|TOKEN|API_?KEY|PRIVATE|CREDENTIAL/i;
+/** A name that often holds a secret and often does not (a key of a keypad): hidden when its value is written out as text or bytes. */
+const SECRET_MAYBE = /KEY(?!MAP|CODE|BOARD|PAD|S?_?(?:UP|DOWN|LEFT|RIGHT|PRESS|RELEASE))|AUTH|CERT/i;
+export const HIDDEN_VALUE = '"(hidden)"';
+
+/**
+ * A source file as the page shows it: the values of settings named like passwords, keys or tokens replaced by
+ * "(hidden)". The page is published and can be shared, and a Wi-Fi password in prj.conf is no part of what it is
+ * for. Only the page is changed: the file on disk, and what is compiled, are not. Returns how many values were hidden.
+ */
+export function hideSecrets(rel: string, source: string): { text: string; hidden: number } {
+  let hidden = 0;
+  const hide = (keep: string): string => { hidden++; return `${keep}${HIDDEN_VALUE}`; };
+  const sure = (name: string) => SECRET_SURE.test(name);
+  const maybe = (name: string) => SECRET_MAYBE.test(name);
+  const settings = /\.(conf|ini|defaults|toml)$/i.test(rel);
+  const literal = (v: string) => /^["'<{]|^[+-]?\d/.test(v);
+  const written = (v: string) => /^["'{]|^0x[0-9a-f]{8,}/i.test(v);
+  let text = source
+    // Bytes written out in braces, over as many lines as they take: uint8_t aes_key[16] = { 0x01, … };
+    .replace(/((?<![\w-])([A-Za-z_]\w*)\s*\[[^\]\n]*\]\s*=\s*)\{[^}]*\}/g, (all: string, keep: string, name: string) => (sure(name) || maybe(name) ? hide(keep) : all))
+    // #define NAME value, with the lines a value is carried over.
+    .replace(/^([ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+)((?:[^\n]*\\\n)*[^\n]+)$/gm, (all: string, keep: string, name: string, value: string) => (sure(name) || (maybe(name) && written(value)) ? hide(keep) : all))
+    // name = value. In a settings file any value of such a name; in code only one written out, so `token = next(p)` stays.
+    .replace(/((?<![\w-])([A-Za-z_][\w-]*)(?:\s*\[[^\]\n]*\])?\s*(?<![=!<>+\-*/|&^%])=(?!=)\s*)("(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|<[^>\n]*>|[^\s;,)]+)/g, (all: string, keep: string, name: string, value: string) => {
+      if (value === HIDDEN_VALUE || (/^CONFIG_/.test(name) && /^[ynm]$/.test(value))) return all;
+      if (sure(name) ? settings || literal(value) : maybe(name) && /^["']/.test(value)) return hide(keep);
+      return all;
+    });
+  if (/\.ya?ml$/i.test(rel)) text = text.replace(/^(\s*(?:-\s+)?["']?([A-Za-z_][\w-]*)["']?\s*:[ \t]+)(\S.*)$/gm, (all: string, keep: string, name: string, value: string) => (sure(name) || (maybe(name) && (/^["']/.test(value) || value.length >= 16)) ? hide(keep) : all));
+  return { text, hidden };
+}
+
+interface SourceFile { rel: string; text: string; hidden: number; marked: boolean }
+
+/**
+ * The firmware's own files, main first, within a size the page can carry. Only regular files inside the project are
+ * read: a link is never read through, so a file from outside the project cannot be copied into a page that is then
+ * published. `leftOut` counts the files not shown because their names say they hold secrets.
+ */
+async function sources(dir: string): Promise<{ files: SourceFile[]; leftOut: number }> {
+  const found: string[] = [];
+  let leftOut = 0;
+  const walk = async (rel: string, depth: number) => {
+    let items;
+    try { items = await readdir(path.join(dir, rel), { withFileTypes: true }); } catch { return; }
+    for (const it of items.sort((a, b) => a.name.localeCompare(b.name))) {
+      const r = rel ? `${rel}/${it.name}` : it.name;
+      // A folder or file that is a link reads as neither here, so the walk never leaves the project.
+      if (it.isDirectory() && depth < 3 && !it.name.startsWith(".") && !/^(build|out|dist|target|node_modules|twister-out)$/.test(it.name)) await walk(r, depth + 1);
+      else if (it.isFile() && CODE_NAMES.test(it.name) && CODE_EXT.has(path.extname(it.name).toLowerCase())) {
+        if (SECRET_FILE.test(it.name)) leftOut++;
+        else found.push(r);
+      }
+    }
+  };
+  await walk("", 0);
+  const rank = (r: string) => (MAIN_FILE.test(r) ? 0 : /^src\//.test(r) ? 1 : /^include\//.test(r) ? 2 : r === "prj.conf" ? 3 : r === "CMakeLists.txt" ? 4 : 5);
+  const files: SourceFile[] = [];
+  let budget = 30_000;
+  for (const rel of found.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b)).slice(0, 10)) {
+    if (budget <= 0) break;
+    const raw = await readRegular(path.join(dir, rel), 2 * 1024 * 1024).catch(() => undefined);
+    if (raw === undefined || raw.includes("\0")) continue;
+    const cap = Math.min(12_000, budget);
+    const cut = raw.length > cap ? `${raw.slice(0, cap)}\n… (the file goes on)` : raw;
+    const { text, hidden } = hideSecrets(rel, cut);
+    budget -= text.length;
+    // Characters that hide or reorder text are shown as what they are, so the code read here is the code compiled.
+    files.push({ rel, text: revealHidden(text).replace(/\s+$/, ""), hidden, marked: hasHidden(cut) });
+  }
+  return { files, leftOut };
+}
+
+// ── Reading the record for a person ─────────────────────────────────────────────────────────────────────────────
+
+/** Where a requirement comes from, in the person's own words: the statements and answers its `from` names. */
+function sourceText(from: string | undefined, request: RequestRecord | undefined, stated: Stated[]): string {
+  if (!from) return "";
+  if (!request) return from;
+  const refs = refsOf(from);
+  const parts = [
+    ...[...from.matchAll(/["“«]([^"“”«»]+)["”»]/g)].map((m) => `your words “${m[1]}”`),
+    ...refs.s.map((n) => { const s = stated.find((x) => x.n === n); return s ? `your words “${s.quote}”` : `S${n}`; }),
+    ...refs.a.map((n) => { const a = request.answers[n - 1]; return a ? `your answer “${a.answer}”` : `A${n}`; }),
+  ];
+  return parts.length ? parts.join(" and ") : from;
+}
+
+/** A run's checks as a list: from the structured result where the link has one, else read from its note. */
+function checkItems(link: Link | undefined): { text: string; pass: boolean | undefined }[] {
+  if (!link || link.by === "user") return [];
+  if (link.checks?.length) return link.checks.map((c) => ({ text: c.text.replace(/^(PASS|FAIL) /, ""), pass: c.pass }));
+  if (!link.note) return [];
+  // Older records: one note, the checks joined with "; ". A part with no PASS or FAIL in front belongs to the one before.
+  const items: { text: string; pass: boolean | undefined }[] = [];
+  for (const part of link.note.split(/; (?=PASS |FAIL |pin |PWM |lines )/)) {
+    const pass = /^PASS /.test(part) ? true : /^FAIL /.test(part) ? false : link.verdict === "fail" && /^(pin|PWM|lines) /.test(part) ? false : undefined;
+    items.push({ text: part.replace(/^(PASS|FAIL) /, ""), pass });
+  }
+  return items;
+}
+
+/** What an emulator is called on the page. */
+const ENGINE_NAME: Record<string, string> = { qemu: "QEMU", renode: "Renode" };
+/** The emulator of a run that was not on Zephyr's pretend pins ("QEMU (olimex-stm32-h405)"), or undefined for one that was. */
+function emulatorOf(ev: Evidence | undefined): string | undefined {
+  const engine = ev?.kind === "simulate" && typeof ev.detail.engine === "string" ? ev.detail.engine : "";
+  if (!engine || engine === "native_sim") return undefined;
+  const machine = typeof ev!.detail.machine === "string" && ev!.detail.machine ? ` (${ev!.detail.machine})` : "";
+  return `${ENGINE_NAME[engine] ?? engine}${machine}`;
+}
+
+/** What kind of run a record is, in the words the page uses for it. A run of the program on an emulated chip is not called pretend pins. */
+function runWords(ev: Evidence): string {
+  const emulator = emulatorOf(ev);
+  if (emulator) return `an emulated run of the program on ${emulator}, not on hardware`;
+  if (ev.kind === "simulate" && ev.level === "simulated") return "a simulated run on pretend pins, not on hardware";
+  const step = STEP_NAME[ev.kind];
+  return `${/^[aeiou]/i.test(step) ? "an" : "a"} ${step} ${WHERE[ev.level]}`;
+}
+
+function howShown(r: RequirementView, last: Link | undefined, ev: Evidence | undefined, noBoard = false): string {
+  // With no board named there is no firmware to try yet: the person is told what it takes, not sent to a board.
+  if (!last || !ev) return r.method !== "manual" ? "No run has shown this yet." : noBoard ? "Only you can check this, on a real board. Tell Claude which board you have to get a firmware file for it." : "Only you can check this, at the board. Tell Claude what you see.";
+  if (last.by === "user") return `You checked this at the board: ${last.verdict === "pass" ? "it works" : last.verdict === "fail" ? "it does not work" : "it could not be told"}${last.note ? ` (“${last.note}”)` : ""}.`;
+  // Lines read from a serial port are timed by this computer, not by the board: said wherever a rule used them.
+  const by = last.by !== "check" ? "Decided by the agent's judgement, not by a rule"
+    : ev.kind === "serial" ? "Decided by a rule from the lines the board sent. Where a check times them, the times are when each line reached this computer's serial port (host arrival times, with the USB link's own jitter of a few ms), not the board's own clock"
+    : "Decided by a rule from the run's own figures";
+  return `Shown by ${ev.id}, ${runWords(ev)}. ${by}.${r.status === "stale" ? " The code has changed since, so it needs running again." : ""}`;
+}
+
+/** How a framework other than Zephyr is written on the page. */
+const FRAMEWORK_NAME: Record<string, string> = { arduino: "Arduino", espidf: "ESP-IDF", platformio: "PlatformIO", stm32cube: "STM32Cube HAL", freertos: "FreeRTOS", mbed: "Mbed", rust: "Rust", micropython: "MicroPython", circuitpython: "CircuitPython", picosdk: "Pico SDK", baremetal: "bare metal", linux: "Linux", hdl: "Verilog or VHDL (FPGA)" };
+
+/**
+ * What the page is told that is not in the project's record. `boardBuildBlocked`: why a build for the planned board
+ * is not possible on this computer (no compiler for its chip), in a sentence; nothing is recorded for a build that
+ * was never run, so the caller says it.
+ */
+export interface PageFacts { boardBuildBlocked?: string }
+
+// ── The page ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Whether the build left a file a person can put on a board (not only the .elf an emulator or a debugger takes). */
+async function hasFirmware(dir: string): Promise<boolean> {
+  for (const ext of ["uf2", "hex", "bin"]) if ((await lstat(path.join(dir, "build", "zephyr", `zephyr.${ext}`)).catch(() => undefined))?.isFile()) return true;
+  return false;
+}
+
+/** The last lines of a step's output, as a console on the page shows them. */
+const lastLines = (text: string, n: number): string => text.trim().split("\n").filter((l) => l.trim() && l.length < 300).slice(-n).join("\n");
+
+export async function writeResultPage(dir: string, projectName: string, checked: boolean, facts: PageFacts = {}): Promise<{ path: string; summary: string; title: string; bytes: number }> {
+  const [state, request, savedFile, target, code] = await Promise.all([canvasState(dir), readRequest(dir), readSignals(dir), readTarget(dir), sources(dir)]);
+  const files = code.files;
+  const tidy = pathTidier(dir, os.homedir());
+  /** Any text of the record, as it goes into the page: paths shortened, hidden characters out, escaped. */
+  const show = (text: unknown): string => esc(tidy(String(text ?? "")));
+  /** The same for what a build or a run left behind (a summary, an error line, the end of a log): a secret's value quoted there is hidden. */
+  const shownRecord = (text: unknown): string => esc(hideSecretValues(tidy(String(text ?? ""))));
+  // One name for the project however the caller spelled it ("fw/blinky", "fw-blinky"): its folder's own name.
+  const name = path.basename(path.resolve(dir)) || projectName;
+  // Only what was recorded on this computer decides anything on the page. The rest is listed in the log, marked.
+  const here = state.evidence.filter((e) => !e.foreign);
+  const apart = state.notCounted ? num(state.notCounted.evidence) + num(state.notCounted.results) : state.evidence.length - here.length;
+  const ledger = new Map(here.map((e) => [e.id, e]));
+  // A requirement Deployable cannot check is shown in a group of its own and is in none of the counts.
+  const outOfReach = (r: RequirementView) => String(r.method) === "unsupported" || String(r.status) === "not-supported";
+  const notChecked = state.requirements.filter(outOfReach);
+  const reqs = state.requirements.filter((r) => !outOfReach(r));
+  const total = reqs.length;
+  const count = (st: RequirementStatus) => reqs.filter((r) => r.status === st).length;
+  const [passed, failed, stale, open, inconclusive] = [count("verified"), count("failing"), count("stale"), count("open"), count("inconclusive")];
+  const lastOf = (r: RequirementView) => r.decided ?? r.links.at(-1);
+  const seen = reqs.filter((r) => r.status === "verified" && lastOf(r)?.by === "user").length;
+  const recorded = reqs.filter((r) => r.status === "verified" && r.level === "hardware" && lastOf(r)?.by !== "user").length;
+  const onHardware = reqs.filter((r) => r.status === "verified" && r.level === "hardware").length;
+  // A quote inside the quoted words is often written escaped (\"pressed\"): the person wrote it plain.
+  const stated = (request ? parseStated(request.stated.map((x) => (/^STATED\s*:/i.test(x) ? x : `STATED: ${x}`)).join("\n")) : []).map((x) => ({ ...x, quote: x.quote.replace(/\\(["'])/g, "$1") }));
+  // The saved run is played only when this computer's ledger holds the run it says it is: a signals file alone,
+  // such as one that came with a repository, draws nothing.
+  const savedRun = savedFile ? ledger.get(savedFile.evidence) : undefined;
+  const run = savedRun && (savedRun.kind === "simulate" || savedRun.kind === "measure") ? savedRun : undefined;
+  const saved = run ? savedFile : undefined;
+  const secs = saved ? num(saved.run.seconds) : 0;
+  const mainFile = files.find((f) => MAIN_FILE.test(f.rel));
+  const manualOpen = reqs.filter((r) => r.method === "manual" && r.status !== "verified" && r.status !== "failing");
+  // Another framework than Zephyr: nothing is simulated, so there is no pretend-pins stage and no pretend bench.
+  const framework = target.framework && target.framework !== "zephyr" ? (FRAMEWORK_NAME[target.framework] ?? target.framework) : undefined;
+  // A program run on an emulated chip (QEMU, Renode) prints, and that is all that is read from it: no pin is seen.
+  const lastSim = here.findLast((e) => e.kind === "simulate");
+  const emuRun = !saved && emulatorOf(lastSim) ? lastSim : undefined;
+  const emulator = emulatorOf(emuRun);
+
+  // ── The stages. The last two belong to a real board: shown once one is named or built for. ──
+  const boardBuilds = here.filter((e) => e.kind === "build" && typeof e.detail.board === "string" && !/^native_/.test(String(e.detail.board)));
+  const boardBuild = boardBuilds.at(-1);
+  const boardName = boardBuild ? String(boardBuild.detail.board) : target.board;
+  const emulatedBoard = boardName ? isEmulatedBoard(boardName) : false;
+  const buildFresh = Boolean(boardBuild?.ok && boardBuild.fingerprint === state.fingerprint);
+  const firmware = buildFresh && !emulatedBoard ? await hasFirmware(dir) : false;
+  // Why the board's build cannot be made on this computer, in one sentence, when the caller knows of a reason.
+  const blocked = !buildFresh && boardName && boardName === target.board && facts.boardBuildBlocked ? (tidy(cleanOutput(facts.boardBuildBlocked)).trim().split(/(?<=[.!?])\s+/)[0] ?? "").slice(0, 300) : "";
+  const unsupportedBoard = (target as { unsupportedBoard?: unknown }).unsupportedBoard;
+  type Stage = { name: string; state: "done" | "now" | "bad" | "wait" | "na"; note: string };
+  const stages: Stage[] = [
+    { name: "Request", state: request ? "done" : "now", note: request ? (request.answers.length ? `with ${plural(request.answers.length, "answer")}` : "in your words") : "not recorded" },
+    { name: "Requirements", state: !total ? (request ? "now" : "wait") : checked ? "done" : "now", note: !total ? "none yet" : checked ? `${total}, held to your words` : `${total}, not yet checked` },
+    { name: "Code", state: mainFile ? "done" : total && checked ? "now" : "wait", note: mainFile ? `${plural(mainFile.text.split("\n").length, "line")} in ${mainFile.rel}` : "not written" },
+  ];
+  // The last attempt at a simulated run, where it decided nothing (its build failed, or it did not finish): said as
+  // that, whatever an earlier run of other code showed.
+  const stopped = !framework && lastSim && !lastSim.ok && !emulatorOf(lastSim) ? lastSim : undefined;
+  if (stopped) stages.push({ name: "Run", state: stopped.fingerprint !== state.fingerprint ? "now" : "bad", note: `${stopped.detail.stage === "build" ? "the build failed" : "did not finish"}${stopped.fingerprint !== state.fingerprint ? "; the code has changed since" : ""}` });
+  else if (saved) stages.push({ name: "Run", state: failed ? "bad" : stale && !passed ? "now" : "done", note: failed ? `${failed} failing` : run?.level === "hardware" ? "recorded on the board" : run?.kind === "measure" ? `${secs} s from a recording` : `${secs} s on pretend pins` });
+  else if (emuRun) stages.push({ name: "Run", state: !emuRun.ok || failed ? "bad" : emuRun.fingerprint !== state.fingerprint ? "now" : "done", note: !emuRun.ok ? `the run on ${emulator} failed` : failed ? `${failed} failing` : `emulated on ${emulator}${emuRun.fingerprint !== state.fingerprint ? ", out of date" : ""}` });
+  // A run in the ledger whose signals are not there to play (the file is gone, or is not one Deployable wrote) is still a run.
+  else if (!framework && lastSim) stages.push({ name: "Run", state: failed ? "bad" : lastSim.fingerprint !== state.fingerprint ? "now" : "done", note: failed ? `${failed} failing` : lastSim.fingerprint !== state.fingerprint ? "on pretend pins, out of date" : "on pretend pins" });
+  else if (!framework) stages.push({ name: "Run", state: mainFile ? "now" : "wait", note: "not run" });
+  // For another framework: whether its own build of the code as it is now succeeded.
+  let builtNow = false;
+  if (framework) {
+    const build = here.findLast((e) => e.kind === "build");
+    const fresh = Boolean(build?.ok && build.fingerprint === state.fingerprint);
+    builtNow = fresh;
+    const read = here.findLast((e) => e.kind === "serial");
+    const programmed = here.findLast((e) => e.kind === "flash" && e.ok);
+    stages.push({ name: "Build", state: !build ? (mainFile ? "now" : "wait") : !build.ok ? "bad" : fresh ? "done" : "now", note: !build ? "not built yet" : !build.ok ? "failed" : fresh ? `built${typeof build.detail.system === "string" ? ` with ${build.detail.system}` : ""}` : "out of date" });
+    stages.push({ name: "On your board", state: onHardware ? "done" : fresh || programmed || read ? "now" : "wait", note: recorded ? `${recorded} shown by what the board did` : seen ? `${seen} seen by you` : read ? "its serial output was read" : programmed ? "programmed: say what you see" : fresh ? "put the build on it, then say what you see" : "after the build" });
+  } else if (boardName) {
+    stages.push(blocked
+      ? { name: "Board build", state: "na", note: `${boardName}: not possible on this computer yet` }
+      : { name: "Board build", state: !boardBuild ? "wait" : !boardBuild.ok ? "bad" : buildFresh ? "done" : "now", note: !boardBuild ? `${boardName}, after the run` : !boardBuild.ok ? `${boardName}: failed` : !buildFresh ? `${boardName}, out of date` : emulatedBoard ? `${boardName}, an emulated board` : firmware ? `${boardName}, file ready` : `${boardName}, built` });
+    // An emulated board is a program on this computer: there is no board to carry a file to.
+    if (!emulatedBoard) stages.push({ name: "On your board", state: onHardware ? "done" : buildFresh ? "now" : "wait", note: recorded ? `${recorded} shown by a recording` : seen ? `${seen} seen by you` : firmware ? "copy the file on, then say what you see" : buildFresh ? "program it, then say what you see" : blocked ? "after a build on a computer that can make it" : "after the build" });
+  }
+
+  const ran = Boolean(saved) || Boolean(emuRun) || reqs.some((r) => r.links.length);
+  const asked = (n: number) => plural(n, notChecked.length ? "checkable requirement" : "requirement");
+  const headline = !request ? "Waiting for a request"
+    : !total ? "Request recorded"
+    : !ran ? (checked ? `${asked(total)} ready for your approval` : `${asked(total)} not yet checked against your request`)
+    : failed ? `${failed} of ${asked(total)} failing`
+    : `${passed} of ${asked(total)} passed`;
+  // Where the results come from, said as what it was: pretend pins, an emulated chip, or neither.
+  const offBoard = reqs.filter((r) => r.status === "verified" || r.status === "failing").map((r) => lastOf(r)).filter((l): l is Link => Boolean(l) && l!.by !== "user").map((l) => ledger.get(l.evidence)).filter((e): e is Evidence => Boolean(e) && e!.level !== "hardware");
+  const emulators = [...new Set(offBoard.map(emulatorOf))];
+  const off = offBoard.length
+    ? emulators.every((x): x is string => Boolean(x)) ? `in an emulated run on ${emulators.join(" and ")}` : offBoard.every((e) => e.kind === "simulate" || e.kind === "measure") ? "in a simulated run on pretend pins" : "in runs that are not on hardware"
+    : emulator ? `in an emulated run on ${emulator}` : saved && run?.level !== "hardware" ? "in a simulated run on pretend pins" : "";
+  const where = stopped && !passed && !failed ? `${stopped.detail.stage === "build" ? "The code did not build for the simulated run" : "The simulated run did not finish"}, so nothing is decided yet (${stopped.id}: ${hideSecretValues(tidy(cleanOutput(stopped.summary)))}).`
+    : !ran ? (request ? "Nothing has been run yet." : "")
+    : onHardware ? `${onHardware} shown on real hardware (${[recorded ? `${recorded} read from the board` : "", seen ? `${seen} seen by you` : ""].filter(Boolean).join(", ")})${passed > onHardware && off ? `; the rest ${off}` : ""}.`
+    : off ? `Shown ${off}, not on real hardware.`
+    : "Nothing has been shown on real hardware yet.";
+  const extra = [stale ? `${stale} out of date: the code changed after ${stale === 1 ? "it was" : "they were"} shown.` : "", open + inconclusive && ran ? `${open + inconclusive} not shown yet.` : "", notChecked.length ? `${notChecked.length} not checked by Deployable.` : ""].filter(Boolean).join(" ");
+  const next = !request ? "" : !total || !checked ? "Claude is drawing up the requirements from your request."
+    // An attempt that stopped is said first: there is code, whatever its main file is called.
+    : stopped && !passed && !failed ? (stopped.fingerprint === state.fingerprint ? "Claude is fixing what stopped the run. This page updates after the next one." : "The code changed after the last attempt, so it needs running again.")
+    : !mainFile && !ran ? "Read the requirements below and tell Claude whether they say what you want. The code comes next."
+    : !ran ? (framework ? (builtNow ? "The code is built. Put it on your board, then tell Claude what you see there. Nothing is decided until it has run on your board." : `Claude is writing the code in ${framework}. Nothing is decided until it has run on your board.`) : "Claude is writing the code and will run it next.")
+    : failed ? "Claude is fixing what failed. This page updates after the next run."
+    : stale ? "The code changed after the last run, so it needs running again."
+    : blocked ? `${blocked} Nothing in the code needs changing for it.`
+    // With no board named there is no firmware to try: the person is told what it takes, not sent to a board.
+    : manualOpen.length && !boardName && !framework ? `${manualOpen.map((r) => r.id).join(", ")} can only be checked on a real board. Tell Claude which board you have to get a firmware file for it, then check ${manualOpen.length === 1 ? "it" : "them"} there.`
+    : manualOpen.length ? `Check ${manualOpen.map((r) => r.id).join(", ")} at the board yourself, and tell Claude what you see.`
+    : boardBuild && !boardBuild.ok ? `The build for ${boardName} failed; Claude is looking at why.`
+    : buildFresh && !emulatedBoard && !onHardware ? (firmware ? `Copy the firmware file onto ${boardName}, then tell Claude what you see.` : `Program ${boardName} with this build, then tell Claude what you see.`)
+    : !framework && !emuRun && !boardName && total > 0 && passed === total
+      ? (typeof unsupportedBoard === "string" && unsupportedBoard
+        ? `Everything asked for was shown in simulation. Zephyr has no board named ${tidy(cleanOutput(unsupportedBoard)).slice(0, 60)}: tell Claude its Zephyr name, or build the image with your own board files.`
+        : "Everything asked for was shown in simulation. Name your board to get a firmware file for it.")
+    : "";
   const summary = `${passed} of ${total} requirements passed${total ? `; ${onHardware} shown on real hardware` : ""}.`;
 
   // ── The requirements view ──
-  const cards = state.requirements.map((r) => {
-    const last = r.links.at(-1);
-    const ev = last ? ledger.get(last.evidence) : undefined;
-    const [word, cls] = STATUS[r.status];
-    const how = !last || !ev ? "No run has shown this yet." : `Shown by ${ev.id} (${STEP_NAME[ev.kind]}), ${WHERE[ev.level]}. Decided by ${last.by === "check" ? "a rule" : last.by === "user" ? "a person" : "the agent's judgement"}.`;
-    const byPerson = r.links.findLast((l) => l.by === "user");
-    const notes0 = byPerson ? `<p class="from">On the board, you said: ${esc(byPerson.verdict === "pass" ? "it works" : "it does not work")}${byPerson.note ? ` (${esc(byPerson.note)})` : ""}</p>` : "";
-    const notes = last?.note && last.by !== "user" ? last.note.split("; ").map((n) => `<li class="${/^FAIL/.test(n) ? "bad" : /^PASS/.test(n) ? "ok" : ""}">${esc(n.replace(/^(PASS|FAIL) /, ""))}</li>`).join("") : "";
-    return `<article class="req"><header><span class="id">${esc(r.id)}</span><h3>${esc(r.title)}</h3><span class="pill ${cls}">${word}</span></header><p>${esc(r.statement)}</p>${r.from ? `<p class="from">From ${esc(source(r.from))}</p>` : `<p class="from">No source in the request was given for this requirement.</p>`}<p class="muted">${esc(how)}</p>${notes ? `<ul class="notes">${notes}</ul>` : ""}${notes0}</article>`;
-  }).join("\n");
-  const asked = request ? `<blockquote>${esc(request.request)}</blockquote>${request.answers.length ? `<dl class="answers">${request.answers.map((a) => `<dt>${esc(a.question)}</dt><dd>${esc(a.answer)}</dd>`).join("")}</dl>` : ""}` : `<p class="muted">No request has been recorded.</p>`;
-  const reqView = `<h2>What you asked</h2>${asked}<h2>Requirements</h2>${checked || !total ? "" : `<p class="pill bad">Not yet checked against your request</p>`}${cards || `<p class="muted">No requirements yet.</p>`}`;
-
-  // ── The bench view: the run played back on drawn parts. The data is the recorded run and nothing else. Where
-  // the page can load Wokwi's open-source drawings of parts (@wokwi/elements), they are used; where it cannot,
-  // plain lamps are. Wokwi's simulator takes no part: the run is Deployable's own. ──
-  const play = signals ? {
-    seconds: signals.run.seconds,
-    pins: signals.run.pins.map((e) => [e.name, e.ms, e.level]),
-    pwm: (signals.run.pwm ?? []).map((e) => [e.name, e.ms, e.periodUs ? Math.round((1000 * e.pulseUs) / e.periodUs) / 1000 : 0]),
-    inputs: signals.run.inputs.map((e) => [e.name, e.ms, e.level]),
-    analog: (signals.run.analog ?? []).map((e) => [e.name, e.ms, e.mv]),
-    lines: signals.run.lines.filter((l) => l.ms !== undefined).slice(0, 300).map((l) => [l.ms, l.text]),
-  } : undefined;
-  const words = `${request?.request ?? ""} ${state.requirements.map((r) => `${r.title} ${r.statement}`).join(" ")}`.toLowerCase();
-  const COLOURS = ["red", "green", "yellow", "blue", "orange", "white"];
-  const colourOf = (name: string, i: number): string => {
-    const label = signals?.board?.pins.find((x) => x.name === name)?.label?.toLowerCase() ?? "";
-    const near = new RegExp(`(${COLOURS.join("|")})[^.;]{0,30}\\b${name}\\b|\\b${name}\\b[^.;]{0,30}?(${COLOURS.join("|")})`).exec(words);
-    return near?.[1] ?? near?.[2] ?? COLOURS.find((c) => label.includes(c)) ?? ["red", "green", "yellow", "blue"][i % 4]!;
+  // What Claude said you saw at the board, where Deployable could not ask you yourself: shown as that, and not counted.
+  const toldLine = (r: RequirementView): string => {
+    const l = r.unconfirmed?.at(-1);
+    return l ? `<p class="how">Claude reported that you saw ${l.verdict === "pass" ? "it work" : "it not work"} at the board${l.note ? ` (“${show(l.note)}”)` : ""}. Deployable could not ask you to confirm that here, so it is not counted as your word.</p>` : "";
   };
-  const outputs = play ? [...new Set([...play.pins.map((e) => e[0] as string), ...play.pwm.map((e) => e[0] as string)])].slice(0, 8) : [];
-  const buttons = play ? [...new Set(play.inputs.filter((e) => (e[1] as number) > 0).map((e) => e[0] as string))].slice(0, 4) : [];
-  const dials = play ? [...new Set(play.analog.map((e) => e[0] as string))].slice(0, 2) : [];
-  // The bench is drawn as a wiring diagram: what the program reads on the left, the chip in the middle, what it
-  // drives on the right, each joined to the chip by a line that lights while its signal is active.
-  const part = (kind: string, n: string, extra = "") => `<div class="part" data-kind="${kind}" data-name="${esc(n)}"${extra}><span class="bulb"></span><small class="nm">${esc(n)}</small><small class="val"></small></div>`;
-  const lane = (n: string, inner: string, input: boolean) => `<div class="lane">${input ? inner : ""}${input ? "" : `<code>${esc(n)}</code>`}<span class="wire" data-wire="${esc(n)}"></span>${input ? `<code>${esc(n)}</code>` : ""}${input ? "" : inner}</div>`;
-  const ins = [...buttons.map((n) => lane(n, part("button", n), true)), ...dials.map((n) => lane(n, part("dial", n), true))];
-  const outs = outputs.map((n, i) => lane(n, part("led", n, ` data-colour="${colourOf(n, i)}"`), false));
-  const chipName = boardBuild ? String(boardBuild.detail.board) : "The chip";
-  const checks = signals?.checks.length ? `<ul class="notes checks">${signals.checks.map((c) => `<li class="${c.pass ? "ok" : "bad"}">${esc(c.text.replace(/^(PASS|FAIL) /, ""))}</li>`).join("")}</ul>` : "";
-  const benchView = play ? `<div class="board"><div class="wiring${ins.length ? "" : " noin"}">${ins.length ? `<div class="side">${ins.join("")}</div>` : ""}<div class="chip"><b>${esc(chipName)}</b><small>your program, simulated</small></div><div class="side">${outs.join("") || `<p class="muted">This run changed no pin.</p>`}</div></div>${play.lines.length ? `<pre class="console" id="console" aria-live="off"></pre>` : ""}<div class="bar"><button type="button" id="playpause">Pause</button><input type="range" id="seek" min="0" max="1000" value="0" aria-label="Position in the run"><span class="muted" id="clock"></span></div></div>
-<div class="scope"><div id="playhead"></div>${timelineSvg(signals!.run)}</div>
-<p class="muted">${simulated?.kind === "measure" ? esc(simulated.summary) : `${signals!.run.seconds} s of simulated time on pretend pins. Times are exact to 1 ms. Nothing electrical is modelled.`}</p>${checks}` : `<div class="empty"><b>Nothing has run yet</b><p>The bench appears here after the first run: a lamp for each output, the buttons and sensors, what the program prints, and the timeline.</p></div>`;
+  const card = (r: RequirementView) => {
+    const last = lastOf(r);
+    const ev = last ? ledger.get(last.evidence) : undefined;
+    const [word, cls] = STATUS[r.status] ?? ["Not checked", "idle"];
+    const items = checkItems(last).map((c) => `<li class="${c.pass === true ? "ok" : c.pass === false ? "bad" : ""}">${show(c.text)}</li>`).join("");
+    const src = sourceText(r.from, request, stated);
+    const elsewhere = r.notCounted?.length ? `<p class="how">${plural(r.notCounted.length, "earlier result")} of this ${r.notCounted.length === 1 ? "was" : "were"} not made on this computer and ${r.notCounted.length === 1 ? "is" : "are"} not counted.</p>` : "";
+    return `<article class="req ${cls}"><header><span class="id">${esc(r.id)}</span><h3>${show(r.title)}</h3><span class="pill ${cls}">${word}</span></header><p>${show(r.statement)}</p>${src ? `<p class="from">From ${show(src)}</p>` : `<p class="from none">No words of the request were given as its source.</p>`}${items ? `<ul class="checks">${items}</ul>` : ""}<p class="how">${show(howShown(r, last, ev, !boardName && !framework))}</p>${elsewhere}${toldLine(r)}</article>`;
+  };
+  // Not checked by Deployable: each with why, and whether a rule or Claude set it apart. The person's own word at the board still shows.
+  const apartCard = (r: RequirementView) => {
+    const x = r as RequirementView & { why?: unknown; by?: unknown };
+    const last = lastOf(r);
+    const why = typeof x.why === "string" && x.why ? x.why : "Deployable has no way to run or measure this";
+    const said = last?.by === "user" ? ` You said at the board: ${last.verdict === "pass" ? "it works" : last.verdict === "fail" ? "it does not work" : "it could not be told"}${last.note ? ` (“${last.note}”)` : ""}.` : "";
+    return `<article class="req"><header><span class="id">${esc(r.id)}</span><h3>${show(r.title)}</h3><span class="pill">Not checked</span></header><p>${show(r.statement)}</p><p class="how">${show(`${x.by === "agent" ? "Claude marked it" : "By rule"}: ${why}.${said}`)}</p>${toldLine(r)}</article>`;
+  };
+  const askedView = request ? `<blockquote>${show(request.request)}</blockquote>${request.answers.length ? `<dl class="answers">${request.answers.map((a, i) => `<div><dt>A${i + 1}. ${show(a.question)}</dt><dd>${show(a.answer)}</dd></div>`).join("")}</dl>` : ""}` : `<p class="quiet">No request has been recorded.</p>`;
+  const contexts = stated.filter((s) => s.context);
+  // What the image built for the board really wrote to the chip, from the latest register trace: on the page beside
+  // the requirements, marked when the code has changed since, and never presented as a run on the board. A trace
+  // that was asked for and could not be made is said here too, with why, not left to the log alone.
+  const trace = here.findLast((e) => e.kind === "trace");
+  const account = trace ? ((await readEvidenceOutput(dir, trace.id)) ?? "").trim() : "";
+  const chipLines = account.split("\n").map((l) => l.trim()).filter(Boolean);
+  const chipHead = /^ON THE CHIP \((.*)\):?$/.exec(chipLines[0] ?? "");
+  const traceOld = trace ? trace.fingerprint !== state.fingerprint : false;
+  const notTraced = trace && !trace.ok ? (chipLines.map((l) => /^Not traced: (.*)$/.exec(l)?.[1]).find(Boolean) ?? /not traced \((.*)\)\s*$/.exec(trace.summary)?.[1] ?? "no reason was recorded").replace(/\.$/, "").slice(0, 400) : "";
+  // A chip was named and no trace was ever started: said in one line with what it is waiting for, so the person
+  // does not look for a panel that will not come.
+  const noTraceWhy = trace || !target.part || framework ? ""
+    : !target.board ? "no board is named, so there is no board image to trace"
+    : blocked ? `the image for ${target.board} cannot be built on this computer yet, and the trace is of that image`
+    : boardBuild && !boardBuild.ok ? `the build for ${target.board} failed, and the trace is of that image`
+    : !buildFresh ? `the image for ${target.board} has not been built from this code yet, and the trace is of that image`
+    : reqs.some((r) => r.method !== "manual" && r.status !== "verified") ? "the image is traced once every requirement a run can decide has passed"
+    : "the trace of this image has not been recorded yet";
+  const chipView = !trace ? (noTraceWhy ? `<h2>On the chip</h2><div class="onchip"><p class="quiet">${show(target.part)} was not traced: ${show(noTraceWhy)}.</p></div>` : "")
+    : !trace.ok ? `<h2>On the chip</h2><div class="onchip${traceOld ? " old" : ""}"><p class="quiet">The image built for the board was not traced (${esc(trace.id)}): ${shownRecord(notTraced)}.</p></div>`
+    : chipLines.length ? `<h2>On the chip</h2><div class="onchip${traceOld ? " old" : ""}"><p class="quiet">${show(((h) => h.charAt(0).toUpperCase() + h.slice(1))(chipHead ? chipHead[1]! : "a register trace of the image built for the board, on a bare processor core; not a run on the board"))} (${esc(trace.id)}).${traceOld ? " <em>The code has changed since this trace.</em>" : ""}</p><ul>${chipLines.slice(chipHead ? 1 : 0, 14).map((l) => `<li>${show(l)}</li>`).join("")}</ul></div>`
+    : "";
+  const notCheckedView = notChecked.length ? `<h2>Not checked by Deployable</h2><p class="quiet">Deployable cannot run or measure these, so it gives no result for them.</p><div class="cards">${notChecked.map(apartCard).join("")}</div>` : "";
+  const reqView = `<h2>What you asked</h2>${askedView}${contexts.length ? `<p class="quiet">Set aside as context, with nothing to build: ${contexts.map((s) => `“${show(s.quote)}”`).join(", ")}${/[.!?]$/.test(contexts[contexts.length - 1]!.quote.trim()) ? "" : "."}</p>` : ""}<h2>Requirements</h2>${total && !checked ? `<p class="warn">Not yet checked against your request.</p>` : ""}${total ? `<div class="cards">${reqs.map(card).join("")}</div>` : `<p class="quiet">No requirements yet.</p>`}${notCheckedView}${chipView}`;
 
-  // ── The code and log views ──
-  const codeView = files.length ? `<div class="files">${files.map((f, i) => `<button type="button" class="file${i === 0 ? " on" : ""}" data-file="${i}">${esc(f.rel)}</button>`).join("")}</div>${files.map((f, i) => `<pre class="code" data-file="${i}"${i === 0 ? "" : " hidden"}>${listing(f.text)}</pre>`).join("")}` : `<div class="empty"><b>No code yet</b><p>The firmware's files appear here once they are written.</p></div>`;
-  const tail = lastBuild ? ((await readEvidenceOutput(dir, lastBuild.id)) ?? "").trim().split("\n").filter((l) => l.length < 400).slice(-14).join("\n") : "";
-  const logView = state.evidence.length ? `<ol class="log">${state.evidence.slice(-30).reverse().map((e) => `<li class="${e.ok ? "ok" : "bad"}"><span class="id">${esc(e.id)}</span><b>${esc(STEP_NAME[e.kind])}</b><span>${esc(e.summary)}</span><time>${esc(e.at.slice(11, 19))} UTC</time></li>`).join("")}</ol>${tail ? `<h2>Last build, final lines</h2><pre class="console out">${esc(tail)}</pre>` : ""}` : `<div class="empty"><b>No builds or runs yet</b><p>Every build and run is listed here with its time and result.</p></div>`;
-
-  const first = signals ? "bench" : "reqs";
-  const tab = (id: string, label: string, count = "") => `<button type="button" role="tab" class="tab${id === first ? " on" : ""}" data-view="${id}">${label}${count ? `<span>${count}</span>` : ""}</button>`;
-  const html = `<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="claude:viewport-fit-sides" content="cover">
-<title>${esc(projectName)} workbench</title>
-<style>
-:root { --bg:#f3f6f7; --surface:#fff; --sunk:#eaf0f2; --fg:#14212a; --muted:#52636e; --line:#d3dce1; --accent:#0a6c86; --ok:#17693f; --ok-soft:#dff2e7; --bad:#9b2f25; --bad-soft:#f9e2df; --todo:#8a5000; --todo-soft:#fbecd0; --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace; }
-@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg:#0e161b; --surface:#172229; --sunk:#111b21; --fg:#e8eef2; --muted:#a3b3bd; --line:#2c3a43; --accent:#62c6df; --ok:#74d6a4; --ok-soft:#153a29; --bad:#f2a096; --bad-soft:#44201c; --todo:#f2bb66; --todo-soft:#40300f; color-scheme: dark } }
-:root[data-theme="dark"] { --bg:#0e161b; --surface:#172229; --sunk:#111b21; --fg:#e8eef2; --muted:#a3b3bd; --line:#2c3a43; --accent:#62c6df; --ok:#74d6a4; --ok-soft:#153a29; --bad:#f2a096; --bad-soft:#44201c; --todo:#f2bb66; --todo-soft:#40300f; color-scheme: dark }
-* { box-sizing:border-box; }
-[hidden] { display:none !important; }
-body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.55 system-ui,"Segoe UI",sans-serif; }
-.wrap { max-width:860px; margin:0 auto; padding-block:20px 56px; padding-left:max(16px, env(safe-area-inset-left, 0px)); padding-right:max(16px, env(safe-area-inset-right, 0px)); display:flex; flex-direction:column; gap:16px; }
-h1 { font-size:15px; font-weight:600; margin:0; color:var(--muted); letter-spacing:.02em; }
-h2 { font-size:13px; font-weight:600; letter-spacing:.07em; text-transform:uppercase; color:var(--muted); margin:18px 0 8px; }
-h3 { font-size:16px; margin:0; flex:1; min-width:0; }
-p { margin:0; } small { font-size:13px; }
-.muted { color:var(--muted); font-size:14px; }
-.head { display:flex; flex-direction:column; gap:2px; }
-.headline { font-size:24px; line-height:1.25; font-weight:650; text-wrap:balance; }
-.rail { list-style:none; margin:0; padding:0; display:grid; grid-template-columns:repeat(auto-fit, minmax(104px, 1fr)); gap:6px; }
-.rail li { background:var(--surface); border:1px solid var(--line); border-top:3px solid var(--line); border-radius:8px; padding:8px 10px 9px; display:flex; flex-direction:column; gap:1px; min-width:0; }
-.rail b { font-size:14px; } .rail small { color:var(--muted); overflow-wrap:anywhere; line-height:1.3; }
-.rail .dot { font-size:12px; font-weight:700; height:16px; color:var(--muted); }
-.rail .done { border-top-color:var(--ok); } .rail .done .dot { color:var(--ok); }
-.rail .bad { border-top-color:var(--bad); } .rail .bad .dot { color:var(--bad); }
-.rail .now { border-top-color:var(--accent); } .rail .now .dot::before { content:""; display:inline-block; width:9px; height:9px; border-radius:50%; background:var(--accent); animation:pulse 1.4s ease-in-out infinite; }
-.rail .wait b, .rail .wait small { color:var(--muted); font-weight:500; }
-@keyframes pulse { 50% { opacity:.25; } }
-@media (prefers-reduced-motion: reduce) { .rail .now .dot::before { animation:none; } }
-.tabs { display:flex; gap:4px; border-bottom:1px solid var(--line); overflow-x:auto; }
-.tab { font:inherit; font-weight:600; font-size:15px; color:var(--muted); background:none; border:0; border-bottom:3px solid transparent; padding:9px 14px; cursor:pointer; white-space:nowrap; min-height:44px; }
-.tab.on { color:var(--fg); border-bottom-color:var(--accent); }
-.tab span { margin-left:6px; font-size:12px; background:var(--sunk); border-radius:999px; padding:1px 7px; }
-button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
-.view { display:flex; flex-direction:column; gap:12px; min-width:0; } .view > h2:first-child { margin-top:4px; }
-.board { background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:16px; display:flex; flex-direction:column; gap:14px; }
-.wiring { display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr); align-items:stretch; column-gap:6px; }
-.wiring.noin { grid-template-columns:auto minmax(0,1fr); }
-.side { display:flex; flex-direction:column; justify-content:center; gap:10px; min-width:0; }
-.lane { display:flex; align-items:center; gap:6px; min-height:64px; }
-.lane code { font:600 12px var(--mono); color:var(--muted); white-space:nowrap; }
-.wire { flex:1; min-width:14px; height:3px; border-radius:2px; background:var(--line); transition:background .08s; }
-.wire.hot { background:var(--accent); box-shadow:0 0 6px var(--accent); }
-.chip { align-self:stretch; min-width:92px; max-width:150px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; text-align:center; padding:14px 10px; background:var(--fg); color:var(--bg); border-radius:8px; }
-.chip b { font:600 13px var(--mono); overflow-wrap:anywhere; } .chip small { font-size:11px; opacity:.75; }
-.part { display:flex; flex-direction:column; align-items:center; gap:2px; min-width:54px; }
-.part small { color:var(--muted); font-size:12px; white-space:nowrap; }
-#seek { flex:1; min-width:60px; accent-color:var(--accent); }
-.bulb { width:34px; height:34px; border-radius:50%; background:var(--accent); opacity:.12; }
-.console { margin:0; min-height:7.2em; padding:10px 12px; background:var(--sunk); border:1px solid var(--line); border-radius:8px; font:13px/1.25 var(--mono); overflow-x:auto; white-space:pre; }
-.console.out { min-height:0; }
-.bar { display:flex; align-items:center; justify-content:space-between; gap:12px; }
-#playpause { font:inherit; font-size:14px; font-weight:600; color:var(--fg); background:var(--sunk); border:1px solid var(--line); border-radius:8px; padding:6px 14px; cursor:pointer; min-height:40px; }
-.scope { cursor:pointer; position:relative; background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
-.scope svg { display:block; width:100%; max-width:600px; height:auto; }
-#playhead { position:absolute; top:12px; bottom:40px; width:2px; background:var(--bad); left:0; pointer-events:none; }
-.req { background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:12px 14px; display:flex; flex-direction:column; gap:6px; }
-.req header { display:flex; align-items:baseline; gap:10px; }
-.id { font:600 12px var(--mono); color:var(--muted); }
-.from { font-size:14px; border-left:3px solid var(--accent); padding-left:10px; }
-.pill { font-size:12px; font-weight:650; padding:2px 10px; border-radius:999px; white-space:nowrap; align-self:flex-start; }
-.pill.ok { background:var(--ok-soft); color:var(--ok); } .pill.bad { background:var(--bad-soft); color:var(--bad); } .pill.todo { background:var(--todo-soft); color:var(--todo); }
-.notes { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:3px; font:13px/1.4 var(--mono); }
-.notes li::before { content:"·"; display:inline-block; width:1.3em; font-weight:700; }
-.notes .ok::before { content:"✓"; color:var(--ok); } .notes .bad::before { content:"✗"; color:var(--bad); } .notes .bad { color:var(--bad); }
-.checks { background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
-blockquote { margin:0; padding:10px 14px; border-left:4px solid var(--accent); background:var(--surface); border-radius:0 8px 8px 0; }
-.answers { margin:8px 0 0; display:grid; grid-template-columns:minmax(0,1fr); gap:2px; font-size:14px; } .answers dt { color:var(--muted); } .answers dd { margin:0 0 6px; font-weight:600; }
-.files { display:flex; gap:4px; overflow-x:auto; }
-.file { font:600 13px var(--mono); color:var(--muted); background:var(--sunk); border:1px solid var(--line); border-bottom:0; border-radius:8px 8px 0 0; padding:7px 12px; cursor:pointer; white-space:nowrap; min-height:36px; }
-.file.on { color:var(--fg); background:var(--surface); }
-.code { margin:0; padding:12px 14px 14px 0; background:var(--surface); border:1px solid var(--line); border-radius:0 10px 10px 10px; font:13px/1.5 var(--mono); overflow-x:auto; tab-size:4; }
-.code .ln { display:inline-block; width:3.4em; padding-right:1em; text-align:right; color:var(--muted); opacity:.6; user-select:none; }
-.code i { font-style:normal; color:var(--muted); }
-.log { list-style:none; margin:0; padding:0; background:var(--surface); border:1px solid var(--line); border-radius:10px; }
-.log li { display:grid; grid-template-columns:3em 8.5em minmax(0,1fr) auto; gap:10px; align-items:baseline; padding:8px 14px; border-top:1px solid var(--line); font-size:14px; }
-.log li:first-child { border-top:0; } .log li.bad b { color:var(--bad); } .log time { color:var(--muted); font-size:12px; white-space:nowrap; }
-.empty { background:var(--surface); border:1px dashed var(--line); border-radius:10px; padding:26px 18px; text-align:center; display:flex; flex-direction:column; gap:4px; color:var(--muted); } .empty b { color:var(--fg); }
-footer { color:var(--muted); font-size:13px; }
-.part .nm { display:none; font:600 12px var(--mono); color:var(--fg); }
-@media (max-width:560px) { .lane code { display:none; } .part .nm { display:block; } .chip { min-width:64px; max-width:104px; padding:10px 4px; } .chip b { font-size:11px; } .chip small { display:none; } .part { min-width:44px; } .side wokwi-potentiometer { zoom:.62; } .board { padding:12px; } }
-@media (max-width:640px) { .log li { grid-template-columns:3em minmax(0,1fr); } .log li span:not(.id), .log time { grid-column:2; } .headline { font-size:21px; } }
-</style>
-<div class="wrap">
-<div class="head"><h1>${esc(projectName)}</h1><div class="headline">${esc(headline)}</div><p class="muted">${esc(sub)}</p></div>
-${rail}
-<div class="tabs" role="tablist">${tab("bench", "Bench")}${tab("reqs", "Requirements", total ? String(total) : "")}${tab("code", "Code", files.length ? String(files.length) : "")}${tab("log", "Log", state.evidence.length ? String(state.evidence.length) : "")}</div>
-<section class="view" data-view="bench"${first === "bench" ? "" : " hidden"}>${benchView}</section>
-<section class="view" data-view="reqs"${first === "reqs" ? "" : " hidden"}>${reqView}</section>
-<section class="view" data-view="code" hidden>${codeView}</section>
-<section class="view" data-view="log" hidden>${logView}</section>
-<footer>Written by Deployable from its record of builds and runs, ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC. "Passed" means the named run showed it, not that the firmware is proved correct.</footer>
+  // ── The bench ──
+  const words = `${request?.request ?? ""} ${reqs.map((r) => `${r.title} ${r.statement}`).join(" ")}`.toLowerCase();
+  // The run goes into the page as data a script reads: cleaned like every other text, and its paths shortened.
+  const bench0 = saved ? benchData(saved, words) : undefined;
+  const data = bench0 ? cleanDeep({ ...bench0, l: bench0.l.map(([ms, text]) => [ms, tidy(text)] as [number, string]), ...(bench0.y ? { y: bench0.y.map(([ms, text]) => [ms, tidy(text)] as [number, string]) } : {}) }) : undefined;
+  const termOf = async (ev: Evidence, title: string, n: number): Promise<string> => {
+    const text = lastLines(tidy((await readEvidenceOutput(dir, ev.id)) ?? ""), n);
+    return `<div class="term"><div class="termhead"><span>${title}</span><span>${esc(ev.id)}${ev.fingerprint !== state.fingerprint ? ", older code" : ""}</span></div><pre class="con">${text ? esc(text) : "<i>nothing was printed</i>"}</pre></div>`;
+  };
+  let bench: string;
+  if (emuRun) {
+    // A run of the program on an emulated chip: what it printed, and nothing drawn that was not seen.
+    bench = `<section class="band pcbband" aria-label="The emulated run"><div class="bench idle">
+<div class="board"><span class="silk">${esc(`${emulator} · an emulated chip, not hardware`)}</span>
+${await termOf(emuRun, "What the program printed", 14)}
+<p class="silk-note">Only what the program printed is read from this run. No pin is seen, and the lines carry no time.</p>
+</div></div></section>`;
+  } else if (framework && !saved) {
+    // Nothing is simulated for this framework: the bench is the person's own board, and what was read from it.
+    const read = here.findLast((e) => e.kind === "serial");
+    bench = `<section class="band pcbband" aria-label="Your board"><div class="bench idle">
+<div class="board"><span class="silk">${esc(`your board${boardName ? ` · ${boardName}` : ""} · ${framework}`)}</span>
+${read ? await termOf(read, "Serial output read from the board", 14) : ""}
+<p class="silk-note">${read ? "This is what the board itself sent. Nothing here was simulated. Where a check times these lines, the times are when each line reached this computer (host arrival times, with the USB link's own jitter), not the board's own clock." : `Deployable does not simulate ${esc(framework)} code. What the board prints, a capture of its pins and what you see there are shown here once the code is on it.`}</p>
+</div></div></section>`;
+  } else {
+    // Before any run, the board shows the parts the requirements speak of, unlit, so the person sees what is coming.
+    const named = [...new Set([...words.matchAll(/\b(led[0-3]|sw[01]|ain[01]|pwm_led[0-3])\b/g)].map((m) => m[1]!))];
+    const idle: Series[] = (named.length || !total ? named : ["led0"]).map((n, i) => ({ n, k: /^sw/.test(n) ? "btn" : /^ain/.test(n) ? "ain" : /^pwm/.test(n) ? "pwm" : "led", c: Object.values(COLOURS)[i % 4] }));
+    const shown = data?.x ?? idle;
+    const part = (x: Series) => `<div class="part ${x.k === "sen" ? "ain sen" : x.k}" data-n="${esc(x.n)}"${x.c && /^#[0-9a-f]{3,8}$/i.test(x.c) ? ` style="--c:${x.c}"` : ""}><i></i><small>${esc(x.n)}</small><b class="v"></b></div>`;
+    const ins = shown.filter((x) => x.k === "btn" || x.k === "ain" || x.k === "sen").map((x) => `<div class="lane">${part(x)}<span class="tr" data-n="${esc(x.n)}"></span></div>`).join("");
+    const outs = shown.filter((x) => x.k === "led" || x.k === "pwm").map((x) => `<div class="lane"><span class="tr" data-n="${esc(x.n)}"></span>${part(x)}</div>`).join("");
+    // The chip is the planned board's, whether or not it has been built for yet.
+    const chip = boardName ?? "your program";
+    const onBoard = run?.level === "hardware";
+    const recording = run?.kind === "measure";
+    // The run that plays is the last one that finished. Where a later attempt built or ran and decided nothing, the
+    // panel says it shows an older run, and its checks are not drawn as results of the code as it is now.
+    const older = run && stopped && here.indexOf(stopped) > here.indexOf(run) ? stopped : undefined;
+    const olderWhy = older ? `${older.detail.stage === "build" ? "did not build" : "did not finish"}` : "";
+    const results = saved?.checks.length ? `<ul class="checks measured${older ? " old" : ""}">${saved.checks.map((c) => `<li class="${older ? "" : c.pass === true ? "ok" : /^NOT JUDGED /.test(c.text) ? "" : "bad"}">${show(c.text.replace(/^(PASS|FAIL) /, "").replace(/^NOT JUDGED /, "Not judged: "))}</li>`).join("")}</ul>` : "";
+    const olderNote = older && run ? `<b>This is an older run (${esc(run.id)}), not the latest.</b> The latest attempt (${esc(older.id)}) ${olderWhy}, so what plays here, and the checks under it, are of earlier code and say nothing about the code as it is now. ` : "";
+    const runNote = olderNote + (recording && run ? shownRecord(run.summary) : saved ? esc(`${secs} s of simulated time on Zephyr's native_sim board. Times are exact to 0.1 ms; nothing electrical is modelled.`) : "");
+    bench = `<section class="band pcbband" aria-label="The bench"><div class="bench${data ? "" : " idle"}">
+<div class="board"><span class="silk">${esc(older && run ? `older run (${run.id}) · the latest attempt (${older.id}) ${olderWhy}` : onBoard ? "recorded on the real board" : recording ? "a recording · not said to be from the board" : "native_sim · pretend pins")}</span>
+<div class="pcb${ins ? "" : " noin"}">${ins ? `<div class="col">${ins}</div>` : ""}<div class="mcu"><div class="chip"><b>${esc(chip)}</b><small>${data ? (older ? "an older run" : onBoard ? "recorded" : recording ? "from a recording" : "simulated") : "waiting for a run"}</small></div></div>${outs ? `<div class="col">${outs}</div>` : `<div class="col"><p class="silk-note">${data ? "This run changed no pin." : "The run plays here once the code is written and verified."}</p></div>`}</div>${data ? "" : `<p class="silk-note">The run plays here once the code is written and verified.</p>`}
+${data ? `<div class="term"><div class="termhead"><span>Serial console</span><span>${plural(data.l.length + data.untimed, "line")}${data.untimed ? `, ${data.untimed} without a time` : ""}</span></div><pre id="con" class="con" aria-live="off"></pre></div>` : ""}
 </div>
-${play ? `<script type="application/json" id="rundata">${JSON.stringify(play).replace(/</g, "\\u003c")}</script>
-<script src="https://cdn.jsdelivr.net/npm/@wokwi/elements@1.9.2/dist/wokwi-elements.bundle.min.js"></script>` : ""}
-<script>
-(function () {
-  function all(q) { return [].slice.call(document.querySelectorAll(q)); }
-  all(".tab").forEach(function (t) { t.addEventListener("click", function () {
-    all(".tab").forEach(function (x) { x.classList.toggle("on", x === t); });
-    all(".view").forEach(function (v) { v.hidden = v.dataset.view !== t.dataset.view; });
-  }); });
-  all(".file").forEach(function (f) { f.addEventListener("click", function () {
-    all(".file").forEach(function (x) { x.classList.toggle("on", x === f); });
-    all(".code").forEach(function (c) { c.hidden = c.dataset.file !== f.dataset.file; });
-  }); });
-  var data = document.getElementById("rundata"); if (!data) return;
-  var run = JSON.parse(data.textContent), total = run.seconds * 1000;
-  var wires = {}; all(".wire").forEach(function (w) { wires[w.dataset.wire] = w; });
-  var seek = document.getElementById("seek");
-  var parts = all(".part"), con = document.getElementById("console"), clock = document.getElementById("clock"), btn = document.getElementById("playpause"), head = document.getElementById("playhead");
-  var drawn = !!(window.customElements && customElements.get("wokwi-led"));
-  parts.forEach(function (p) {
-    if (!drawn) return;
-    var kind = p.dataset.kind, el = document.createElement(kind === "led" ? "wokwi-led" : kind === "button" ? "wokwi-pushbutton" : "wokwi-potentiometer");
-    if (kind === "led") el.setAttribute("color", p.dataset.colour);
-    if (kind === "button") el.setAttribute("color", "green");
-    if (kind === "dial") { el.setAttribute("min", "0"); el.setAttribute("max", "3300"); }
-    if (kind !== "led") el.style.pointerEvents = "none";
-    p.replaceChild(el, p.querySelector(".bulb")); p.el = el;
-  });
-  // Short runs play at their real speed; long ones are speeded up to last about 20 seconds.
-  var speed = Math.max(1, total / 20000), t = 0, last = null, playing = !(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-  function at(list, name, ms, start) { var v = start, i, e; for (i = 0; i < list.length; i++) { e = list[i]; if (e[0] === name && e[1] <= ms) v = e[2]; } return v; }
-  function draw() {
-    parts.forEach(function (p) {
-      var n = p.dataset.name, kind = p.dataset.kind, v, val = p.querySelector(".val");
-      if (kind === "led") {
-        v = at(run.pins, n, t, at(run.pwm, n, t, 0));
-        if (wires[n]) { wires[n].classList.toggle("hot", v > 0.02); wires[n].style.opacity = v > 0.02 ? String(0.35 + 0.65 * v) : "1"; }
-        if (p.el) { p.el.value = v > 0.02; p.el.brightness = Math.max(0.05, v); }
-        else { var b = p.querySelector(".bulb"); b.style.opacity = String(0.12 + 0.88 * v); b.style.boxShadow = v > 0.05 ? "0 0 " + Math.round(14 * v) + "px var(--accent)" : "none"; }
-        val.textContent = v > 0 && v < 1 ? Math.round(100 * v) + " %" : v ? "on" : "off";
-      } else if (kind === "button") {
-        v = at(run.inputs, n, t, 0);
-        if (wires[n]) wires[n].classList.toggle("hot", !!v);
-        if (p.el) p.el.pressed = !!v; else p.querySelector(".bulb").style.opacity = v ? "1" : "0.12";
-        val.textContent = v ? "pressed" : "released";
-      } else {
-        v = at(run.analog, n, t, 0);
-        if (wires[n]) { wires[n].classList.toggle("hot", v > 0); wires[n].style.opacity = String(0.3 + 0.7 * v / 3300); }
-        if (p.el) p.el.value = v; else p.querySelector(".bulb").style.opacity = String(0.12 + 0.88 * v / 3300);
-        val.textContent = v + " mV";
-      }
-    });
-    if (con) con.textContent = run.lines.filter(function (l) { return l[0] <= t; }).slice(-6).map(function (l) { return l[1]; }).join("\\n");
-    // The timeline's plot starts 70 and ends 12 units from the edges of a drawing 420 wide.
-    var svg = head && head.parentNode.querySelector("svg");
-    if (svg) { var box = svg.getBoundingClientRect(), frame = head.parentNode.getBoundingClientRect(); head.style.left = (box.left - frame.left + box.width * (70 + 338 * (t / total)) / 420) + "px"; }
-    if (seek && document.activeElement !== seek) seek.value = String(Math.round(1000 * t / total));
-    clock.textContent = (t / 1000).toFixed(1) + " s of " + run.seconds + " s" + (speed > 1 ? ", played " + Math.round(speed) + "× faster" : "");
+${data ? `<div class="scope"><div class="controls"><button type="button" id="play" aria-label="Pause">❚❚</button><input type="range" id="seek" min="0" max="1000" value="0" aria-label="Moment in the run"><span id="clock"></span></div><svg id="tl" role="img" aria-label="Timeline of the pins and printed lines"></svg><p class="note">${runNote}</p>${results}</div>` : ""}
+</div></section>`;
   }
-  function frame(now) {
-    if (playing) { if (last !== null) t = (t + (now - last) * speed) % total; last = now; draw(); } else last = null;
-    requestAnimationFrame(frame);
-  }
-  // Dragging the bar, or clicking the timeline, moves to that moment and holds there.
-  function hold(frac) { t = Math.max(0, Math.min(0.9999, frac)) * total; playing = false; btn.textContent = "Play"; draw(); }
-  if (seek) seek.addEventListener("input", function () { hold(Number(seek.value) / 1000); });
-  var scope = head && head.parentNode;
-  if (scope) scope.addEventListener("click", function (e) { var svg = scope.querySelector("svg"), box = svg.getBoundingClientRect(); hold(((e.clientX - box.left) / box.width * 420 - 70) / 338); });
-  btn.textContent = playing ? "Pause" : "Play";
-  btn.addEventListener("click", function () { playing = !playing; btn.textContent = playing ? "Pause" : "Play"; });
-  draw(); requestAnimationFrame(frame);
-})();
-</script>
+
+  // ── The code and the log ──
+  const marked = files.filter((f) => f.marked);
+  const hiddenValues = files.reduce((n, f) => n + f.hidden, 0);
+  const codeNotes = `${marked.length ? `<p class="warn">${esc(marked.map((f) => f.rel).join(", "))} ${marked.length === 1 ? "holds" : "hold"} characters that draw nothing or change the order text is read in. They are shown here as marks such as ⟪U+202E⟫, so what you read is what is compiled.</p>` : ""}<p class="quiet codenote">Values of settings named like passwords, keys or tokens are shown as “(hidden)”${hiddenValues ? ` (${plural(hiddenValues, "value")} here)` : ""}, and files named like secrets are left out${code.leftOut ? ` (${plural(code.leftOut, "file")} here)` : ""}. The files on disk are unchanged.</p>`;
+  const codeView = files.length ? `<div class="files" role="tablist">${files.map((f, i) => `<button type="button" class="file" data-f="${i}" aria-pressed="${i === 0}">${esc(f.rel)}</button>`).join("")}</div>${files.map((f, i) => `<pre class="code" data-f="${i}" data-ext="${esc(path.extname(f.rel).toLowerCase() || path.basename(f.rel))}"${i ? " hidden" : ""}>${esc(f.text)}</pre>`).join("")}${codeNotes}` : `<p class="quiet">The firmware's files appear here once they are written.</p>${code.leftOut ? codeNotes : ""}`;
+  const lastBuild = here.findLast((e) => e.kind === "build");
+  const tail = lastBuild ? hideSecretValues(lastLines(tidy((await readEvidenceOutput(dir, lastBuild.id)) ?? ""), 14)) : "";
+  const apartNote = apart ? `<p class="quiet apart">${plural(apart, "record")} in this folder ${apart === 1 ? "was" : "were"} not made on this computer and ${apart === 1 ? "is" : "are"} not counted. Run verify again here.</p>` : "";
+  const logRow = (e: Evidence) => `<li class="${e.foreign ? "far" : e.ok ? "ok" : "bad"}"><span class="id">${esc(e.id)}</span><b>${esc(stepName(e))}</b><span>${shownRecord(e.summary)}${e.foreign ? ` <em class="far">from another computer</em>` : e.fingerprint !== state.fingerprint ? ` <em>older code</em>` : ""}</span><time datetime="${esc(e.at)}">${esc(String(e.at ?? "").slice(11, 16))}</time></li>`;
+  const logView = state.evidence.length ? `${apartNote}<ol class="log">${state.evidence.slice(-30).reverse().map(logRow).join("")}</ol>${tail ? `<h2>Last build${lastBuild?.ok ? "" : " (failed)"}, final lines</h2><pre class="out">${esc(tail)}</pre>` : ""}` : `<p class="quiet">Every build and run is listed here with its time and result.</p>`;
+
+  const tally = total && ran ? [[passed, "ok", "passed"], [failed, "bad", "failing"], [stale, "todo", "out of date"], [open + inconclusive, "idle", "not shown"]].filter(([n]) => n) as [number, string, string][] : [];
+  const tab = (id: string, label: string, count: number, on: boolean) => `<button type="button" role="tab" id="t-${id}" aria-controls="v-${id}" aria-selected="${on}">${label}${count ? ` <span>${count}</span>` : ""}</button>`;
+  const writtenAt = new Date().toISOString();
+  const search = `A firmware workbench for the ${name} project: what was asked for, each requirement with its result and the words it comes from, and the run played back on a drawn development board beside a logic-analyser timeline and a serial console. Also shows the code and a log of every build and run. Also called a verification report, test dashboard or hardware bench.`;
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(name)} workbench</title>
+<meta name="claude:search" content="${esc(search.slice(0, 590))}">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0d1113);--ink:light-dark(#0f1416,#e7ecee);--mute:light-dark(#55626a,#9aa7ae);--line:light-dark(#e1e6e8,#232c31);--soft:light-dark(#f3f6f6,#151b1e);--ok:light-dark(#137a43,#5fd394);--okb:light-dark(#e2f4e9,#11301f);--bad:light-dark(#c62f26,#ff8075);--badb:light-dark(#fce5e2,#3a1613);--todo:light-dark(#935c00,#f3b754);--todob:light-dark(#fbefd6,#33260c);--acc:light-dark(#0b5d3e,#47c98d);--pcb:#0b4a36;--copper:#b98a2f;--silk:#e8f2ed;--mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:Inter,system-ui,-apple-system,"Segoe UI",sans-serif}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}[hidden]{display:none!important}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 var(--sans);overflow-x:clip}
+.wrap{max-width:1180px;margin:0 auto;padding-inline:max(16px,4vw)}
+.band{padding-block:clamp(18px,3vw,36px)}
+h1{font:700 clamp(30px,4.6vw,46px)/1.06 "Inter Tight",var(--sans);margin:4px 0 8px;letter-spacing:-.01em;text-wrap:balance}
+h2{font:600 17px/1.3 "Inter Tight",var(--sans);margin:26px 0 10px}
+h3{font-size:16px;margin:0;flex:1}
+p{margin:0}
+.kicker{color:var(--mute);font-weight:500;font-size:15px}
+.sub{font-size:17px;max-width:70ch}.sub em{font-style:normal;color:var(--mute)}
+.top{padding-block:clamp(22px,3.5vw,40px) 22px;display:grid;gap:14px}
+.tally{display:flex;height:10px;border-radius:5px;overflow:hidden;background:var(--soft);max-width:560px}
+.tally i{display:block}.tally .ok{background:var(--ok)}.tally .bad{background:var(--bad)}.tally .todo{background:var(--todo)}.tally .idle{background:var(--line)}
+.legend{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:14px;color:var(--mute)}.legend b{color:var(--ink)}
+.legend span::before{content:"";display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px;background:var(--line)}
+.legend .ok::before{background:var(--ok)}.legend .bad::before{background:var(--bad)}.legend .todo::before{background:var(--todo)}
+.rail{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(var(--n,4),minmax(0,1fr));gap:6px}
+.rail li{border-top:3px solid var(--line);padding:7px 2px 0;display:grid;gap:0}
+.rail b{font-size:14px}.rail small{font-size:13px;color:var(--mute);line-height:1.35}
+.rail .na{border-top-style:dashed}.rail .na b{color:var(--mute);font-weight:500}
+.rail .done{border-color:var(--ok)}.rail .bad{border-color:var(--bad)}.rail .now{border-color:var(--acc)}.rail .wait b{color:var(--mute);font-weight:500}
+.rail .done b::before{content:"✓ ";color:var(--ok)}.rail .bad b::before{content:"! ";color:var(--bad)}
+.rail .now b::after{content:"";display:inline-block;width:8px;height:8px;margin-left:7px;border-radius:50%;background:var(--acc);animation:pulse 1.4s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.2}}
+.next{background:var(--soft);border-radius:10px;padding:10px 14px;font-size:15px}.next b{color:var(--acc)}
+.pcbband{background:linear-gradient(170deg,#0f5a43,#0a3a2b 70%);color:var(--silk)}
+.bench{max-width:1180px;margin:0 auto;padding-inline:max(16px,4vw);display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:clamp(14px,2.4vw,28px);align-items:start}
+.bench.idle{grid-template-columns:minmax(0,1fr);max-width:760px}
+.board{position:relative;border-radius:14px;padding:30px 16px 16px;background:radial-gradient(circle at 14px 14px,#06261c 0 4px,#c9a24a 4px 6.5px,transparent 7px),radial-gradient(circle at calc(100% - 14px) 14px,#06261c 0 4px,#c9a24a 4px 6.5px,transparent 7px),radial-gradient(circle at 14px calc(100% - 14px),#06261c 0 4px,#c9a24a 4px 6.5px,transparent 7px),radial-gradient(circle at calc(100% - 14px) calc(100% - 14px),#06261c 0 4px,#c9a24a 4px 6.5px,transparent 7px),linear-gradient(160deg,#137053,#0c4c38);box-shadow:inset 0 0 0 1px #ffffff1f,0 10px 30px #0006;display:grid;gap:14px}
+.silk{position:absolute;top:9px;left:30px;font:600 11px var(--mono);opacity:.75}
+.silk-note{font:13px/1.4 var(--mono);opacity:.8;padding:8px}
+.pcb{position:relative;z-index:0;display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;min-height:150px}
+.pcb.noin{grid-template-columns:auto minmax(0,1fr)}
+.col{display:grid;gap:10px;align-content:center}
+.lane{display:flex;align-items:center;min-height:66px}
+.tr{flex:1;min-width:14px;height:4px;border-radius:2px;background:#8a6420;position:relative}
+.tr::after{content:"";position:absolute;inset:-1px 0;border-radius:3px;background:#ffd27a;box-shadow:0 0 10px #ffbf47;opacity:var(--on,0)}
+.mcu{padding:12px 4px}
+.chip{position:relative;width:clamp(86px,11vw,118px);aspect-ratio:1;border-radius:7px;background:radial-gradient(circle at 13px 13px,#3a4044 0 3.5px,transparent 4px),#16191b;box-shadow:inset 0 0 0 1px #ffffff14,0 4px 10px #0007;display:grid;place-content:center;text-align:center;padding:8px;color:#d6dfdb}
+.chip::before,.chip::after{content:"";position:absolute;z-index:-1;background:repeating-linear-gradient(90deg,#c7cdd0 0 4px,transparent 4px 10px);inset:-8px 10px}
+.chip::after{background:repeating-linear-gradient(0deg,#c7cdd0 0 4px,transparent 4px 10px);inset:10px -8px}
+.chip b{font:600 12px/1.25 var(--mono);overflow-wrap:anywhere}.chip small{font-size:11px;opacity:.65}
+.part{display:grid;justify-items:center;gap:3px;width:68px;flex:none}
+.part small{font:600 12px var(--mono)}.part .v{font:400 11px var(--mono);opacity:.75;min-height:1.2em}
+.part i{position:relative;display:block}
+.led i,.pwm i{width:24px;height:30px;border-radius:12px 12px 4px 4px;background:color-mix(in srgb,var(--c) 28%,#141414);box-shadow:inset 0 -3px 0 #0006}
+.led i::after,.pwm i::after{content:"";position:absolute;inset:0;border-radius:inherit;background:radial-gradient(circle at 38% 28%,#fff 0 10%,var(--c) 48%);opacity:var(--on,0)}
+.led i::before,.pwm i::before{content:"";position:absolute;inset:-20px;border-radius:50%;background:radial-gradient(circle,var(--c),transparent 62%);opacity:calc(var(--on,0)*.6)}
+.btn i{width:34px;height:34px;border-radius:6px;background:#2b3135;box-shadow:inset 0 0 0 2px #181c1f;display:grid;place-items:center}
+.btn i::after{content:"";width:20px;height:20px;border-radius:50%;background:#59636a;box-shadow:0 2px 0 #121517}
+.btn.on i::after{transform:translateY(2px);box-shadow:none;background:#ffcf6b}
+.ain i{width:36px;height:36px;border-radius:50%;background:#1d2326;border:3px solid #48525a}
+.ain i::after{content:"";position:absolute;left:50%;top:3px;width:3px;height:12px;margin-left:-1.5px;border-radius:2px;background:var(--silk);transform-origin:50% 12px;transform:rotate(calc(-135deg + var(--on,0)*270deg))}
+.term{background:#07100c;border-radius:8px;box-shadow:inset 0 0 0 1px #ffffff14;overflow:hidden}
+.termhead{display:flex;justify-content:space-between;gap:10px;padding:6px 10px;font:12px var(--mono);color:#93b8a6;background:#0c1a14}
+.con{margin:0;padding:8px 10px;min-height:7em;font:13px/1.6 var(--mono);color:#b9f6d2;white-space:pre;overflow-x:auto}
+.con i{font-style:normal;color:#5f8b75}
+.scope{background:#071009;border-radius:14px;padding:12px 14px 14px;box-shadow:inset 0 0 0 1px #ffffff1a,0 10px 30px #0006;display:grid;gap:10px}
+.controls{display:flex;align-items:center;gap:12px}
+#play{flex:none;width:44px;height:44px;border-radius:50%;border:0;background:#47c98d;color:#04140c;font:700 14px var(--sans);cursor:pointer}
+#play:focus-visible,#seek:focus-visible,[role=tab]:focus-visible,.file:focus-visible{outline:2px solid #ffd27a;outline-offset:2px}
+#seek{flex:1;accent-color:#47c98d;height:28px}
+#clock{font:12px var(--mono);color:#93b8a6;white-space:nowrap}
+#tl{display:block;width:100%;touch-action:none;cursor:ew-resize}
+#tl text{font:12px var(--mono);fill:#93b8a6}#tl .nm{font-weight:600}
+.note{font-size:13px;color:#93b8a6}
+.checks{list-style:none;margin:0;padding:0;display:grid;gap:4px;font:13px/1.45 var(--mono)}
+.checks li{padding-left:1.4em;text-indent:-1.4em}.checks li::before{content:"·";display:inline-block;width:1.4em;text-indent:0;font-weight:700}
+.checks .ok::before{content:"✓";color:var(--ok)}.checks .bad{color:var(--bad)}.checks .bad::before{content:"✗"}
+.measured .ok::before{color:#5fd394}.measured .bad{color:#ff8a80}.measured{color:#d6efe2}
+.tabs{display:flex;gap:2px;border-bottom:1px solid var(--line);margin-top:26px;overflow-x:auto}
+[role=tab]{font:600 15px var(--sans);color:var(--mute);background:none;border:0;border-bottom:3px solid transparent;padding:10px 14px;min-height:46px;cursor:pointer;white-space:nowrap}
+[role=tab][aria-selected=true]{color:var(--ink);border-color:var(--acc)}
+[role=tab] span{font-size:12px;background:var(--soft);border-radius:999px;padding:1px 8px;margin-left:4px}
+.view{padding-block:8px 40px}
+blockquote{margin:0;padding:4px 0 4px 16px;border-left:4px solid var(--acc);font-size:19px;line-height:1.45;max-width:70ch}
+.answers{margin:12px 0 0;display:grid;gap:8px;font-size:15px}.answers dt{color:var(--mute)}.answers dd{margin:0;font-weight:600}
+.quiet{color:var(--mute);font-size:15px}.warn{color:var(--bad);font-weight:600;margin-bottom:8px}
+.onchip{border:1px solid var(--line);border-radius:12px;padding:14px 18px;max-width:880px}.onchip p{margin:0}.onchip ul{margin:8px 0 0;padding-left:18px}.onchip li{margin:4px 0}.onchip.old{opacity:.7}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:12px}
+.req{border:1px solid var(--line);border-radius:12px;padding:14px 16px;display:grid;gap:8px;align-content:start;background:var(--bg)}
+.req.ok{border-left:4px solid var(--ok)}.req.bad{border-left:4px solid var(--bad)}.req.todo{border-left:4px solid var(--todo)}
+.req header{display:flex;align-items:baseline;gap:10px}
+.id{font:600 12px var(--mono);color:var(--mute)}
+.pill{font-size:12px;font-weight:600;padding:2px 10px;border-radius:999px;white-space:nowrap;background:var(--soft);color:var(--mute)}
+.pill.ok{background:var(--okb);color:var(--ok)}.pill.bad{background:var(--badb);color:var(--bad)}.pill.todo{background:var(--todob);color:var(--todo)}
+.from{font-size:14px;color:var(--mute)}.from.none{color:var(--bad)}
+.how{font-size:13px;color:var(--mute);border-top:1px solid var(--line);padding-top:8px}
+.files{display:flex;gap:6px;overflow-x:auto;padding:4px 0 10px}
+.file{font:600 13px var(--mono);color:var(--mute);background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:7px 12px;min-height:38px;cursor:pointer;white-space:nowrap}
+.file[aria-pressed=true]{color:var(--ink);border-color:var(--acc)}
+.code,.out{margin:0;padding:14px 16px;background:var(--soft);border-radius:12px;font:13px/1.6 var(--mono);overflow-x:auto;tab-size:4;white-space:pre}
+.code .g{float:left;margin:-14px 14px -14px -16px;padding:14px 10px 14px 16px;text-align:right;color:var(--mute);opacity:.6;user-select:none;border-right:1px solid var(--line)}
+.code .c{color:var(--mute);font-style:italic}.code .k{color:light-dark(#8f2fb3,#d49cf2)}.code .s{color:light-dark(#0b7a5a,#7fdcb4)}.code .n{color:light-dark(#b3530b,#f5a266)}.code .p{color:light-dark(#0b5fa8,#7cb8f5)}
+.log{list-style:none;margin:0;padding:0;border:1px solid var(--line);border-radius:12px}
+.log li{display:grid;grid-template-columns:3.2em 9.5em minmax(0,1fr) auto;gap:12px;align-items:baseline;padding:9px 14px;border-top:1px solid var(--line);font-size:14px}
+.log li:first-child{border-top:0}.log li.bad b{color:var(--bad)}.log li.ok b::before{content:"✓ ";color:var(--ok)}.log li.bad b::before{content:"✗ "}
+.log li.far b,.log li.far>span{color:var(--mute)}.log em.far{color:var(--mute);background:var(--soft)}.apart{margin:6px 0}.codenote{margin-top:10px;font-size:13px}
+blockquote,h3,.req p,.answers dt,.answers dd,.checks li,.onchip li,.onchip p,.log li>span,.code,.out,.con,.note,.next,.sub,.file,.part small,.chip b,.rail small{unicode-bidi:isolate}
+.log time{color:var(--mute);font-size:13px;white-space:nowrap}.log em{font-style:normal;font-size:12px;color:var(--todo);background:var(--todob);border-radius:999px;padding:0 7px}
+footer{color:var(--mute);font-size:13px;padding-block:0 32px}
+@media (max-width:900px){.bench{grid-template-columns:minmax(0,1fr)}.rail.six{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (max-width:540px){.rail{grid-template-columns:repeat(2,minmax(0,1fr))}.pcb,.pcb.noin{grid-template-columns:minmax(0,1fr)}.col{grid-auto-flow:column;justify-content:center;grid-auto-columns:68px}.tr{display:none}.lane{min-height:0}.mcu{justify-self:center}.log li{grid-template-columns:3.2em minmax(0,1fr)}.log li>span,.log time{grid-column:2}}
+@media (prefers-reduced-motion:reduce){.rail .now b::after{animation:none}}
+</style>
+</head>
+<body>
+<header class="wrap top">
+<p class="kicker">${esc(name)} · ${framework ? `${esc(framework)} ` : ""}firmware workbench</p>
+<div><h1>${esc(headline)}</h1>${where || extra ? `<p class="sub">${esc(where)}${extra ? ` <em>${esc(extra)}</em>` : ""}</p>` : ""}${typeof unsupportedBoard === "string" && unsupportedBoard ? `<p class="quiet">Board: ${show(unsupportedBoard.slice(0, 128))}. Not supported by Deployable; simulated run only.</p>` : ""}${apartNote}</div>
+${tally.length ? `<div><div class="tally" role="img" aria-label="${esc(tally.map(([n, , w]) => `${n} ${w}`).join(", "))}">${tally.map(([n, c]) => `<i class="${c}" style="width:${((100 * n) / total).toFixed(2)}%"></i>`).join("")}</div><p class="legend">${tally.map(([n, c, w]) => `<span class="${c}"><b>${n}</b> ${w}</span>`).join("")}${notChecked.length ? `<span class="idle apart"><b>${notChecked.length}</b> not checked by Deployable</span>` : ""}</p></div>` : notChecked.length ? `<p class="legend"><span class="idle apart"><b>${notChecked.length}</b> not checked by Deployable</span></p>` : ""}
+<ol class="rail${stages.length > 4 ? " six" : ""}" style="--n:${stages.length}">${stages.map((s) => `<li class="${s.state}"><b>${s.name}</b><small>${show(s.note)}</small></li>`).join("")}</ol>
+${next ? `<p class="next"><b>Next</b> · ${show(next)}</p>` : ""}
+</header>
+${bench}
+<main class="wrap">
+<div class="tabs" role="tablist">${tab("reqs", "Requirements", total + notChecked.length, true)}${tab("code", "Code", files.length, false)}${tab("log", "Log", state.evidence.length, false)}</div>
+<section class="view" id="v-reqs" role="tabpanel" aria-labelledby="t-reqs">${reqView}</section>
+<section class="view" id="v-code" role="tabpanel" aria-labelledby="t-code" hidden>${codeView}</section>
+<section class="view" id="v-log" role="tabpanel" aria-labelledby="t-log" hidden>${logView}</section>
+</main>
+<footer class="wrap">Written by Deployable from its record of builds and runs at <time datetime="${writtenAt}">${writtenAt.slice(0, 16).replace("T", " ")} UTC</time>. “Passed” means the named run showed it, not that the firmware is proved correct.</footer>
+${data ? `<script type="application/json" id="run">${jsonForPage(data)}</script>` : ""}
+<script>${PAGE_SCRIPT}</script>
+</body>
+</html>
 `;
-  const out = path.join(dir, CANVAS_DIR, "result.html");
-  await mkdir(path.dirname(out), { recursive: true });
-  await writeFile(out, html);
-  return { path: out, summary };
+  // Written whole beside its name and moved into place: a link left at result.html is replaced, never written through.
+  const out = await canvasPath(dir, "result.html");
+  await writeWhole(out, html);
+  return { path: out, summary, title: `${name} workbench`, bytes: Buffer.byteLength(html) };
 }
+
+/**
+ * The run as the page's script reads it, inside a <script> block: no "<", ">" or "&" is left as itself, so no text of
+ * the run (a printed line saying </script> or <!--) can end the block or start another.
+ */
+const jsonForPage = (value: unknown): string => JSON.stringify(value).replace(/[<>&\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+
+/**
+ * The times the timeline's axis is marked at, for a run of T ms drawn W wide. Kept as source text because the page
+ * runs it: the same text is tested here and put into the page. It never yields more than 60 marks, whatever T is: a
+ * run length of 0, or one that is not a number, gives none, where a loop stepping by it would never end.
+ */
+const AXIS_TICKS = "if(!(T>0)||!isFinite(T))return[];var want=Math.max(2,Math.floor((W-66)/95));if(!isFinite(want))want=2;var raw0=T/want,p10=Math.pow(10,Math.floor(Math.log10(raw0))),st=0,ks=[1,2,5,10],i,k,out=[];for(i=0;i<4;i++)if(ks[i]*p10>=raw0){st=ks[i]*p10;break}if(!(st>0)||!isFinite(st))st=T;for(k=0;k<60;k++){if(k*st>T+1e-6)break;out.push(k*st)}return out";
+// A constant of this file, never text from outside: made a function here so the tests run what the page runs.
+export const axisTicks = new Function("T", "W", AXIS_TICKS) as (T: number, W: number) => number[];
+
+/** The page's own script: tabs, code colouring, local times, and the run played back on the bench and the timeline. */
+const PAGE_SCRIPT = String.raw`{
+const $=(q,r=document)=>r.querySelector(q),$$=(q,r=document)=>[...r.querySelectorAll(q)];
+const E=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
+for(const t of $$('[role=tab]'))t.addEventListener('click',()=>{for(const x of $$('[role=tab]')){const on=x===t;x.setAttribute('aria-selected',on);$('#'+x.getAttribute('aria-controls')).hidden=!on}});
+for(const f of $$('.file'))f.addEventListener('click',()=>{for(const x of $$('.file'))x.setAttribute('aria-pressed',x===f);for(const c of $$('.code'))c.hidden=c.dataset.f!==f.dataset.f});
+for(const t of $$('time[datetime]')){const d=new Date(t.getAttribute('datetime'));if(!isNaN(d))t.textContent=t.closest('footer')?d.toLocaleString([],{dateStyle:'medium',timeStyle:'short'}):d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'})}
+const KW=/^(if|else|for|while|do|switch|case|default|break|continue|return|static|const|volatile|struct|enum|union|typedef|void|int|char|bool|true|false|unsigned|signed|long|short|float|double|sizeof|extern|inline|goto|NULL|u?int(8|16|32|64)_t|size_t)$/;
+for(const pre of $$('.code')){const src=pre.textContent,c=/\.(c|h|cpp|hpp|cc|ino)$/.test(pre.dataset.ext);let out='';
+const re=c?/(\/\*[\s\S]*?\*\/|\/\/[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(^[ \t]*#[^\n]*)|\b(0x[\da-fA-F]+|\d[\w.]*)\b|\b([A-Za-z_]\w*)\b/gm:/(#[^\n]*)|("[^"\n]*")|()\b(\d[\w.]*)\b|\b(CONFIG_\w+|[A-Za-z_]\w*(?=\())/gm;let last=0,m;
+while((m=re.exec(src))){if(re.lastIndex===m.index){re.lastIndex++;continue}out+=E(src.slice(last,m.index));const w=m[0],cls=m[1]?'c':m[2]?'s':m[3]?'p':m[4]?'n':c&&!KW.test(w)?'':'k';out+=cls?'<span class="'+cls+'">'+E(w)+'</span>':E(w);last=re.lastIndex}
+out+=E(src.slice(last));const n=src.split('\n').length;pre.innerHTML='<span class="g">'+Array.from({length:n},(_,i)=>i+1).join('\n')+'</span>'+out}
+const raw=$('#run');let D=null;try{D=raw?JSON.parse(raw.textContent):null}catch(e){D=null}
+if(D&&Array.isArray(D.x)&&$('#tl')&&$('#seek')&&$('#play')){
+function axisTicks(T,W){${AXIS_TICKS}}
+if(!Array.isArray(D.l))D.l=[];if(!Array.isArray(D.y))D.y=[];
+const C=D.l.map(l=>[l[0],l[1],0]).concat(D.y.map(l=>[l[0],l[1],1])).sort((a,b)=>a[0]-b[0]);
+let T=(+D.s||0)*1000;if(!(T>=1)||!isFinite(T))T=1;
+const N=v=>isFinite(v)?+v:0,speed=T>20000?T/20000:1,S=D.x.filter(x=>x&&typeof x==='object');
+const lv=(x,t)=>{if(x.b)return N(x.b[Math.min(x.b.length-1,Math.floor(t/x.w))]/100);if(x.t){let lo=0,hi=x.t.length;while(lo<hi){const m=(lo+hi)>>1;if(x.t[m]<=t)lo=m+1;else hi=m}return(N(x.v0)+lo)%2}let v=0;for(const p of x.p||[]){if(p[0]<=t)v=p[1];else break}return N(v)};
+const parts=$$('.part[data-n]').map(el=>({el,x:S.find(s=>s.n===el.dataset.n),tr:$$('.tr').filter(t=>t.dataset.n===el.dataset.n),v:$('.v',el)}));
+const con=$('#con'),clock=$('#clock'),seek=$('#seek'),btn=$('#play'),svg=$('#tl');let t=0,playing=!matchMedia('(prefers-reduced-motion: reduce)').matches,prev=null,ph=null,X=()=>0;
+const fmt=ms=>ms>=1000?(+(ms/1000).toFixed(ms%1000?2:0))+' s':Math.round(ms)+' ms';
+function draw(){const W=Math.max(280,svg.clientWidth||600),L=66,R=10,rh=34,rows=S.length+(D.l.length?1:0)+(D.y.length?1:0),H=rows*rh+30;X=ms=>L+(W-L-R)*Math.min(Math.max(N(ms),0),T)/T;
+let g='';const ticks=axisTicks(T,W);
+ticks.forEach((ms,i)=>{g+='<line x1="'+X(ms)+'" x2="'+X(ms)+'" y1="0" y2="'+(H-22)+'" stroke="#1d3328"/><text x="'+X(ms)+'" y="'+(H-6)+'" text-anchor="'+(i===0?'start':i===ticks.length-1?'end':'middle')+'">'+fmt(ms)+'</text>'});
+S.forEach((x,i)=>{const y0=i*rh+4,hi=y0+5,lo=y0+rh-9,col=E(x.c||'#c9d6cf');let d='';
+if(x.t){let l=N(x.v0);d='M'+X(0)+' '+(l?hi:lo);for(const ms of x.t){l=1-l;d+=' H'+X(ms)+' V'+(l?hi:lo)}d+=' H'+X(T);g+='<path d="'+d+'" fill="none" stroke="'+col+'" stroke-width="2"/>'}
+else if(x.k==='sen'){const mn=N(x.lo),mx=N(x.hi),Y=v=>lo-(lo-hi)*(mx>mn?(N(v)-mn)/(mx-mn):.5);const pts=x.p||[];
+d='M'+X(0)+' '+Y(pts.length?pts[0][1]:mn);for(const [ms,v] of pts)d+=' H'+X(ms)+' V'+Y(v);d+=' H'+X(T);g+='<path d="'+d+'" fill="none" stroke="'+col+'" stroke-width="1.8"/>';
+for(const th of (Array.isArray(x.th)?x.th:[])){g+='<line x1="'+X(0)+'" x2="'+X(T)+'" y1="'+Y(th)+'" y2="'+Y(th)+'" stroke="#ffd60a" stroke-width="1" stroke-dasharray="4 3"/><text x="'+(W-R)+'" y="'+(Y(th)-2)+'" text-anchor="end" fill="#ffd60a">'+E(N(th)+(x.u?' '+x.u:''))+'</text>'}}
+else{const pts=x.b?x.b.map((v,k)=>[k*x.w,v/100]):(x.p||[]).map(p=>[p[0],x.k==='ain'?p[1]:p[1]/100]);const top=x.k==='ain'?Math.max(1,...pts.map(p=>N(p[1]))):1,Y=v=>lo-(lo-hi)*N(v)/top;
+d='M'+X(0)+' '+lo;for(const [ms,v] of pts)d+=' H'+X(ms)+' V'+Y(v);d+=' H'+X(T)+' V'+lo+' Z';g+='<path d="'+d+'" fill="'+col+'" fill-opacity=".28" stroke="'+col+'" stroke-width="1.6"/>'}
+g+='<text class="nm" x="0" y="'+(lo-2)+'" fill="'+col+'">'+E(x.n)+'</text>'+(x.b?'<text x="'+(W-R)+'" y="'+(hi+9)+'" text-anchor="end">fast: average level</text>':'')});
+if(D.y.length){const y=S.length*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">typed</text>';for(const l of D.y)g+='<rect x="'+X(l[0])+'" y="'+y+'" width="3" height="18" rx="1" fill="#ffd60a"><title>'+E(fmt(N(l[0]))+'  typed: '+l[1])+'</title></rect>'}
+if(D.l.length){const y=(S.length+(D.y.length?1:0))*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">printed</text>';for(const l of D.l)g+='<rect x="'+X(l[0])+'" y="'+y+'" width="3" height="18" rx="1" fill="#63e6be"><title>'+E(fmt(N(l[0]))+'  '+l[1])+'</title></rect>'}
+g+='<line id="ph" y1="0" y2="'+(H-22)+'" stroke="#fff" stroke-width="1.5" opacity=".85"/>';svg.setAttribute('viewBox','0 0 '+W+' '+H);svg.setAttribute('height',H);svg.innerHTML=g;ph=$('#ph',svg);show()}
+function show(){for(const p of parts){if(!p.x)continue;const r=lv(p.x,t),k=p.x.k,on=N(k==='pwm'?r/100:k==='ain'?r/3300:k==='sen'?(N(p.x.hi)>N(p.x.lo)?(r-N(p.x.lo))/(N(p.x.hi)-N(p.x.lo)):.5):r);p.el.style.setProperty('--on',on.toFixed(3));for(const w of p.tr)w.style.setProperty('--on',on.toFixed(3));p.el.classList.toggle('on',on>.5);
+p.v.textContent=k==='btn'?(on?'pressed':'released'):k==='ain'?Math.round(r)+' mV':k==='sen'?(Math.round(r*10)/10)+(p.x.u?' '+p.x.u:''):k==='pwm'||p.x.b?Math.round(on*100)+' %':on?'on':'off'}
+if(con){let lo=0,hi=C.length;while(lo<hi){const m=(lo+hi)>>1;if(C[m][0]<=t)lo=m+1;else hi=m}con.innerHTML=C.slice(Math.max(0,lo-7),lo).map(l=>'<i>'+E(fmt(N(l[0])).padStart(8))+'</i>  '+(l[2]?'<i>typed ›</i> ':'')+E(l[1])).join('\n')||'<i>nothing printed yet</i>'}
+if(ph){const x=X(t);ph.setAttribute('x1',x);ph.setAttribute('x2',x)}
+if(document.activeElement!==seek)seek.value=String(Math.round(1000*t/T));if(clock)clock.textContent=fmt(t)+' of '+fmt(T)+(speed>1?' · '+Math.round(speed)+'× speed':'')}
+function tick(now){if(playing){if(prev!==null)t=N((t+(now-prev)*speed)%T);prev=now;show()}else prev=null;requestAnimationFrame(tick)}
+function hold(f){t=Math.max(0,Math.min(.9999,N(f)))*T;setPlay(false);show()}
+function setPlay(p){playing=p;btn.textContent=p?'❚❚':'▶';btn.setAttribute('aria-label',p?'Pause':'Play')}
+seek.addEventListener('input',()=>hold(seek.value/1000));btn.addEventListener('click',()=>setPlay(!playing));
+const at=e=>{const b=svg.getBoundingClientRect(),W=b.width,L=66*W/(svg.viewBox.baseVal.width||W);hold((e.clientX-b.left-L)/(W-L-10*W/(svg.viewBox.baseVal.width||W)))};
+svg.addEventListener('pointerdown',e=>{svg.setPointerCapture(e.pointerId);at(e)});svg.addEventListener('pointermove',e=>{if(svg.hasPointerCapture(e.pointerId))at(e)});
+const ro=new ResizeObserver(draw);ro.observe(svg);setPlay(playing);draw();requestAnimationFrame(tick)}
+}`;

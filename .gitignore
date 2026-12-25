@@ -3,5 +3,7 @@ dist
 *.tsbuildinfo
 .DS_Store
 # Firmware projects made while trying the plugin in this folder are the person's own, not part of the plugin.
-# Only at the top: the skill lives in plugin/skills/firmware/ and must be committed.
+# Only the top-level folder: the plugin's own skill lives in plugin/skills/firmware/ and must be committed.
 /firmware/
+.deployable/
+*.orig

@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The plugin is run by the Node on a person's computer, 20 or newer: the types are checked and the bundle is built
+  # on 20. The bundle people install is the committed file, so it must be exactly what the source builds.
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run bundle
+      - name: The committed bundle and notices are what the source builds
+        run: git diff --exit-code plugin/
+      - name: The repository's copy of the skill is the plugin's
+        run: npm run skill && git diff --exit-code .claude/skills
+      - name: The bundle starts on Node 20
+        run: node plugin/deployable-connector.cjs --help
+
+  # The test runner needs Node 22. Tests that need Zephyr, an Arm compiler or an emulator skip themselves where
+  # those are not installed, so the whole suite runs here.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx vitest run

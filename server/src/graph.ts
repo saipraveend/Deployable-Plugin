@@ -1,6 +1,6 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
-import type { Lesson } from "./experience.js";
+import { lessonIds, readForUpdate, withFileLock, writeAtomic, type Lesson } from "./experience.js";
 
 /**
  * The learning graph: what every run on this bench teaches, connected so it carries over.
@@ -17,7 +17,8 @@ import type { Lesson } from "./experience.js";
  * tried. Evidence is pooled from the most specific context to the broadest (step + family + kind,
  * step + family, step), so a little specific evidence counts without being over-trusted.
  *
- * File: .experience/graph.json under the bench's workspace directory. Written atomically.
+ * File: .experience/graph.json under the bench's workspace directory. Written atomically, and changed under its lock,
+ * since every Claude Code window runs its own server on the same file.
  */
 
 export interface Arm {
@@ -68,20 +69,45 @@ export interface GraphRecord {
 const empty = (): Graph => ({ version: 1, runs: 0, models: {}, uses: {}, pitfalls: [], lessonTags: {} });
 const file = (root: string) => path.join(root, ".experience", "graph.json");
 
+const isGraph = (g: unknown): g is Graph => !!g && typeof g === "object" && (g as Graph).version === 1;
+/** A graph as read, with any part it lacks (a file written before that part existed) empty. */
+const whole = (g: Graph): Graph => ({
+  ...g,
+  runs: Number(g.runs) || 0,
+  models: g.models && typeof g.models === "object" ? g.models : {},
+  uses: g.uses && typeof g.uses === "object" ? g.uses : {},
+  pitfalls: Array.isArray(g.pitfalls) ? g.pitfalls : [],
+  lessonTags: g.lessonTags && typeof g.lessonTags === "object" ? g.lessonTags : {},
+});
+
 export async function readGraph(root: string): Promise<Graph> {
   try {
-    const g = JSON.parse(await readFile(file(root), "utf8")) as Graph;
-    return g.version === 1 ? g : empty();
+    const g: unknown = JSON.parse(await readFile(file(root), "utf8"));
+    return isGraph(g) ? whole(g) : empty();
   } catch {
     return empty();
   }
 }
 
-async function writeGraph(root: string, g: Graph) {
-  await mkdir(path.dirname(file(root)), { recursive: true });
-  const tmp = `${file(root)}.${process.pid}.tmp`;
-  await writeFile(tmp, JSON.stringify(g));
-  await rename(tmp, file(root));
+let queue: Promise<unknown> = Promise.resolve();
+/**
+ * Changes the graph under its lock, one change at a time in this process too. A graph file that cannot be read is set
+ * aside rather than written over. Tags of lessons no longer kept are dropped, read under the lock so a lesson tagged
+ * meanwhile is not dropped on an old list.
+ */
+function change(root: string, fn: (g: Graph) => void): Promise<void> {
+  const next = queue.then(() =>
+    withFileLock(file(root), async () => {
+      const read = await readForUpdate(file(root), isGraph);
+      const g = read ? whole(read as Graph) : empty();
+      fn(g);
+      const kept = await lessonIds(root);
+      if (kept) for (const id of Object.keys(g.lessonTags)) if (!kept.has(id)) delete g.lessonTags[id];
+      await writeAtomic(file(root), JSON.stringify(g));
+    }),
+  );
+  queue = next.catch(() => {});
+  return next;
 }
 
 /**
@@ -112,23 +138,32 @@ export function kindsIn(text: string): string[] {
   return [...kinds].sort();
 }
 
-const contexts = (step: string, family: string, kinds: string[]) => [...kinds.map((k) => `${step}|${family}|${k}`), `${step}|${family}|*`, `${step}|*|*`];
+/**
+ * A record's own entry under `key`, made when missing. Names come from callers (a family, a peripheral, a model id): one
+ * such as __proto__ or constructor gets an entry of its own, instead of reaching an object every other object inherits.
+ */
+function entry<T>(rec: Record<string, T>, key: string, make: () => T): T {
+  if (!Object.hasOwn(rec, key)) Object.defineProperty(rec, key, { value: make(), enumerable: true, writable: true, configurable: true });
+  return rec[key]!;
+}
 
-let queue: Promise<unknown> = Promise.resolve();
+const contexts = (step: string, family: string, kinds: string[]) => [...kinds.map((k) => `${step}|${family}|${k}`), `${step}|${family}|*`, `${step}|*|*`];
 
 /** Adds one run to the graph. Runs are applied one at a time, so concurrent runs cannot lose updates. */
 export function recordInGraph(root: string, r: GraphRecord): Promise<void> {
-  const next = queue.then(async () => {
-    const g = await readGraph(root);
+  return change(root, (g) => {
     const now = new Date().toISOString();
     const family = r.family ?? "unknown";
     const kinds = r.kinds?.length ? r.kinds : [];
     g.runs++;
-    for (const k of kinds) ((g.uses[family] ??= {})[k] = (g.uses[family]![k] ?? 0) + 1);
+    for (const k of kinds) {
+      const used = entry(g.uses, family, (): Record<string, number> => ({}));
+      used[k] = entry(used, k, () => 0) + 1;
+    }
     for (const o of r.outcomes ?? []) {
       const reward = Math.max(0, Math.min(1, o.reward));
       for (const c of contexts(o.step, family, kinds)) {
-        const arm = ((g.models[c] ??= {})[o.model] ??= { ok: 0, bad: 0, at: now });
+        const arm = entry(entry(g.models, c, (): Record<string, Arm> => ({})), o.model, () => ({ ok: 0, bad: 0, at: now }));
         arm.ok += reward;
         arm.bad += 1 - reward;
         arm.at = now;
@@ -148,22 +183,15 @@ export function recordInGraph(root: string, r: GraphRecord): Promise<void> {
     }
     // Keep the graph bounded: the most seen pitfalls, most recent first among equals.
     g.pitfalls = g.pitfalls.sort((a, b) => b.seen - a.seen || b.at.localeCompare(a.at)).slice(0, 500);
-    await writeGraph(root, g);
   });
-  queue = next.catch(() => {});
-  return next;
 }
 
 /** Remembers where lessons apply, so a lesson from one board reaches others of the same family using the same peripherals. */
 export async function tagLessons(root: string, ids: string[], family: string, kinds: string[]) {
   if (!ids.length) return;
-  const next = queue.then(async () => {
-    const g = await readGraph(root);
+  return change(root, (g) => {
     for (const id of ids) g.lessonTags[id] = { family, kinds };
-    await writeGraph(root, g);
   });
-  queue = next.catch(() => {});
-  return next;
 }
 
 /** A sample from Beta(a, b), from two Gamma samples (Marsaglia-Tsang). */
@@ -219,7 +247,7 @@ export function rankModels(g: Graph, step: string, family: string, kinds: string
     let ok = 0;
     let bad = 0;
     for (const [c, w] of weights) {
-      const arm = g.models[c]?.[model];
+      const arm = g.models[c] && Object.hasOwn(g.models[c], model) ? g.models[c][model] : undefined;
       if (arm) {
         const f = w * fade(arm.at, now);
         ok += f * arm.ok;

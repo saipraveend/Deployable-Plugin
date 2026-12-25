@@ -73,16 +73,10 @@ int main(void)
   check(`${name}: Renode traces the chip's registers`, /The image wrote registers of: .*GPIO/.test(page.text), page.text);
 });
 
-// Zephyr cannot build in a path with a space: the person is told so, before any code is written.
-const spaced = () => session("a spaced folder", async (call) => {
-  const r = await call("plan", { folder: "blinky", request: "Blink the LED.", stated: ['S1 | "Blink the LED" | -'], requirements: [{ title: "LED blinks", statement: "The LED blinks.", from: "S1", method: "simulate" }] });
-  check("a path with a space is named as the problem", r.ok && /path has a space/.test(r.text), r.text);
-});
-
 const bareMetal = () => session("bare metal", async (call, cwd, client) => {
   const skill = readFileSync(path.join(plugin, "skills/firmware/SKILL.md"), "utf8");
   const tools = (await client.listTools()).tools.map((t) => t.name);
-  const lost = ["plan", "verify", "starter", "build", "simulate", "trace", "flash", "recording", "serial_capture", "requirement_link", "requirement_witness", "device_facts", "device_registers", "device_settings_check"].filter((t) => !tools.includes(t) || !skill.includes(`\`${t}\``));
+  const lost = ["plan", "verify", "starter", "build", "simulate", "trace", "flash", "recording", "serial_capture", "requirement_link", "requirement_witness", "device_facts", "device_registers", "device_settings_check"].filter((t) => !tools.includes(t) || !new RegExp(`\\b${t}\\b`).test(skill));
   check("the skill and the server name the same tools", lost.length === 0, lost.join(", "));
   await call("starter", { board: "stm32f405-baremetal" });
   mkdirSync(path.join(cwd, "src"));
@@ -92,14 +86,14 @@ const bareMetal = () => session("bare metal", async (call, cwd, client) => {
   // 500 ms apart for 3 s: 6 lines, or 7 where the last falls on the end.
   for (const [engine, args] of [["renode", { machine: "platforms/cpus/stm32f4.repl", uart: "sysbus.usart1" }], ["qemu", { machine: "olimex-stm32-h405" }]]) {
     const r = await call("simulate", { engine, seconds: 3, ...args });
-    const n = (r.text.match(/^count \d+$/gm) ?? []).length;
+    const n = (r.text.match(/^(?:  \| )?count \d+$/gm) ?? []).length;
     check(`bare metal: ${engine} runs it in time`, r.ok && n >= 5 && n <= 7, `${n} lines\n${r.text}`);
   }
 });
 
-await Promise.all([bareMetal(), spaced(), blink("correct-blink", 250, { board: "nucleo_g431rb", part: "STM32G431RB" })]);
+await Promise.all([bareMetal(), blink("correct-blink", 250, { board: "nucleo_g431rb", part: "STM32G431RB" })]);
 // After the first, so that two sessions never install Zephyr at once.
-await blink("faulty-blink", 500);
+await Promise.all([blink("faulty-blink", 500), blink("a folder with spaces", 250)]);
 const failed = results.filter((ok) => !ok).length;
 console.log(`\n${results.length - failed} of ${results.length} passed`);
 if (failed) console.log(`Projects kept in ${root}`); else rmSync(root, { recursive: true, force: true });

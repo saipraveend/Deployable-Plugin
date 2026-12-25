@@ -1,11 +1,15 @@
-import { lstat, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { lstatSync, realpathSync } from "node:fs";
+import { lstat, mkdir, readdir, realpath, rm, stat } from "node:fs/promises";
 import path from "node:path";
+import { LinkRefused, readRegular, realInside, within, writeWhole } from "./safefs.js";
 
 const MANIFEST = ".deployable-manifest.json";
 const MAX_FILES = 2000;
 const MAX_TOTAL_BYTES = 50 * 1024 * 1024;
 const ARTIFACT_EXT = new Set([".elf", ".bin", ".hex", ".uf2", ".axf", ".s19"]);
 const SKIP_DIRS = new Set(["node_modules", ".git", ".deployable", "CMakeFiles", "deps", "incremental", ".fingerprint"]);
+/** Zephyr's intermediate images (zephyr_pre0.elf, zephyr_pre1.elf): steps of the link, never what goes on a board. */
+const INTERMEDIATE = /^zephyr_pre\d+\.elf$/;
 
 export class WorkspaceStore {
   /**
@@ -37,14 +41,19 @@ export class WorkspaceStore {
     let names: string[] = [];
     try { names = await readdir(this.root); } catch { return freed; }
     for (const name of names) {
-      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name) || this.chains.has(name)) continue;
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) continue;
       const dir = path.join(this.root, name);
+      // A project something is working in is left alone, whether its lock is held by its name or by its folder.
+      if (this.chains.has(name) || this.chains.has(dir) || this.chains.has(await realpath(dir).catch(() => dir))) continue;
+      // Only a real folder of the workspace is swept: through a link, the build folders removed would be someone else's.
+      if (!(await lstat(dir).catch(() => undefined))?.isDirectory()) continue;
       let last = 0;
-      try { last = (await stat(path.join(dir, MANIFEST))).mtimeMs; } catch { continue; }
+      try { last = (await lstat(path.join(dir, MANIFEST))).mtimeMs; } catch { continue; }
       if (now - last < idleDays * 24 * 3600_000) continue;
       let removed = false;
       for (const sub of ["build", ".pio", "target", "twister-out"]) {
-        try { await stat(path.join(dir, sub)); await rm(path.join(dir, sub), { recursive: true, force: true }); removed = true; } catch { /* not there */ }
+        // A link at one of these names is removed itself; what it leads to is left alone.
+        try { await lstat(path.join(dir, sub)); await rm(path.join(dir, sub), { recursive: true, force: true }); removed = true; } catch { /* not there */ }
       }
       if (removed) freed.push(name);
     }
@@ -60,7 +69,17 @@ export class WorkspaceStore {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(project)) {
       throw new Error("Invalid project name: use letters, digits, '-' and '_' only.");
     }
-    return path.join(this.root, project);
+    const dir = path.join(this.root, project);
+    // A project is a folder of the workspace. A link at its name that leads out of the workspace (code a build ran
+    // can leave one) is refused: every build, clean and sync of the project would otherwise happen where it points.
+    let link = false;
+    try { link = lstatSync(dir).isSymbolicLink(); } catch { /* not made yet */ }
+    if (link) {
+      let inside = false;
+      try { inside = within(realpathSync(this.root), realpathSync(dir)); } catch { /* a link to nothing */ }
+      if (!inside) throw new Error(`The project "${project}" is a link that leads out of the bench's workspace, so it is not used. Remove the link.`);
+    }
+    return dir;
   }
 
   private resolveInside(dir: string, rel: string): string {
@@ -82,28 +101,30 @@ export class WorkspaceStore {
     const targets = files.map((f) => ({ rel: path.normalize(f.path).split(path.sep).join("/"), full: this.resolveInside(dir, f.path), content: f.content }));
     await mkdir(dir, { recursive: true });
 
+    // A build runs code a model wrote, and such code can leave a symbolic link in the project that points
+    // elsewhere. Nothing is read, written or made through one: a file is written beside its name and moved into
+    // place (which replaces a link left there), and a folder that resolves outside the project is refused before
+    // anything is made in it.
+    const realDir = await realpath(dir);
     let previous: string[] = [];
     try {
-      previous = JSON.parse(await readFile(path.join(dir, MANIFEST), "utf8")).files ?? [];
+      const listed = (JSON.parse((await readRegular(path.join(realDir, MANIFEST), 8 * 1024 * 1024)) ?? "") as { files?: unknown } | null)?.files;
+      if (Array.isArray(listed)) previous = listed.filter((f): f is string => typeof f === "string");
     } catch { /* first sync */ }
 
-    // A build runs code a model wrote, and such code can leave a symbolic link in the project that points
-    // elsewhere. Nothing is written through one: a link in the way is removed, and a folder that resolves outside
-    // the project is refused.
-    const realDir = await realpath(dir);
     let written = 0;
     for (const t of targets) {
-      await mkdir(path.dirname(t.full), { recursive: true });
-      const parent = await realpath(path.dirname(t.full));
-      if (parent !== realDir && !parent.startsWith(realDir + path.sep)) throw new Error(`Path leaves the project through a link: ${t.rel}`);
-      const link = await lstat(t.full).catch(() => undefined);
-      if (link?.isSymbolicLink()) await rm(t.full, { force: true });
-      let current: string | undefined;
-      try { current = await readFile(t.full, "utf8"); } catch { /* new file */ }
-      // Unchanged files keep their mtime so incremental builds stay incremental.
-      if (current === t.content) continue;
-      await mkdir(path.dirname(t.full), { recursive: true });
-      await writeFile(t.full, t.content);
+      let parent: string;
+      try {
+        parent = await realInside(realDir, path.dirname(t.full), { make: true });
+      } catch (err) {
+        if (err instanceof LinkRefused) throw new Error(`Path leaves the project through a link: ${t.rel}`);
+        throw err;
+      }
+      const full = path.join(parent, path.basename(t.full));
+      // Unchanged files keep their mtime so incremental builds stay incremental. A link at the name is not read: it is replaced.
+      if ((await readRegular(full)) === t.content) continue;
+      await writeWhole(full, t.content);
       written++;
     }
 
@@ -113,12 +134,17 @@ export class WorkspaceStore {
       for (const rel of previous) {
         if (keep.has(rel)) continue;
         try {
-          await rm(this.resolveInside(dir, rel), { force: true });
+          // Removed only where it really is inside the project: a folder replaced by a link that leads out (a build
+          // ran code a model wrote) must not take the person's own files with it.
+          const full = this.resolveInside(dir, rel);
+          const parent = await realpath(path.dirname(full)).catch(() => undefined);
+          if (!parent || !within(realDir, parent)) continue;
+          await rm(path.join(parent, path.basename(full)), { force: true });
           removed++;
         } catch { /* stale manifest entry */ }
       }
     }
-    await writeFile(path.join(dir, MANIFEST), JSON.stringify({ files: targets.map((t) => t.rel) }, null, 2));
+    await writeWhole(path.join(realDir, MANIFEST), JSON.stringify({ files: targets.map((t) => t.rel) }, null, 2));
     return { dir, written, removed, total: targets.length };
   }
 
@@ -136,12 +162,16 @@ export class WorkspaceStore {
   }
 }
 
-/** A file inside a project folder, with every link resolved: undefined when it is not there or resolves outside. */
+/**
+ * A file inside a project folder, with every link resolved: undefined when it is not there, or when where it really
+ * is lies outside the folder (a link in the project, or ".." in the name, leads out). The folder itself is taken as
+ * given: whoever opens a project checks that it is inside the directory the person started in.
+ */
 export async function insideProject(dir: string, rel: string): Promise<string | undefined> {
   try {
     const root = await realpath(dir);
-    const full = await realpath(path.resolve(dir, rel));
-    return full.startsWith(root + path.sep) ? full : undefined;
+    const full = await realpath(path.resolve(root, rel));
+    return full !== root && within(root, full) ? full : undefined;
   } catch {
     return undefined;
   }
@@ -158,8 +188,11 @@ export async function artifactsIn(dir: string): Promise<{ path: string; bytes: n
       const full = path.join(d, e.name);
       if (e.isDirectory()) {
         if (!SKIP_DIRS.has(e.name)) await walk(full, depth + 1);
-      } else if (ARTIFACT_EXT.has(path.extname(e.name).toLowerCase())) {
-        const s = await stat(full);
+      } else if (ARTIFACT_EXT.has(path.extname(e.name).toLowerCase()) && !INTERMEDIATE.test(e.name)) {
+        // A link counts only where it leads to a file inside the project: one that leads out, or to nothing, is no output of this build.
+        if (e.isSymbolicLink() && !(await insideProject(dir, path.relative(dir, full)))) continue;
+        const s = await stat(full).catch(() => undefined);
+        if (!s?.isFile()) continue;
         found.push({ path: path.relative(dir, full), bytes: s.size, mtime: s.mtimeMs });
       }
     }
