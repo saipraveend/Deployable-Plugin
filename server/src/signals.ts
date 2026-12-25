@@ -17,8 +17,9 @@ import { lstat, mkdir, mkdtemp, readlink, rm, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { boundedTest } from "./bounded.js";
-import { boardFilesChanged, ensureZephyr, explainBuildFailure, foreignWestNote } from "./build.js";
+import { boardFilesChanged, ensureLibraries, ensureZephyr, explainBuildFailure, foreignWestNote } from "./build.js";
 import { DATA_MARK, DATA_NOTE, cleanOutput, endOf, shownData } from "./clean.js";
+import { librariesLacking } from "./drivers.js";
 import { run, tail, toolEnv } from "./exec.js";
 import { NOT_SUPPORTED, PRETEND_SENSORS, hostLimits, notSupportedText, simBuildLimit, simBuildLimitText, zephyrInstallLimit } from "./support.js";
 import { LinkRefused, canvasPath, canvasPathForRead, readRegular, writeWhole } from "./safefs.js";
@@ -1876,9 +1877,15 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
   // fresh build; otherwise the run would be of the program as built before that file.
   // West is started in the Zephyr tree, with every path given in full: started in the project, it would take its
   // commands from any west workspace found in or above the project folder.
-  const configure = (pins: boolean) => run("west", ["build", "-p", boardFilesChanged(src, SIM_BOARD, path.join(src, SIM_BUILD)) ? "always" : "auto", "-b", SIM_BOARD, "-d", path.join(src, SIM_BUILD), src, "--", `-DZEPHYR_EXTRA_MODULES=${probeDir}`, `-DEXTRA_CONF_FILE=${path.join(probeDir, "sim.conf")}${pins ? `;${path.join(probeDir, "sim-parts.conf")}` : ""}`, `-DEXTRA_DTC_OVERLAY_FILE=${pins ? path.join(probeDir, "sim.overlay") : ""}`], { cwd: process.env.ZEPHYR_BASE ?? probeDir, timeoutMs: 10 * 60_000, signal: p.signal, env, onOutput: p.onOutput });
+  const configure = (pins: boolean, afresh = false) => run("west", ["build", "-p", afresh || boardFilesChanged(src, SIM_BOARD, path.join(src, SIM_BUILD)) ? "always" : "auto", "-b", SIM_BOARD, "-d", path.join(src, SIM_BUILD), src, "--", `-DZEPHYR_EXTRA_MODULES=${probeDir}`, `-DEXTRA_CONF_FILE=${path.join(probeDir, "sim.conf")}${pins ? `;${path.join(probeDir, "sim-parts.conf")}` : ""}`, `-DEXTRA_DTC_OVERLAY_FILE=${pins ? path.join(probeDir, "sim.overlay") : ""}`], { cwd: process.env.ZEPHYR_BASE ?? probeDir, timeoutMs: 10 * 60_000, signal: p.signal, env, onOutput: p.onOutput });
   const build = async () => {
-    const b = await configure(withPins);
+    let b = await configure(withPins);
+    if (b.exitCode !== 0 && process.env.ZEPHYR_BASE && !p.signal?.aborted) {
+      // A library the code uses that is not on this computer yet (LVGL, a file system) is fetched, and the build made again.
+      const got = await ensureLibraries(librariesLacking(process.env.ZEPHYR_BASE, b.output, path.join(src, SIM_BUILD)), p.onOutput, p.signal);
+      if (got.problem) notes.push(got.problem);
+      if (got.fetched.length) { notes.push(`The code uses ${got.fetched.join(", ")}, which was fetched for it (once for this computer).`); b = await configure(withPins, true); }
+    }
     if (b.exitCode === 0 || !withPins || !DTS_FAILED.test(b.output)) return b;
     const again = await configure(false);
     if (again.exitCode !== 0) return b;

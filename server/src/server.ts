@@ -5,7 +5,7 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, explainBuildFailure, findZephyr, renodeOnPath, toolchainProblem, which, zephyrBoard, zephyrBoardNames, zephyrVersion } from "./build.js";
+import { BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, explainBuildFailure, findZephyr, prepareZephyr, renodeOnPath, toolchainProblem, which, zephyrBoard, zephyrBoardNames, zephyrRoot, zephyrVersion } from "./build.js";
 import { Devices, type DeviceFacts } from "./device.js";
 import { findExamples, recordExamples, scoreExamples } from "./examples.js";
 import { STEP_NAME, addRequirement, canvasState, clearChecked, fingerprint, linkEvidence, readChecked, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeCanvasFile, removeRequirement, replaceRequirements, sameRequest, writeCanvasText, writeChecked, writeReport, writeRequest, type Link } from "./canvas.js";
@@ -25,6 +25,8 @@ import { advise, recordInGraph, tagLessons } from "./graph.js";
 import { QUERY_CHARS, shortQuery, type Knowledge } from "./knowledge.js";
 import { boundedTrace, canonicalField, leanStimulated, settingsText, warmEmulator } from "./trace.js";
 import { paidModels, relayChat, stepModels } from "./llm.js";
+import { boardsWithChip, catalogue, settleBoard } from "./boards.js";
+import { driverText } from "./drivers.js";
 import { SESSION_PREFIX, sessionOk, sessionExpired } from "./session.js";
 import { createShare, readShare } from "./share.js";
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
@@ -33,7 +35,7 @@ import { LinkRefused, canvasPathForRead, privateDir, readRegular, realInside, wi
 import { boundedTest } from "./bounded.js";
 import { DATA_MARK, DATA_NOTE, cleanOutput, endOf, plainLine, unmarked } from "./clean.js";
 import { buildClause, carryOnLines, codeOf, frameworkNamed, frameworkOf, frameworkOfFolder, wantsZephyr, written } from "./framework.js";
-import { NOT_SUPPORTED, PRETEND_SENSOR_NAMES, RUN_TOOLS, contextAsks, hostLimits, missingToolsLimit, nearBoards, noCompiler, noResultFor, notSupportedText, reachOf, requirementReach, unknownBoard, unmodelledInputs, unmodelledInputsText, unmodelledNames, unseenSettings, unseenSettingsText, zephyrInstallLimit, zephyrTreeLimit } from "./support.js";
+import { NOT_SUPPORTED, PRETEND_SENSOR_NAMES, boardToName, contextAsks, hostLimits, installWith, missingToolsLimit, nearBoards, noCompiler, noResultFor, notSupportedText, reachOf, requirementReach, runToolsMissing, unknownBoard, unmodelledInputs, unmodelledInputsText, unmodelledNames, unseenSettings, unseenSettingsText, zephyrInstallLimit, zephyrTreeLimit } from "./support.js";
 import { qemuMachines } from "./simulate.js";
 import { WorkspaceStore } from "./workspace.js";
 
@@ -309,7 +311,7 @@ function reopenProject(opts: BridgeOptions, store: WorkspaceStore): void {
   opts.defaultProject = name;
 }
 
-const LEAN_ORDER = ["plan", "verify", "result_page", "requirement_witness", "recording", "requirement_link", "device_facts", "device_registers", "device_settings_check", "device_errata", "knowledge_search", "trace", "starter", "build", "simulate", "flash", "serial_capture"];
+const LEAN_ORDER = ["plan", "verify", "result_page", "requirement_witness", "recording", "requirement_link", "part_driver", "device_facts", "device_registers", "device_settings_check", "device_errata", "knowledge_search", "trace", "starter", "build", "simulate", "flash", "serial_capture"];
 const LEAN_TOOLS = new Set(LEAN_ORDER);
 /** Offered in lean mode only where the bench has a chip maker's knowledge source: without one they could only say so. */
 const KNOWLEDGE_TOOLS = new Set(["device_errata", "knowledge_search"]);
@@ -1080,6 +1082,25 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     }),
   );
   server.registerTool(
+    "part_driver",
+    {
+      description: "Zephyr's driver for a part wired to a board or already on it (a sensor, a display, an LED strip, a radio, a clock, a memory, a motor driver), by its part number or everyday name: the overlay for the board with the bus and the pins to wire it to, the settings, what it measures, a sample. Says when Zephyr has none and what comes near. With only a board: the parts on that board. Use it instead of recalling a compatible, a property or an address.",
+      inputSchema: {
+        part: z.string().max(60).optional().describe("The part, e.g. BME280, SSD1306, DHT22, \"SD card\". Omit it to list the parts on the board"),
+        board: z.string().max(80).optional().describe("The board, as the person names it or by Zephyr's name: the overlay is then written for its bus and pins"),
+      },
+      annotations: FETCHES,
+    },
+    ({ part, board }, extra) => guard(async () => {
+      if (!part?.trim() && !board?.trim()) return text("Name a part (BME280), a board, or both.", true);
+      // It is read from the installed Zephyr: the first time, that is still being fetched, and is waited for.
+      const problem = findZephyr() ? undefined : await ensureZephyr(process.platform === "linux" ? undefined : settleBoard(board ?? "rpi_pico").board, progressOf(extra as Extra), extra.signal, 100_000);
+      const base = findZephyr();
+      if (!base) return text(`Drivers are looked up in Zephyr itself, which is not on this computer yet. ${problem ?? ""}`.trim(), true);
+      return text(driverText(base, plainLine(part ?? "", 60), board?.trim() ? plainLine(board, 80) : undefined));
+    }),
+  );
+  server.registerTool(
     "device_errata",
     {
       description: "The known hardware problems (errata) of a microcontroller in the peripherals named, from the chip maker's own errata tool where this bench has one for the chip. Returns JSON: status, and errata, each with the peripheral, a title, the shortened text with its workaround, and the source. An empty list has a reason when the bench has no errata source for the chip or the maker's tool does not know the part. Results are cached on the bench.",
@@ -1635,12 +1656,15 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const words = [request, ...(answers ?? []).map((a) => a.answer)];
         const inFolder = frameworkOf(words) || wantsZephyr(words) ? undefined : await frameworkOfFolder(dir).catch(() => undefined);
         const other = frameworkOf(words) ?? (inFolder?.framework?.weak ? undefined : inFolder?.framework) ?? (inFolder?.starter ? { ...frameworkNamed("baremetal")!, words: `Deployable's bare-metal starter ${inFolder.starter}`, fromFiles: true } : undefined);
-        // A board of another framework is named as its own tools name it; only the form is held to.
-        const boardName = board ? safeArg("board", other ? board.trim().replace(/\s+/g, "_") : board)! : undefined;
-        // A Zephyr board the installed Zephyr has no definition for cannot be built for: its name is kept for the
-        // page only, and no build is ever started for it. (Before Zephyr is installed nothing is known of its boards.)
-        const tree = !other && boardName ? findZephyr() : undefined;
-        const lacksBoard = Boolean(tree && boardName && !zephyrBoard(tree, boardName));
+        // A Zephyr board is settled into the one name a build takes: a person says "ESP32 DevKitC", and Zephyr wants
+        // esp32_devkitc/esp32/procpu. A board of another framework is named as its own tools name it.
+        const settled = board && !other ? settleBoard(board, undefined, nearBoards) : undefined;
+        const spelled = (name: string) => name.trim().replace(/[^A-Za-z0-9_./:@+-]+/g, "_").replace(/^[^A-Za-z0-9_]+/, "") || "unnamed";
+        const boardName = board ? safeArg("board", settled ? settled.board ?? spelled(board) : board.trim().replace(/\s+/g, "_"))! : undefined;
+        // A Zephyr board Zephyr has no definition for cannot be built for: its name is kept for the page only, and no
+        // build is ever started for it. (Its boards are known before it is installed: their list ships with Deployable.)
+        const boards = settled ? catalogue() : undefined;
+        const lacksBoard = Boolean(settled && boards?.boards.size && !settled.board);
         await writeTarget(dir, lacksBoard ? { unsupportedBoard: boardName!, framework: "zephyr" } : { ...(boardName ? { board: boardName } : {}), ...(part ? { part } : {}), framework: other?.id ?? "zephyr" }, opts.workspaceDir);
         const target = await readTarget(dir);
         const emulated = Boolean(!other && target.board && isEmulatedBoard(target.board));
@@ -1648,12 +1672,10 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // What is known about the board before any code is written: what its own file declares, and what worked on it before.
         let about = "";
         if (target.board && !other) {
-          if (findZephyr()) {
-            const declared = boardAbout(process.env.ZEPHYR_BASE!, target.board);
+          const declared = boardAbout(findZephyr(), target.board);
+          if (declared) {
             // An emulated board has no parts for a person to see or wire: what its file lacks is no call for an overlay or a pin.
             about += `\n\n${emulated && /: its own file declares/.test(declared) ? `BOARD ${target.board}: an emulated board (a program on this computer, run by QEMU). It has no LEDs or buttons for a person to see or wire. verify builds the code for it, as a check that it compiles for that chip; what the request asks of pins is decided on the simulated board only. Write an overlay for it only if its build needs one, and do not ask the person to choose a pin or to load a file.` : declared}`;
-            const compiler = toolchainProblem(target.board);
-            if (compiler) about += `\n\nCOMPILER: ${compiler}`;
           }
           const lessons = await lessonsFor(opts.workspaceDir, lessonScope(target.board), 3).catch(() => []);
           // Which lessons were shown, so a board build that fails the same way again counts against them.
@@ -1684,21 +1706,28 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const movedLine = movedWhy.size ? `\n\n${[...movedWhy].map(([i, why]) => `${NOT_SUPPORTED}: checking ${list[i]!.id} (${list[i]!.title}): it ${why}. It is recorded as not checked by Deployable (method unsupported, by rule).`).join("\n")}\nCARRY ON: write its code all the same. If a pin, a PWM output or a printed line the run does see decides it, say that signal in the requirement and give it simulate again; if the person will check it at their board, give it manual. Otherwise record no result for it, and tell the person Deployable did not check it.` : "";
         const apartLine = apartList.length ? `\nNot checked by Deployable: ${apartList.map((r) => `${r.id} (${r.why ?? "no reason given"})`).join(", ")}. Write the code for ${apartList.length === 1 ? "it" : "them"} all the same; where it reaches a part by a devicetree name, keep it inside #if DT_HAS_ALIAS(name) … #endif (#if DT_HAS_CHOSEN(name) for a chosen node) so the rest still builds for the pretend board. Give verify no check for ${apartList.length === 1 ? "it" : "them"}.` : "";
         // The page exists from the first step, so the person can follow the work in it.
+        // What a first run would wait for is fetched from now on, while the list is agreed and the code written.
+        const setup = other ? [] : prepareZephyr(target.board);
+        const settingUp = setup.length ? `\n\nSETTING UP, once: ${setup.length > 1 ? `${setup.slice(0, -1).join(", ")} and ${setup.at(-1)}` : setup[0]} ${setup.length > 1 ? "are" : "is"} not on this computer yet and ${setup.length > 1 ? "are" : "is"} being downloaded now, in the background, into ${path.dirname(zephyrRoot())}. Tell the person so in a few words and go on: verify waits for it.` : "";
+        const compilerLine = target.board && !other && !setup.length && findZephyr() ? toolchainProblem(target.board) : undefined;
+        if (compilerLine) about += `\n\nCOMPILER: ${compilerLine}`;
         const shown = c.ok ? `\n\nNEXT:\n1. Show the workbench page to the person now (below): it lists these requirements with the words each comes from.\n2. Ask them whether this is what they want, and wait for their answer. If they change anything, call plan again.\n3. ${other ? `Once they agree, write the code ${written(other)} and carry on as the NOT SUPPORTED block above says (verify does not run ${codeOf(other)}).` : "Once they agree, write the code and call verify."}\n\n${await resultPage(resolve(undefined), undefined)}${other ? "" : `\n\nFor the code (Zephyr): CMakeLists.txt, prj.conf, src/main.c in this folder. Pins by the board's names only: DT_ALIAS(led0) to led3, DT_ALIAS(sw0), sw1; analogue inputs ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0) and 1 (ain0, ain1, 0 to 3300 mV); PWM outputs PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0)) to pwm_led3. A sensor: Zephyr's sensor API on DEVICE_DT_GET(DT_ALIAS(ambient_temp0)) (also ${PRETEND_SENSOR_NAMES.replace("ambient_temp0, ", "")}), polled with sensor_sample_fetch and sensor_channel_get; the run gives its readings as inputs (name, value, atMs, rampMs). Typed commands: read the console, DEVICE_DT_GET(DT_CHOSEN(zephyr_console)), by uart_poll_in or the interrupt-driven calls, taking CR or LF as the end of a line; the run types lines as inputs (name "console", text, atMs). Print with printk. Keep time with absolute deadlines (K_TIMEOUT_ABS_MS) or a periodic timer. Then call verify with one or more checks for every requirement.${about}`}` : "";
         const boardLine = other
           ? `\nFramework: ${other.name}.${target.board ? ` Board: ${board ? plainLine(board, 60) : target.board}${target.part ? ` (${target.part})` : ""}.` : " No board named."}`
-          : lacksBoard ? `\nBoard: ${boardName} is not a board Zephyr has (above): verify runs the code with pretend pins only and builds no image for it.`
-          : target.board ? `\nBoard: ${target.board}${target.part ? ` (${target.part})` : ""}${emulated ? ", an emulated board (a program on this computer): verify also builds for it, and there is no board to copy firmware to." : "; verify also builds for it."}` : "\nNo board named: verify runs the code with pretend pins only.";
+          : lacksBoard ? `\nBoard: ${boardName} is not the name of one board Zephyr has (above): verify runs the code with pretend pins only and builds no image for it.`
+          : target.board ? `\nBoard: ${target.board}${target.part ? ` (${target.part})` : ""}${settled?.note ? ` (${settled.note})` : ""}${emulated ? ", an emulated board (a program on this computer): verify also builds for it, and there is no board to copy firmware to." : "; verify also builds for it."}` : "\nNo board named: verify runs the code with pretend pins only.";
         // What Deployable does not do for this request is said once, first, with what it still does.
         // The board, where Zephyr has none of that name, and what this computer cannot do: each said once, in the same form.
         const blocks: string[] = other ? [carryOnLines(other)] : [];
-        if (lacksBoard && tree) blocks.push(notSupportedText(unknownBoard(boardName!, zephyrVersion(tree), nearBoards(boardName!, zephyrBoardNames(tree)))));
+        if (lacksBoard) blocks.push(notSupportedText(settled!.problem ? boardToName(plainLine(board!, 60), settled!.problem) : unknownBoard(plainLine(board!, 60), boards!.version, settled!.near, part ? boardsWithChip(part) : [])));
         if (!other) for (const l of hostLimits(process.platform, process.arch)) if (l.what !== "the register trace" || part) blocks.push(notSupportedText(l));
         // On Linux, the programs a simulated run is built with: one that is missing is said now, before code is
         // written, not found out from a failed build. (Zephyr's own folder is put on the PATH first: its tools count.)
         if (!other && process.platform === "linux") {
-          findZephyr();
-          const lacking = missingToolsLimit(RUN_TOOLS.filter((t) => !which(t)));
+          const own = !findZephyr() || path.resolve(process.env.ZEPHYR_BASE!) === path.join(zephyrRoot(), "ws", "zephyr");
+          const has = (t: string) => Boolean(which(t));
+          const missing = runToolsMissing(own, has);
+          const lacking = missingToolsLimit(missing, installWith(missing, has));
           if (lacking) blocks.push(notSupportedText(lacking));
         }
         const notSupported = blocks.length ? `${blocks.join("\n\n")}\n\n` : "";
@@ -1728,7 +1757,11 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const name = resolve(project);
         const dir = await dirOf(name);
         const target = await readTarget(dir);
-        const askedBoard = boardArg ? safeArg("board", boardArg) : target.board;
+        // Settled as the plan settles it, so that a name given here and the plan's own mean the same board.
+        const wanted = boardArg ?? target.board;
+        const settled = wanted ? settleBoard(wanted, undefined, nearBoards) : undefined;
+        const askedBoard = settled?.board ? safeArg("board", settled.board) : undefined;
+        const planBoard = target.board ? settleBoard(target.board).board ?? target.board : undefined;
         if (!(await insideProject(dir, "CMakeLists.txt")) || !(await insideProject(dir, "prj.conf"))) {
           // Not a Zephyr project. What the folder holds, or the framework the plan found in the person's words, says
           // whether that is a slip (no code yet) or a project verify does not run: then the way on is said, not "write Zephyr files".
@@ -1763,9 +1796,9 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const treeVersion = tree ? zephyrVersion(tree) : undefined;
         const oldTree = tree && (treeVersion || !existsSync(path.join(tree, "Kconfig.zephyr"))) ? zephyrTreeLimit(treeVersion, tree) : undefined;
         if (oldTree) return text(notSupportedText(oldTree));
-        const lacking = askedBoard && tree && !zephyrBoard(tree, askedBoard) ? askedBoard : !boardArg ? target.unsupportedBoard : undefined;
+        const lacking = wanted && !askedBoard ? plainLine(wanted, 60) : askedBoard && tree && !zephyrBoard(tree, askedBoard) ? askedBoard : !boardArg ? target.unsupportedBoard : undefined;
         const board = lacking ? undefined : askedBoard;
-        const noBoardBuild = lacking ? `\n\nBUILD for ${lacking}: none.\n${tree ? notSupportedText(unknownBoard(lacking, zephyrVersion(tree), nearBoards(lacking, zephyrBoardNames(tree)))) : `${NOT_SUPPORTED}: building for "${lacking}" (Zephyr has no board of that name).`}` : "";
+        const noBoardBuild = lacking ? `\n\nBUILD for ${lacking}: none.\n${wanted && settled?.problem ? notSupportedText(boardToName(lacking, settled.problem)) : tree ? notSupportedText(unknownBoard(lacking, zephyrVersion(tree), settled?.near.length ? settled.near : nearBoards(lacking, zephyrBoardNames(tree)), target.part ? boardsWithChip(target.part) : [])) : `${NOT_SUPPORTED}: building for "${lacking}" (Zephyr has no board of that name).`}` : "";
         const sources = await fingerprint(dir);
         // The simulated run and the build for the board use separate build folders, so they run side by side.
         // A caller may give one tool call a minute (a cloud session does), and the first build for a board can take
@@ -1775,7 +1808,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const inBudget = <T,>(job: Promise<T>) => Promise.race([job, new Promise<"late">((r) => setTimeout(() => r("late"), Math.max(1000, 45_000 - (Date.now() - started))).unref())]);
         // An image built for the plan's board, with its chip named, is traced once every check passes (below). The
         // emulator the trace runs in takes seconds to start: it is started now, beside the build, where it is installed.
-        if (board && board === target.board && target.part && renodeOnPath()) warmEmulator();
+        if (board && board === planBoard && target.part && renodeOnPath()) warmEmulator();
         const boardPart = async (): Promise<{ built?: ActionResult; late?: string }> => {
           if (!board) return {};
           let entry = building.get(dir);
@@ -1847,7 +1880,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // writes to the chip's registers. Only for the board whose chip the plan named. A trace takes ten seconds or more
         // and a caller may give a tool less than that, so it runs on after this reply; result_page waits for it.
         let traced = "";
-        if (board && board === target.board && built?.ok && target.part && allPass) {
+        if (board && board === planBoard && built?.ok && target.part && allPass) {
           const elf = await insideProject(dir, "build/zephyr/zephyr.elf");
           const image = elf ? await imageOf(elf).catch(() => "") : "";
           if (elf && image) {

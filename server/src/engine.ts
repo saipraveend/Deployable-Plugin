@@ -4,7 +4,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { frameworkNamed, frameworkOfFolder } from "./framework.js";
 import { BOARD_PACKS } from "./packs.js";
 import { analyze, pickAnalyzer, type Analyzer } from "./analyze.js";
-import { arduinoBoard, arduinoMissing, coreListed, saysCoreMissing, which, boardFilesChanged, detectBuildSystem, detectToolchains, ensureToolchain, ensureZephyr, explainBuildFailure, foreignWestNote, hostTestProblem, installsFinished, planBuild, planFlash, ensureRenode, runSteps, safeArg, type BuildAction, type BuildSystem } from "./build.js";
+import { settleBoard } from "./boards.js";
+import { librariesLacking } from "./drivers.js";
+import { arduinoBoard, arduinoMissing, coreListed, saysCoreMissing, which, boardFilesChanged, detectBuildSystem, detectToolchains, ensureLibraries, ensureToolchain, ensureZephyr, explainBuildFailure, foreignWestNote, hostTestProblem, installsFinished, planBuild, planFlash, ensureRenode, runSteps, safeArg, type BuildAction, type BuildSystem } from "./build.js";
 import { cleanOutput } from "./clean.js";
 import { run } from "./exec.js";
 import { STEP_NAME, recordEvidence, type Actor, type Evidence, type EvidenceKind, type EvidenceLevel } from "./canvas.js";
@@ -316,7 +318,11 @@ export class Engine {
       const pico = picoSdkLimit(dir, "building");
       if (pico) return { ok: false, report: pico };
     }
-    const board = p.board ?? ((system === "zephyr" || system === "arduino-cli") && action === "build" ? target.board : undefined);
+    const asked = p.board ?? ((system === "zephyr" || system === "arduino-cli") && action === "build" ? target.board : undefined);
+    // A Zephyr board is built by one exact name, which the one given may only stand for (rpi_pico_w, "ESP32 DevKitC").
+    const settled = system === "zephyr" && action === "build" && asked ? settleBoard(asked) : undefined;
+    if (settled?.problem) return { ok: false, report: `Nothing was built: ${settled.problem}. Ask the person which one, and give that name as board.` };
+    const board = settled?.board ?? asked;
     if (system === "arduino-cli" && action === "build") {
       const limit = await this.arduinoLimit(dir, board, "building", ctx);
       if (limit) return { ok: false, report: limit };
@@ -336,7 +342,18 @@ export class Engine {
     // and that is said: it is no result about the code, so it is not recorded.
     const noTest = action === "test" ? hostTestProblem({ system, environment: p.environment }, dir) : undefined;
     if (noTest) return { ok: false, report: noTest };
-    const result = await runSteps(planBuild(action, { system, board, environment: p.environment, ...(pristine ? { pristine } : {}) }, dir), dir, ctx.signal, undefined, ctx.onOutput);
+    let result = await runSteps(planBuild(action, { system, board, environment: p.environment, ...(pristine ? { pristine } : {}) }, dir), dir, ctx.signal, undefined, ctx.onOutput);
+    // A library the code uses that is not on this computer yet (LVGL, a file system, a sensor maker's code) is fetched,
+    // and the build made again: nothing in the code was at fault.
+    let library = "";
+    if (system === "zephyr" && action === "build" && !result.ok && process.env.ZEPHYR_BASE) {
+      const got = await ensureLibraries(librariesLacking(process.env.ZEPHYR_BASE, result.report, path.join(dir, "build")), ctx.onOutput, ctx.signal);
+      if (got.problem) library = `\n\nLIBRARY: ${got.problem}`;
+      if (got.fetched.length) {
+        library = `\n\nLIBRARY: the code uses ${got.fetched.join(", ")}, which was fetched for it (once for this computer).`;
+        result = await runSteps(planBuild(action, { system, board, environment: p.environment, pristine: true }, dir), dir, ctx.signal, undefined, ctx.onOutput);
+      }
+    }
     if (action === "clean") return { ok: result.ok, report: result.brief };
     // arduino-cli itself saying the board's core is not installed: the same limit, found late.
     if (system === "arduino-cli" && !result.ok && saysCoreMissing(result.report)) return { ok: false, report: `${arduinoMissing("core", arduinoBoard(board), "building")}\n\n${result.brief}` };
@@ -349,7 +366,7 @@ export class Engine {
       // plain words, and a west workspace above the project that was deliberately not used.
       const why = result.ok ? "" : explainBuildFailure(result.report, board && !/^native_/.test(board) ? board : undefined);
       const west = foreignWestNote(dir);
-      extra = `${why ? `\n\nWHAT WENT WRONG, in plain words:\n${why}` : ""}${west ? `\n\n${west}` : ""}`;
+      extra = `${settled?.note ? `\n\nBOARD: ${settled.note}.` : ""}${library}${why ? `\n\nWHAT WENT WRONG, in plain words:\n${why}` : ""}${west ? `\n\n${west}` : ""}`;
     }
     if (result.ok && action === "build") {
       const artifacts = await artifactsIn(dir);
