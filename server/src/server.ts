@@ -1073,7 +1073,9 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const part = target.trim().split(/\s+/)[0] ?? "";
         const facts = part.length >= 3 ? await Promise.race([devices.facts(part).catch(() => undefined), new Promise<undefined>((r) => setTimeout(() => r(undefined), 20_000).unref())]) : undefined;
         const chip = facts?.peripherals.length ? { peripherals: facts.peripherals, ...(facts.clockController ? { clockController: facts.clockController } : {}) } : undefined;
-        return text(`${connected}${JSON.stringify(await knowledge.search(target, shortQuery(query), chip ? { chip } : {}))}`);
+        const found = await knowledge.search(target, shortQuery(query), chip ? { chip } : {});
+        const nothing = !found.snippets.length && !found.errors.length ? "NOTHING FOUND for this chip: what the maker's server returned was empty or about other chips, and was left out. Ask again in fewer words, or go on without it; do not take it for a sign that the chip has no known problem.\n" : "";
+        return text(`${connected}${nothing}${JSON.stringify(found)}`);
       }),
     );
   }

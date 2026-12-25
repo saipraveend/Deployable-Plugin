@@ -21,6 +21,8 @@ export interface Maker {
   has: string;
   /** Its servers' addresses, by the name each gets. None where the maker installs its own way. */
   servers?: Record<string, string>;
+  /** How its server lists what was corrected or warned of for one chip, where it does. */
+  updates?: SourceConfig["updates"];
   /** What signing in takes, where it asks for that. */
   signIn?: string;
   /** What the maker says of its use: limits and terms. */
@@ -59,6 +61,7 @@ export const MAKERS: Maker[] = [
   {
     id: "renesas", name: "Renesas", chips: starts("(?:r7[fks]|r5[fk]|r8a|r9a|ra\\d|rx\\d|rz|rl78|da14)"), has: "its product catalogue, documentation and lifecycle data",
     servers: { renesas: "https://api.renesas.com/mcp" },
+    updates: { tool: "search_documents", partArg: "product_id", part: ["(?:^|[^A-Z0-9])(?:R7F)?R?A(\\d[A-Z]\\d)", "RA$1"], extra: { type: "Technical Update", limit: 50 } },
     page: "https://www.renesas.com/en/design-resources/renesas-mcp-server",
   },
   {
@@ -112,7 +115,7 @@ export function makerOf(target: string): Maker | undefined {
 export const canAsk = (m: Maker) => Boolean(m.servers && !m.signIn);
 
 /** The knowledge sources that stand for a maker's servers. */
-export const sourcesOf = (m: Maker): SourceConfig[] => Object.entries(m.servers ?? {}).map(([id, url]) => ({ id, vendor: m.name, appliesTo: m.chips, url }));
+export const sourcesOf = (m: Maker): SourceConfig[] => Object.entries(m.servers ?? {}).map(([id, url]) => ({ id, vendor: m.name, appliesTo: m.chips, url, ...(m.updates ? { updates: m.updates } : {}) }));
 
 /** How the person adds a maker's server to Claude Code. */
 function adding(m: Maker): string {

@@ -25,4 +25,6 @@ Two makers install their own way:
 - **ST**: [STM32Cube for Agentic AI](https://dev.st.com/stm32cube-agentic-ai/stm32cube-agentic-ai-start/agent-install.html), an installer of ST's own.
 - **Texas Instruments** (MSPM0, MSPM33, AM13, AM62L): `/plugin marketplace add TexasInstruments/ti-agentic-skills`, then `/plugin install ti-zephyr-sdk-skills@ti-agentic-skills` ([its repository](https://github.com/TexasInstruments/ti-agentic-skills)).
 
+Tried on 25 December 2026: Renesas's server and Microchip's product and document server answered questions; Microchip's MPLAB documentation server did not answer. Nordic's, Espressif's, NXP's, Silicon Labs' and Zephyr's answered by asking for a sign-in, which was not gone through.
+
 What you ask one of these servers goes to the company that runs it. Do not put into a question what that company should not read.
