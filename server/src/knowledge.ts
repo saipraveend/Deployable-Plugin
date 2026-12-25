@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -58,6 +59,16 @@ export interface SourceConfig {
   search?: { tool: string; queryArg: string; extra?: Record<string, unknown> };
   /** How to open a document a search found, when the search returns only ids. Found by itself when omitted. */
   fetch?: { tool: string; idArg: string };
+  /** A search that lists the corrections and known problems published for one chip: the argument that takes the chip, and how a part number becomes the name it goes by there (a pattern and what to put in its place). */
+  updates?: { tool: string; partArg: string; part: [string, string]; extra?: Record<string, unknown> };
+}
+
+/** The name a chip goes by in a maker's list of updates ("R7FA6M4AF3CFB" and the board "ek_ra6m4" are "RA6M4"); undefined where the words name none of its kind. */
+export function updateName(target: string, rule: [string, string]): string | undefined {
+  try {
+    const re = new RegExp(rule[0], "i"), hit = re.exec(target.toUpperCase())?.[0];
+    return hit?.replace(re, rule[1]);
+  } catch { return undefined; }
 }
 
 export interface Snippet {
@@ -176,7 +187,7 @@ export function findSearchTools(tools: ToolInfo[]) {
     if (!nameWords(t.name).some((w) => /^(search(es|ing)?|query|queries|lookup|look|find|ask)$/.test(w)) || writes(t)) continue;
     const props = t.inputSchema?.properties ?? {};
     const arg = ["query", "q", "question", "text", "search", "prompt", "input"].find((k) => props[k]?.type === "string")
-      ?? Object.keys(props).find((k) => props[k]?.type === "string" && !/(^|_)(id|ids|uuid|uri|url|path|key)$/i.test(k.replace(/([a-z0-9])([A-Z])/g, "$1_$2")));
+      ?? Object.keys(props).find((k) => props[k]?.type === "string" && !/(^|_)(id|ids|uuid|uri|url|path|key|part|parts|number|mpn|sku)$/i.test(k.replace(/([a-z0-9])([A-Z])/g, "$1_$2")));
     // Tools that need more than the question cannot be called blindly.
     const otherRequired = (t.inputSchema?.required ?? []).filter((r) => r !== arg);
     if (!arg || otherRequired.length) continue;
@@ -189,9 +200,12 @@ export function findSearchTools(tools: ToolInfo[]) {
     }
     out.push({ tool: t.name, queryArg: arg, ...(Object.keys(extra).length ? { extra } : {}) });
   }
-  // Reference code first (it saves the most guessing), then the most search-like names.
-  const rank = (n: string) => (/example|sample|snippet|code|reference/i.test(n) ? 2 : 0) + (/search/i.test(n) ? 1 : 0);
-  return out.sort((a, b) => rank(b.tool) - rank(a.tool)).slice(0, 3);
+  // Reference code first (it saves the most guessing), then documents, then the most search-like names.
+  const rank = (n: string) => (/example|sample|snippet|code|reference/i.test(n) ? 4 : 0) + (/doc|manual|knowledge|page/i.test(n) ? 2 : 0) + (/search/i.test(n) ? 1 : 0);
+  // A look-up in the maker's shop (products, parts, stock) answers no question about a chip's workings.
+  const shop = (n: string) => nameWords(n).some((w) => /^(inventory|stock|pric(e|es|ing)|compliance|lifecycle|specs)$/.test(w)) || /^(products?|parts?)$/.test(nameWords(n).at(-1) ?? "");
+  const asks = out.filter((t) => !shop(t.tool));
+  return (asks.length ? asks : out).sort((a, b) => rank(b.tool) - rank(a.tool)).slice(0, 3);
 }
 
 /** The most text taken from one answer of a maker's server: a search answer is a few thousand characters, a document some tens of thousands. */
@@ -249,6 +263,8 @@ export function findErrataTool(tools: ToolInfo[]): ErrataTool | null {
   for (const t of tools) {
     if (!/errat/i.test(`${t.name} ${t.description ?? ""}`) || writes(t)) continue;
     const props = t.inputSchema?.properties ?? {};
+    // A document search that mentions errata among what it finds is no list of a part's errata.
+    if (!/errat/i.test(t.name) && Object.keys(props).some((k) => /^(query|q|question|search|search_?term)$/i.test(k))) continue;
     const partArg = Object.keys(props).find((k) => props[k]?.type === "string" && /part|series|device|mcu|chip|product/i.test(k));
     if (!partArg) continue;
     const peripheralsArg = Object.keys(props).find((k) => props[k]?.type === "array" && /periph/i.test(k));
@@ -416,14 +432,56 @@ export function readable(text: string): { text: string; labels: string[] } {
  * Any other answer is one piece.
  */
 export function pieces(text: string, max = 6): { text: string; labels: string[] }[] {
-  try {
-    const json = JSON.parse(text) as Record<string, unknown>;
-    const list = Array.isArray(json) ? json : Object.values(json ?? {}).find((v) => Array.isArray(v) && v.length && v.every((x) => x && typeof x === "object"));
-    if (Array.isArray(list) && list.some((x) => Object.keys(x as object).some((k) => CONTENT_KEYS.test(k)))) {
-      return list.slice(0, max).map((x) => readable(JSON.stringify(x))).filter((p) => p.text);
-    }
-  } catch { /* plain text */ }
+  const list = entries(text);
+  if (list?.some((x) => Object.keys(x).some((k) => CONTENT_KEYS.test(k)))) {
+    return list.slice(0, max).map((x) => {
+      // A title beside the page's own text names the page: it is what the page is cited by.
+      const title = typeof x.title === "string" && Object.entries(x).some(([k, v]) => k !== "title" && CONTENT_KEYS.test(k) && typeof v === "string" && v.trim().length > 20) ? x.title.trim() : "";
+      const p = readable(JSON.stringify(title ? { ...x, title: undefined } : x));
+      return title ? { text: p.text, labels: [title.slice(0, 160), ...p.labels.filter((l) => l !== title)] } : p;
+    }).filter((p) => p.text);
+  }
   return [readable(text)];
+}
+
+/** The documents an answer lists ("results": […], or a level or two further in: "data": { "documents": […] }); undefined where it lists none. */
+function entries(text: string): Record<string, unknown>[] | undefined {
+  let level: unknown[];
+  try { level = [JSON.parse(text)]; } catch { return undefined; }
+  for (let depth = 0; depth < 4 && level.length; depth++) {
+    const list = level.find((v) => Array.isArray(v) && v.length && v.every((x) => x && typeof x === "object" && !Array.isArray(x)));
+    if (list) return list as Record<string, unknown>[];
+    level = level.flatMap((v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.values(v) : []));
+  }
+  return undefined;
+}
+
+/** The names of a list's documents, those that share a word with the question first. */
+const nearest = (list: string, query: string) => {
+  const words = query.toUpperCase().split(/[^A-Z0-9]+/).filter((w) => w.length > 2 && !/^(ERRATA|ERRATUM|KNOWN|ISSUES?|PROBLEMS?|THE|FOR|AND|WITH)$/.test(w) && !/\d.*[A-Z].*\d/.test(w));
+  const score = (l: string) => words.filter((w) => l.toUpperCase().includes(w)).length;
+  return list.split("\n").map((l, i) => ({ l, i, s: score(l) })).sort((a, b) => b.s - a.s || a.i - b.i).slice(0, 12).map((x) => x.l).join("\n");
+};
+
+/** Whether an answer lists documents by title alone, with no text of any. */
+const namesOnly = (text: string) => { const list = entries(text); return Boolean(list?.length && list.every((x) => typeof x.title === "string" && !Object.entries(x).some(([k, v]) => k !== "title" && CONTENT_KEYS.test(k) && v))); };
+
+/**
+ * The documents a search found, where it names them and gives no text of theirs: a title and an address each, which a
+ * model can open or give the person. Those written for other chips are left out: by the products a server says each is
+ * for, else by its title.
+ */
+export function documentsIn(text: string, target: string, max = 6): string {
+  const flat = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const asked = flat(target);
+  return (entries(text) ?? []).flatMap((x) => {
+    const title = typeof x.title === "string" ? x.title.trim() : "", url = typeof x.url === "string" ? x.url : "";
+    if (!title || !/^https:\/\/\S+$/.test(url)) return [];
+    const products = (Array.isArray(x.product) ? x.product : Array.isArray(x.products) ? x.products : []).filter((p): p is string => typeof p === "string" && flat(p).length > 2);
+    if (products.length ? !products.some((p) => asked.includes(flat(p))) : aboutOtherChips(title, target)) return [];
+    const about = [x.type, typeof x.revisionDate === "string" ? x.revisionDate.slice(0, 10) : undefined].filter((v): v is string => typeof v === "string" && v.length > 0 && v.length < 60);
+    return [`- ${title.replace(/\s+/g, " ").slice(0, 200)}${about.length ? ` (${about.join(", ")})` : ""}: ${url}`];
+  }).slice(0, max).join("\n");
 }
 
 /**
@@ -439,6 +497,21 @@ export function aboutOtherChips(text: string, target: string): boolean {
     // Chips named outright ("STM32L053xx"), and ST boards named after them ("NUCLEO-U385RG").
     const named = [...t.matchAll(/\bSTM32([A-Z]+\d)/gi), ...t.matchAll(/\b(?:NUCLEO|DISCO|EVAL)-([A-Z]+\d)/gi)].map((m) => m[1]!.toLowerCase());
     return named.length > 0 && !named.includes(family);
+  }
+  // Microchip's chips have several schemes, and its documents write them apart from the part numbers ("SAM E54",
+  // "SAM D5x/E5x", "PIC18(L)F24"): a page is about others where it names some and none is the target's.
+  const lines = (s: string) => {
+    const t = s.toUpperCase().replace(/\([A-Z]+\)/g, "");
+    return [
+      ...[...t.matchAll(/(?<![A-Z])(?:AT)?SAM[\s_-]?([A-Z]{1,2}\d[\dX](?:[/_-]+[A-Z]{1,2}\d[\dX])*)/g)].flatMap((m) => m[1]!.split(/[/_-]+/).map((x) => `SAM${x}`)),
+      ...[...t.matchAll(/(?<![A-Z])(DSPIC\d\d|PIC\d\d|ATMEGA|ATTINY|AVR\d+)/g)].map((m) => m[1]!),
+    ];
+  };
+  const own = lines(partOf(target))[0] ?? lines(target)[0];
+  if (own) {
+    const fits = (n: string) => n.length === own.length && [...n].every((c, i) => c === own[i] || (i > 3 && c === "X"));
+    const named = lines(text);
+    return named.length > 0 && !named.some(fits);
   }
   // Any other scheme: the branch is the opening letters with the two digits after them, and a hyphenated group
   // where the scheme has one (NRF52 in nRF52840, RP20 in RP2040, ESP32-C3). Coarse on purpose: a page is left out
@@ -673,6 +746,36 @@ export class Knowledge {
   }
   private pruned?: Promise<void>;
 
+  /**
+   * Adds a source from now on: it is asked what it offers first, and kept in the person's knowledge file only when it
+   * answers and has a search. Everything else in that file stays as it is; a file that is not what this reads is
+   * left alone, and so is everything when the server does not answer.
+   */
+  async adopt(source: SourceConfig, file: string): Promise<{ tools: string[] }> {
+    if (this.sources.some((s) => s.id === source.id || (s.url && s.url === source.url))) return { tools: [] };
+    const said = await readRegular(file, 1024 * 1024);
+    let kept: { sources?: unknown } = {};
+    if (said !== undefined) {
+      try { kept = JSON.parse(said) as { sources?: unknown }; } catch { throw new Error(`${file} is not valid JSON, so nothing was added to it: mend or remove it first`); }
+      if (!kept || typeof kept !== "object" || Array.isArray(kept) || (kept.sources !== undefined && !Array.isArray(kept.sources))) throw new Error(`${file} does not hold a list of sources, so nothing was added to it: mend or remove it first`);
+    } else if (existsSync(file)) throw new Error(`${file} cannot be read as a plain file, so nothing was added to it`);
+    let server: Server | undefined;
+    try {
+      [server] = await this.serversOf(source);
+      if (!server) throw new Error("it has no address to reach it at");
+      const tools = await this.searchTools(server, source);
+      if (!tools.length) throw new Error("it offers no search that takes a question");
+      await privateDir(path.dirname(file));
+      await writePrivate(file, `${JSON.stringify({ ...kept, sources: [...(kept.sources as unknown[] ?? []), source] }, null, 2)}\n`);
+      this.sources.push(source);
+      return { tools: tools.map((t) => t.tool) };
+    } catch (e) {
+      this.servers.delete(source.id);
+      if (server?.client) { const c = server.client; server.client = undefined; this.track(c.close()); }
+      throw new Error(this.said(server, e));
+    }
+  }
+
   list(): { id: string; vendor: string; appliesTo: string }[] {
     return this.sources.map(({ id, vendor, appliesTo }) => ({ id, vendor, appliesTo }));
   }
@@ -880,6 +983,7 @@ export class Knowledge {
 
   /** Turns one answer into snippets, one per document it holds, leaving out what has no readable content or is about other chips. */
   private snippetsOf(server: Server, s: SourceConfig, tool: string, raw: string, query: string, target: string, label?: string): Snippet[] {
+    if (namesOnly(raw)) return [];
     return pieces(raw)
       .filter((p) => informative(p.text) && !aboutOtherChips(`${p.labels.join(" ")} ${p.text}`, target))
       .slice(0, 3)
@@ -898,8 +1002,8 @@ export class Knowledge {
     // The names asked for are part of what was asked: a search made with the chip's names is cached apart from one made without.
     const names = opts.chip?.peripherals.length ? [peripheralsIn(query, opts.chip)] : [];
     // v4: answers kept before then may hold what a tool that opens a document by id, or one that writes, said when it
-    // was called with the question as if it were a search; they are not read.
-    const key = createHash("sha256").update(JSON.stringify(["v4", target.toLowerCase(), sources.map((s) => s.id), query.trim().toLowerCase(), ...names])).digest("hex").slice(0, 32);
+    // was called with the question as if it were a search; v5: documents of a maker's other chips. They are not read.
+    const key = createHash("sha256").update(JSON.stringify(["v5", target.toLowerCase(), sources.map((s) => s.id), query.trim().toLowerCase(), ...names])).digest("hex").slice(0, 32);
     const file = path.join(this.cacheDir, `${key}.json`);
     try {
       const hit = JSON.parse((await readRegular(file, 8 * 1024 * 1024)) ?? "") as { at: number; snippets: Snippet[] };
@@ -934,12 +1038,24 @@ export class Knowledge {
             // A search that answered with an error found nothing for a reason other than the question: said, so the
             // answer is not kept as if this source had nothing to add.
             if (r.error) errors.push(new ToolAnswerError(server.name, r.text, "search tool").message);
-            // An index of ids and scores is no use to a model: open the best hits, or use nothing.
-            if (!server.fetchTool || r.error || !r.text) continue;
-            for (const id of idsIn(r.text)) {
+            // An index of ids and scores is no use to a model: open the best hits, else name the documents found.
+            if (r.error || !r.text) continue;
+            const before = snippets.length;
+            if (server.fetchTool) for (const id of idsIn(r.text)) {
               const doc = await this.call(server, server.fetchTool.tool, { [server.fetchTool.idArg]: id });
               if (!doc.error && doc.text) snippets.push(...this.snippetsOf(server, s, server.fetchTool.tool, doc.text, query, target, id).slice(0, 1));
             }
+            const named = snippets.length === before ? documentsIn(r.text, target) : "";
+            if (named) snippets.push({ source: cleanOutput(server.name).slice(0, 300), vendor: s.vendor, tool: t.tool, text: cleanOutput(`Documents found (this server gives their names and addresses, not their text):\n${named}`) });
+          }
+          // What the maker has corrected or warned of for this very chip, where the question is about that.
+          const updates = s.updates;
+          const known = updates && /errat|known|issue|problem|limitation|restriction|correction|technical update|\bbugs?\b|silicon/i.test(query) ? updateName(target, updates.part) : undefined;
+          if (updates && known) {
+            const r = await this.call(server, updates.tool, { ...updates.extra, [updates.partArg]: known });
+            const listed = r.error ? "" : documentsIn(r.text, `${target} ${known}`, 100);
+            if (r.error) errors.push(new ToolAnswerError(server.name, r.text, "list of updates").message);
+            else if (listed) snippets.unshift({ source: cleanOutput(`${server.name} · updates for ${known}`).slice(0, 300), vendor: s.vendor, tool: updates.tool, text: cleanOutput(`Corrections and restrictions the maker has published for ${known}, by title (${listed.split("\n").length} in all; the text is at the address):\n${nearest(listed, query)}`) });
           }
           // Known silicon problems in the peripherals the question is about: short, and costly to miss.
           const peripherals = peripheralsIn(query, opts.chip);

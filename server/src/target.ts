@@ -19,6 +19,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { lstat, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
 import path from "node:path";
+import { catalogue, shippedDeclares } from "./boards.js";
 import { buildFailureKind, findZephyr, parseYaml, zephyrBoard, type Yaml } from "./build.js";
 import { readCanvasText, removeCanvasFile, writeCanvasText } from "./canvas.js";
 import { NOT_KEPT, redactLessonText, secretName, stateRoot } from "./experience.js";
@@ -102,20 +103,37 @@ const ADDRESSABLE_ONLY = /^(?:esp32s3_devkitc|esp32s3_devkitm|esp32c3_devkitm|es
 /** Said of a board whose LED cannot be driven as a plain pin, where the request may be counting on one. */
 const ADDRESSABLE_NOTE = (board: string) => `The LED on ${board} is an addressable RGB LED (a WS2812 or one like it): it is driven by a timed data signal (Zephyr's led_strip driver), not by setting a pin, so a gpio-leds led0 on its pin does not light it. The simulated run does not model an addressable LED either. Before writing an overlay, ask the person which light they mean: that RGB LED (written with led_strip, and not checked by a simulated run), or a plain LED they will wire to a pin they name.`;
 
-export function boardAbout(zephyrBase: string, board: string): string {
+export function boardAbout(zephyrBase: string | undefined, board: string): string {
+  if (!zephyrBase) {
+    // Zephyr is not installed yet: the list that ships with Deployable says what the board's own file declares.
+    const packed = shippedDeclares(board);
+    return packed === undefined ? "" : boardSaid(board, unpackDeclares(packed));
+  }
   const b = zephyrBoard(zephyrBase, board);
   if (!b) return `BOARD ${board}: the installed Zephyr has no board of that name, so the build for it will fail. Check the name with the person; Zephyr's names are listed at docs.zephyrproject.org under Supported Boards.`;
   if (b.problem) return `BOARD ${board}: ${b.problem}. Ask the person which one, and give plan the full name.`;
   const dts = boardFileText(zephyrBase, board);
   if (!dts) return `BOARD ${board}: its devicetree file was not found in the installed Zephyr, so what it declares is not known here.`;
-  const d = boardDeclares(dts);
+  return boardSaid(board, boardDeclares(dts));
+}
+
+function boardSaid(board: string, d: Declares): string {
   const text = boardText(board, d);
   // A board with no plain LED of its own and an addressable one: said, so that led0 is not declared on the strip's pin.
   return !d.has.includes("led0") && (d.strip || ADDRESSABLE_ONLY.test(board)) ? `${text}\n${ADDRESSABLE_NOTE(board)}` : text;
 }
 
+export interface Declares { has: string[]; lacks: string[]; analogue: boolean; strip?: boolean }
+
+/** The same in a few characters, for the list that ships with Deployable: a digit for each name of SIMULATED_NAMES, a for an analogue input, s for an addressable LED. */
+export const packDeclares = (d: Declares): string => `${d.has.map((n) => SIMULATED_NAMES.indexOf(n)).join("")}${d.analogue ? "a" : ""}${d.strip ? "s" : ""}`;
+export const unpackDeclares = (packed: string): Declares => ({
+  has: SIMULATED_NAMES.filter((_, i) => packed.includes(String(i))), lacks: SIMULATED_NAMES.filter((_, i) => !packed.includes(String(i))),
+  analogue: packed.includes("a"), ...(packed.includes("s") ? { strip: true } : {}),
+});
+
 /** Which of the simulated board's names a board file declares, and whether it gives the program an analogue input. */
-export function boardDeclares(dts: string): { has: string[]; lacks: string[]; analogue: boolean; strip?: boolean } {
+export function boardDeclares(dts: string): Declares {
   const plain = dts.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
   const names = new Set<string>();
   for (const block of plain.matchAll(/\baliases\s*\{([^}]*)\}/g)) for (const a of block[1]!.matchAll(/([a-z0-9][a-z0-9-]*)\s*=/g)) names.add(a[1]!);

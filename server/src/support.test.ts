@@ -234,13 +234,31 @@ describe("an emulated run that cannot be made", () => {
 
 describe("what a simulated run needs of this computer", () => {
   it("names the programs that are missing, before any code is written", async () => {
-    const { missingToolsLimit, RUN_TOOLS } = await import("./support.js");
-    expect(RUN_TOOLS).toEqual(["gcc", "cmake", "ninja", "python3", "git"]);
+    const { missingToolsLimit, runToolsMissing } = await import("./support.js");
+    // Deployable's own Zephyr brings Python, CMake and Ninja itself; one the person set up is built with theirs.
+    expect(runToolsMissing(true, () => false)).toEqual(["gcc", "git", "curl"]);
+    expect(runToolsMissing(true, (t) => t === "wget")).toEqual(["gcc", "git"]);
+    expect(runToolsMissing(false, () => false)).toEqual(["gcc", "git", "cmake", "ninja", "python3"]);
+    expect(runToolsMissing(true, () => true)).toEqual([]);
     expect(missingToolsLimit([])).toBeUndefined();
     const t = notSupportedText(missingToolsLimit(["gcc", "ninja"])!);
     expect(t).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET: simulated runs \(gcc, ninja are not installed on this computer, and a simulated run needs them\)\./);
     expect(t).toMatch(/\nCARRY ON: .*ask before installing anything; call verify once they are there/);
     expect(notSupportedText(missingToolsLimit(["git"])!)).toContain("git is not installed on this computer, and a simulated run needs it");
+  });
+
+  it("gives the command that installs them, for the package manager this computer has", async () => {
+    const { missingToolsLimit, installWith } = await import("./support.js");
+    const only = (manager: string) => (t: string) => t === manager;
+    expect(installWith(["gcc", "git"], only("apt-get"))).toBe("sudo apt-get install -y gcc libc6-dev git");
+    expect(installWith(["ninja", "python3"], only("apt-get"))).toBe("sudo apt-get install -y ninja-build python3 python3-venv");
+    expect(installWith(["gcc"], only("dnf"))).toBe("sudo dnf install -y gcc");
+    expect(installWith(["python3"], only("pacman"))).toBe("sudo pacman -S --needed python");
+    expect(installWith(["git"], only("zypper"))).toBe("sudo zypper install -y git");
+    expect(installWith(["cmake"], only("brew"))).toBe("brew install cmake");
+    expect(installWith(["git"], () => false)).toBeUndefined();
+    const t = notSupportedText(missingToolsLimit(["gcc"], "sudo apt-get install -y gcc libc6-dev")!);
+    expect(t).toMatch(/gcc is missing and that `sudo apt-get install -y gcc libc6-dev` installs it \(run it only if they agree; where it asks for a password, they run it themselves\)/);
   });
 
   it("takes a Zephyr of 3.7 or later, and says an older tree or a folder that is none", async () => {

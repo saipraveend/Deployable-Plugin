@@ -270,7 +270,7 @@ Exception: Failed to fetch: 403, {"error":"host_not_allowed","see":"https://docs
     const why = installFailure(REFUSED, "api.github.com");
     expect(why).toBe("the download from api.github.com was refused: HTTP 403 (this machine's network does not allow it)");
     expect(installFailure(REFUSED)).not.toContain("anthropic");
-    expect(installFailure(REFUSED)).toMatch(/^the download from api\.github\.com \(the Zephyr SDK's releases\) was refused: HTTP 403/);
+    expect(installFailure(REFUSED)).toMatch(/^the download from github\.com \(the Zephyr SDK's releases\) was refused: HTTP 403/);
   });
   it("is a short reason inside the NOT SUPPORTED line, whole, and not the long account again", () => {
     const account = `No compiler for Xtensa chips is installed on this machine, so the program cannot be built for esp32s3_devkitc/esp32s3/procpu yet. This is not a fault in the program, and changing its code or settings will not fix it; the simulated run does not need this compiler. Deployable installs it by itself when it builds for the board; to do it now run: bash install-zephyr.sh --sdk xtensa-espressif_esp32s3_zephyr-elf  (Zephyr's own compiler for Xtensa chips: about 100 to 200 MB to download, a few minutes, no administrator rights).\n\nInstalling it now did not work: ${installFailure(REFUSED, "api.github.com")}.`;
@@ -361,7 +361,7 @@ describe("F12: what plan's schema says a simulated run does not model", () => {
 });
 
 describe("F13: a board named by its nickname", () => {
-  it("gets near names from plan, and the page does not ask for a board the person already named", async () => {
+  it.skipIf(!findZephyr())("is taken for the board it stands for, and that is said", async () => {
     const b = await bench();
     const p = await b.call("plan", {
       request: "Zephyr on my bluepill: blink the LED every 500 ms.",
@@ -371,7 +371,23 @@ describe("F13: a board named by its nickname", () => {
       board: "bluepill",
     });
     expect(p.isError, p.text).toBe(false);
-    if (findZephyr()) expect(p.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: building for "bluepill" \(Zephyr [\d.]+, which Deployable builds with, has no board of that name; near names it has: stm32_min_dev@blue/);
+    expect(p.text).toContain('Board: stm32_min_dev@blue ("bluepill" is taken as stm32_min_dev@blue); verify also builds for it.');
+    expect(p.text).not.toContain("NOT SUPPORTED");
+    expect(await b.page()).not.toContain("Name your board to get a firmware file for it.");
+    await rm(b.root, { recursive: true, force: true });
+  });
+
+  it("gets near names from plan where Zephyr has none such, and the page does not ask for a board the person already named", async () => {
+    const b = await bench();
+    const p = await b.call("plan", {
+      request: "Zephyr on my teensy2: blink the LED every 500 ms.",
+      stated: ['S1 | "Zephyr on my teensy2:" | context', 'S2 | "blink the LED every 500 ms." | 500 ms'],
+      requirements: [{ title: "Blink", statement: "led0 changes every TOGGLE_MS.", from: "S2", method: "simulate" }],
+      values: [{ name: "TOGGLE_MS", value: "500", unit: "ms", from: "S2" }],
+      board: "teensy2",
+    });
+    expect(p.isError, p.text).toBe(false);
+    if (findZephyr()) expect(p.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: building for "teensy2" \(Zephyr [\d.]+, which Deployable builds with, has no board of that name; near names it has: teensy4/);
     else return;
     // Every requirement shown by a simulated run: the next step names the board that Zephyr does not have.
     const ev = await recordEvidence(b.dir, { kind: "simulate", level: "simulated", ok: true, summary: "native_sim: 1 of 1 checks pass", command: "sim", actor: "agent", detail: { engine: "native_sim" } }, "out");
@@ -380,7 +396,7 @@ describe("F13: a board named by its nickname", () => {
     await linkEvidence(b.dir, { requirement: "R1", evidence: again.id, verdict: "pass", note: "PASS pin led0 toggle_ms: measured 500, required 500 within 2 %", checks: [{ text: "PASS pin led0 toggle_ms: measured 500, required 500 within 2 %", pass: true }], actor: "agent", byCheck: true });
     expect(ev.id).toBe("E1");
     const html = await b.page();
-    expect(html).toContain("Zephyr has no board named bluepill: tell Claude its Zephyr name, or build the image with your own board files.");
+    expect(html).toContain("Zephyr has no board named teensy2: tell Claude its Zephyr name, or build the image with your own board files.");
     expect(html).not.toContain("Name your board to get a firmware file for it.");
     await rm(b.root, { recursive: true, force: true });
   });
@@ -504,7 +520,8 @@ int main(void)
     expect(spin.text).not.toContain("NaN");
     expect(spin.text).toContain("a simulated run that decided nothing]");
     const html = await b.page();
-    expect(html).toContain("<b>This is an older run (E1), not the latest.</b> The latest attempt (E2) did not finish");
+    // Where cppcheck is on this computer, its findings are records of their own, and the runs are numbered past them.
+    expect(html).toMatch(/<b>This is an older run \(E\d+\), not the latest\.<\/b> The latest attempt \(E\d+\) did not finish/);
     expect(html).not.toMatch(/<ul class="checks measured[^"]*"><li class="ok">/);
     await rm(b.root, { recursive: true, force: true });
   }, 600_000);

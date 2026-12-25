@@ -34,8 +34,8 @@ Read the request. Where it leaves open **what the device does** (how fast "blink
 changes, which of two LEDs), ask the person in one short message, all questions at once. Do not ask about how to
 build it (threads, timers, file layout): that is yours to decide. Do not ask what the request already says.
 
-If they name a board, use Zephyr's board id (`nucleo_g431rb`, `nrf52840dk/nrf52840`, `rpi_pico`,
-`esp32s3_devkitc/esp32s3/procpu`) and, where you know it, the chip's part number (`STM32G431RB`). With "no board
+If they name a board, pass the name as they said it ("Pico 2 W", "ESP32-S3 DevKitC") or Zephyr's board id
+(`nucleo_g431rb`): the reply says which board it was taken as, or which ones to ask about. Give, where you know it, the chip's part number (`STM32G431RB`). With "no board
 yet", name none.
 
 **Another framework.** Deployable simulates Zephyr applications only. When the person asks for Arduino, ESP-IDF,
@@ -128,7 +128,11 @@ In the project folder: `CMakeLists.txt`, `prj.conf`, `src/main.c`.
   readings verify's `inputs` give it. Do not talk to the chip over I2C or SPI yourself, and do not use sensor
   triggers (the pretend sensors are polled only). On the person's board the same alias must point at the real
   sensor's node: the board's devicetree may have it, else it goes in the project's overlay for that board
-  (`boards/<board>.overlay`), with the chip and bus address the person gives. Say so when a board is named.
+  (`boards/<board>.overlay`). Say so when a board is named.
+- A named part (a BME280, an SSD1306, a W5500, an SX1262) on a named board: call `part_driver` with both before
+  writing anything. It gives Zephyr's driver for it, the overlay with the board's own bus and pins, the `prj.conf`
+  lines, and says where Zephyr has none. Give the person its wiring. Values it marks as open come from the part's
+  data sheet or the person, never from memory.
 - Typed commands: read the console, `DEVICE_DT_GET(DT_CHOSEN(zephyr_console))`, with the interrupt-driven calls
   (`uart_irq_callback_user_data_set`, `uart_irq_rx_enable`, `uart_fifo_read`; `CONFIG_SERIAL=y`,
   `CONFIG_UART_INTERRUPT_DRIVEN=y`) or by polling `uart_poll_in`, or use Zephyr's shell (`CONFIG_SHELL=y`). Take a
@@ -140,6 +144,11 @@ In the project folder: `CMakeLists.txt`, `prj.conf`, `src/main.c`.
 - Debounce buttons in code (a `k_work_delayable` re-armed on each edge) when the request involves presses.
 - `prj.conf`: only what the code uses (`CONFIG_GPIO=y`, `CONFIG_PWM=y`, `CONFIG_ADC=y`, `CONFIG_SENSOR=y`,
   `CONFIG_PRINTK=y`).
+- This is Zephyr 4.5, newer than most examples: `uart_irq_update()` returns nothing, `SPI_DT_SPEC_GET` takes no delay,
+  `BT_LE_ADV_CONN` is `BT_LE_ADV_CONN_FAST_1`, `FIXED_PARTITION_ID` is `PARTITION_ID`, sockets are in
+  `<zephyr/posix/…>` with `CONFIG_POSIX_API=y`, network event handlers take `uint64_t`. A failed build quotes Zephyr's
+  own guide for a name that changed, names the header of one that moved, and the setting that builds what the linker
+  did not find: follow that before guessing. Libraries (LVGL, Mbed TLS) are fetched when a build needs them.
 
 Bare-metal (no Zephyr): call `starter` to list the starter code Deployable has checked, then `starter` with its id.
 Write the application where it says; do not edit its files. Build it with `build` and run it with `simulate`, not
@@ -234,7 +243,9 @@ Read the reply:
   as `qemu_cortex_m3`). Tell the person, and ask which board they have; do not ask what they see yet.
 - **BUILD for <board>**: on `FAILED`, the reply says what kind of fault it is. A part the board lacks (an LED alias,
   a button) is declared in the overlay file the reply names, on a pin the person agrees to; a setting the board
-  rejects is fixed in `prj.conf`; a compiler error is fixed in the code. `not possible on this machine yet` is no
+  rejects is fixed in `prj.conf`; a compiler error is fixed in the code. Where it says the chip maker's own licence is
+  to be agreed to (some Wi-Fi and Bluetooth chips), ask the person, with the link it gives, and pass `maker_files` to
+  `build` only after their yes. `not possible on this machine yet` is no
   fault of the code: tell the person what it takes and carry on. `still running` means the first board build is
   slow: call verify again with the same arguments.
 - Then show the page again (step 3).
@@ -283,9 +294,10 @@ With `part` given to plan, verify also traces the board's image on a bare proces
 the chip's registers. It takes about a minute: call `result_page` for its account, and again if it says the trace is
 still running. `device_facts`, `device_registers` and `device_settings_check` answer what the chip has, from its
 vendor's data: use them instead of recalling register names. Ask `device_facts` with `only` for the peripherals and
-pins the code uses. Where the chip maker's knowledge source is set up on this machine (`~/.deployable/knowledge.json`),
-`device_errata` lists the chip's known hardware problems in the peripherals the code uses, and `knowledge_search`
-searches the maker's own documentation: check errata before choosing a peripheral's settings, and cite what they say.
+pins the code uses. Many chip makers run a documentation server for agents. `knowledge_search` asks the one for the
+person's chip once it is set up, and else says which there is and how the person adds it: offer that once, when the
+data sheet matters, and say that questions go to that company. `device_errata` lists the chip's known hardware
+problems where such a source is set up: check them before choosing a peripheral's settings, and cite what they say.
 
 ## When Deployable does not support something
 
@@ -313,7 +325,7 @@ person named no framework and the folder already holds another framework's proje
 ESP-IDF or Pico SDK CMakeLists.txt, a .ioc file, a Cargo.toml, Deployable's bare-metal starter), plan, build and
 verify see that from the files and say the same.
 
-**A board Zephyr does not have** (a custom board, an AVR Arduino, "bluepill" by that name): plan says so and
+**A board Zephyr does not have** (a custom board, an AVR Arduino): plan says so and
 suggests near names. Ask the person if theirs is one of those. If not, the simulated run still decides the
 requirements, no image is built, and the image for their board is theirs to build with their own board files.
 
@@ -346,7 +358,7 @@ A time under 0.1 ms or over 600 s is outside what a simulated run measures: its 
 
 ## When something is in the way
 
-- The first Zephyr request installs Zephyr on this machine: about 500 MB, once, from github.com and pypi.org.
+- The first Zephyr request installs Zephyr on this machine: about 750 MB on the disk, once, from github.com and pypi.org.
   Without that network, or without a tool the install needs, verify says `NOT SUPPORTED BY DEPLOYABLE ON THIS
   MACHINE YET`. Do not run the installer by hand: carry on with the code, tell the person what the reply says it
   takes, and call verify again once the machine has it.

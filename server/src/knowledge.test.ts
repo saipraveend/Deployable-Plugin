@@ -49,7 +49,47 @@ describe("ST's real answer shape", () => {
   });
 });
 
-import { condense, unjson } from "./knowledge.js";
+import { MAKERS, sourcesOf } from "./makers.js";
+import { condense, documentsIn, unjson, updateName } from "./knowledge.js";
+
+/** The shapes in which Microchip's and Renesas's open servers answered in December 2026, shortened. */
+describe("the makers' open servers", () => {
+  const text = (...names: string[]) => ({ properties: Object.fromEntries(names.map((n) => [n, { type: "string" }])), required: names.slice(0, 1) });
+  it("are asked for documents, not for stock, compliance or part numbers", () => {
+    expect(findSearchTools([
+      { name: "search_products", inputSchema: text("searchTerm") },
+      { name: "search_product_inventory_info", inputSchema: text("partNumber") },
+      { name: "search_product_compliance_info", inputSchema: text("partNumber") },
+      { name: "search_microchip_product_documents", inputSchema: text("query") },
+    ]).map((t) => t.tool)).toEqual(["search_microchip_product_documents"]);
+    expect(findSearchTools([{ name: "search_products", inputSchema: text("query") }]).map((t) => t.tool)).toEqual(["search_products"]);
+  });
+  it("have no errata tool where a document search only mentions errata", () => {
+    expect(findErrataTool([{ name: "search_documents", description: "Find datasheets, manuals, errata", inputSchema: { properties: { query: { type: "string" }, product_id: { type: "string" } } } }])).toBeNull();
+  });
+  it("give one piece per page from a list further in, cited by its title and address", () => {
+    const page = (title: string, content: string) => ({ title, content, url: `https://x.example/${title.length}`, relevancyScore: 1 });
+    const p = pieces(JSON.stringify({ success: true, data: { query: "q", documents: [page("Range of VREF for ADC in SAME54", "The external voltage on VREF must be in the range given."), page("PIC18(L)F24/25K42 Silicon Errata", "The ADC module of this chip has a fault to know of.")] } }));
+    expect(p.map((x) => x.labels[0])).toEqual(["Range of VREF for ADC in SAME54", "PIC18(L)F24/25K42 Silicon Errata"]);
+    expect(p[0]!.labels[1]).toBe("https://x.example/31");
+    expect(p.map((x) => aboutOtherChips(`${x.labels.join(" ")} ${x.text}`, "ATSAME54P20A same54_xpro"))).toEqual([false, true]);
+  });
+  it("know Microchip's chips as its documents write them", () => {
+    for (const [title, other] of [["SAM L10/L11 Family Silicon Errata", true], ["dsPIC33EPXXXGS70X/80X Errata", true], ["SAM D5x/E5x Family Data Sheet", false], ["SAM-D5x-E5x-Family-Data-Sheet", false], ["SAM E54 Curiosity Ultra", false], ["How to use the ADC", false]] as const) expect([title, aboutOtherChips(title, "ATSAME54P20A same54_xpro")]).toEqual([title, other]);
+    expect(aboutOtherChips("SAM E54 ADC", "ATSAMD21J18A samd21_xpro")).toBe(true);
+  });
+  it("are asked for one chip's corrections by the name the maker uses", () => {
+    const rule: [string, string] = sourcesOf(MAKERS.find((m) => m.id === "renesas")!)[0]!.updates!.part;
+    expect([updateName("ek_ra6m4", rule), updateName("RA4E2 ek", rule)]).toEqual(["RA6M4", "RA4E2"]);
+    expect([updateName("R7FA6M4AF3CFB", rule), updateName("r7fa2l1ab2dfm", rule), updateName("R5F572NN", rule), updateName("x", ["(", ""])]).toEqual(["RA6M4", "RA2L1", undefined, undefined]);
+  });
+  it("have the documents they only name listed with their addresses, those for the chip", () => {
+    const doc = (title: string, product: string[]) => ({ agileId: "X1", title, url: "https://www.renesas.com/document/x", type: "Datasheet", revisionDate: "2026-03-27T07:00:00", product });
+    const answer = JSON.stringify({ source: "s", data: [doc("RA6M4 Group Datasheet", ["RA6M4"]), doc("RA2L1 Group Datasheet", ["RA2L1"])] });
+    expect(documentsIn(answer, "r7fa6m4af3cfb ek_ra6m4")).toBe("- RA6M4 Group Datasheet (Datasheet, 2026-03-27): https://www.renesas.com/document/x");
+    expect(documentsIn("plain words", "r7fa6m4af3cfb")).toBe("");
+  });
+});
 
 describe("ST's page text", () => {
   it("reads JSON pages and cut-off pieces of them", () => {

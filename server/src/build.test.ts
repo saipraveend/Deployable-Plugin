@@ -1,10 +1,11 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { countFindings } from "./analyze.js";
-import { boardFilesChanged, buildFailureKind, ensureRenode, ensureToolchain, ensureZephyr, explainBuildFailure, findZephyr, foreignWestNote, forgetInstallFailures, hostTestProblem, installFailure, parseYaml, planBuild, planFlash, renodeOnPath, runSteps, safePort, simulatedRunProblem, summarize, toolchainEnv, toolchainProblem, zephyrBoard } from "./build.js";
+import { boardFilesChanged, buildFailureKind, buildWithLibraries, ensureClosedFiles, ensureRenode, ensureToolchain, ensureZephyr, explainBuildFailure, findZephyr, foreignWestNote, forgetInstallFailures, hostTestProblem, installFailure, parseYaml, planBuild, planFlash, renodeOnPath, runSteps, safePort, simulatedRunProblem, summarize, toolchainEnv, toolchainProblem, zephyrBoard, zephyrBoardRows } from "./build.js";
 import { Engine, missingFlashTool } from "./engine.js";
 import { FAULT, simulate } from "./simulate.js";
 
@@ -69,6 +70,8 @@ describe("the YAML of Zephyr's board and SoC files", () => {
 `);
     expect(y).toEqual({ board: { name: "nrf5340dk", full_name: "micro:bit V2", socs: [{ name: "nrf5340", variants: [{ name: "ns", cpucluster: "cpuapp" }] }, { name: "other" }] } });
     expect(parseYaml("runners:\n- uf2\n- openocd\nargs:\n  uf2:\n    - --board-id=RPI-RP2\n")).toEqual({ runners: ["uf2", "openocd"], args: { uf2: ["--board-id=RPI-RP2"] } });
+    // A name written over two lines, as the two SiWx917 radio boards have theirs: what follows it is still read.
+    expect(parseYaml("boards:\n  - name: a1\n    full_name: >-\n      A Radio Board\n      (RB1)\n    vendor: silabs\n    socs:\n      - name: s1\n  - name: a2\n    about: |\n      one\n      two\n")).toEqual({ boards: [{ name: "a1", full_name: "A Radio Board (RB1)", vendor: "silabs", socs: [{ name: "s1" }] }, { name: "a2", about: "one\ntwo" }] });
   });
 });
 
@@ -85,8 +88,18 @@ describe.skipIf(!hasTree)("a board, as the Zephyr tree describes it", () => {
     expect(board("qemu_cortex_m3")).toMatchObject({ soc: "ti_lm3s6965", arch: "arm" });
     expect(board("qemu_cortex_m3")?.module).toBeUndefined();
     expect(board("esp32c3_devkitm")).toMatchObject({ arch: "riscv", toolchain: "riscv64-zephyr-elf" });
-    expect(board("esp32_devkitc_wroom/esp32/procpu")).toMatchObject({ arch: "xtensa", toolchain: "xtensa-espressif_esp32_zephyr-elf" });
+    expect(board("esp32_devkitc/esp32/procpu")).toMatchObject({ arch: "xtensa", toolchain: "xtensa-espressif_esp32_zephyr-elf" });
+    expect(board("siwx917_rb4338a")).toMatchObject({ soc: "siwg917m111mgtba", module: "hal_silabs", targets: ["siwx917_rb4338a/siwg917m111mgtba"] });
     expect(board("no_such_board")).toBeUndefined();
+  });
+  it.skipIf(!existsSync(path.join(TREE, "boards", "raspberrypi", "rpi_pico2", "rpi_pico2_rp2350a_m33_0.dts")))("is found by the name it had before it was renamed, with its compiler and chip support", () => {
+    // Guides written for Zephyr 4.1 name the Pico 2's processor m33; the tree calls it m33_0 since.
+    for (const [was, is] of [["rpi_pico2/rp2350a/m33", "rpi_pico2/rp2350a/m33_0"], ["rpi_pico2/rp2350a/m33/w", "rpi_pico2/rp2350a/m33_0/w"], ["esp32s3_devkitm/esp32s3/procpu", "esp32s3_devkitc/esp32s3/procpu"]] as const) expect(board(was), was).toEqual(board(is));
+    expect(board("rpi_pico2/rp2350a/m33")).toMatchObject({ arch: "arm", toolchain: "arm-zephyr-eabi", modules: ["cmsis_6", "hal_rpi_pico"] });
+  });
+  it("has its processor's type and a compiler under every name it can be built as", () => {
+    const lacking = zephyrBoardRows(TREE).filter((b) => !/^(?:native_|qemu_|unit_testing|nrf\w+bsim$|nrf52_bsim$)/.test(b.name)).flatMap((b) => b.targets).filter((t) => { const b = board(t); return !b?.arch || !b.toolchain; });
+    expect(lacking).toEqual([]);
   });
   it("gets the devicetree file Zephyr picks for the name", () => {
     const dts = (name: string) => path.basename(board(name)?.dts ?? "none");
@@ -100,7 +113,8 @@ describe.skipIf(!hasTree)("a board, as the Zephyr tree describes it", () => {
     expect(board("nrf5340dk")?.problem).toMatch(/more than one processor.*nrf5340dk\/nrf5340\/cpuapp/);
     expect(board("rpi_pico/rp2350")?.problem).toMatch(/not one of the names/);
     // A chip with one processor still needs it named, and is not said to have more than one.
-    expect(board("apard32690")?.problem).toMatch(/must be named with its processor: apard32690\/max32690\/m4$/);
+    expect(board("max32690fthr")?.problem).toMatch(/must be named with its processor: max32690fthr\/max32690\/m4$/);
+    expect(board("apard32690")?.problem).toMatch(/more than one processor/);
   });
   it("knows a variant of a variant, a chip its family lists directly, and the name that leaves the chip out", () => {
     expect(board("adafruit_feather_nrf52840/nrf52840/sense/uf2")).toMatchObject({ module: "hal_nordic" });
@@ -129,10 +143,11 @@ describe.skipIf(!hasTree)("a board, as the Zephyr tree describes it", () => {
 });
 
 describe("the compiler for a real board", () => {
-  const sdk = (where: string, toolchain: string, version = where.match(/(\d+\.\d+\.\d+)$/)?.[1] ?? "0.17.0") => {
+  // From release 1.0 the SDK's GNU compilers are in a folder of their own; before, each was at its top.
+  const sdk = (where: string, toolchain: string, version = where.match(/(\d+\.\d+\.\d+)$/)?.[1] ?? "1.0.1") => {
     mkdirSync(where, { recursive: true });
     writeFileSync(path.join(where, "sdk_version"), version);
-    script(path.join(where, toolchain, "bin", `${toolchain}-gcc`), "exit 0");
+    script(path.join(where, ...(version.startsWith("0.") ? [] : ["gnu"]), toolchain, "bin", `${toolchain}-gcc`), "exit 0");
     return where;
   };
   it.skipIf(!hasTree)("is said to be missing, with how to get it, where there is none", () => {
@@ -140,14 +155,14 @@ describe("the compiler for a real board", () => {
     const problem = toolchainProblem("nucleo_g431rb");
     expect(problem).toMatch(/No compiler for Arm chips/);
     expect(problem).toMatch(/simulated run does not need/);
-    expect(problem).toMatch(/sdk install -H -t arm-zephyr-eabi/);
+    expect(problem).toMatch(/west sdk install --no-hosttools --gnu-toolchains arm-zephyr-eabi/);
     expect(problem).toMatch(/arm-none-eabi-gcc/);
     expect(toolchainProblem("native_sim")).toBeUndefined();
     expect(toolchainProblem("esp32c3_devkitm")).toMatch(/RISC-V/);
   });
   it.skipIf(!hasTree)("is a Zephyr SDK that has the board's compiler, where one is", () => {
     process.env.ZEPHYR_BASE = TREE;
-    const found = sdk(path.join(home, "zephyr-sdk-0.17.0"), "arm-zephyr-eabi");
+    const found = sdk(path.join(home, "zephyr-sdk-1.0.1"), "arm-zephyr-eabi");
     expect(toolchainProblem("nucleo_g431rb")).toBeUndefined();
     expect(toolchainEnv("nucleo_g431rb")).toEqual({ ZEPHYR_TOOLCHAIN_VARIANT: "zephyr", ZEPHYR_SDK_INSTALL_DIR: found });
     expect(planBuild("build", { system: "zephyr", board: "nucleo_g431rb" })[0]).toMatchObject({ env: { ZEPHYR_SDK_INSTALL_DIR: found } });
@@ -157,10 +172,17 @@ describe("the compiler for a real board", () => {
   it.skipIf(!hasTree)("counts one Deployable's installer put in its own folder only once the installer marked it complete", () => {
     process.env.ZEPHYR_BASE = TREE;
     const own = process.env.DEPLOYABLE_ZEPHYR_DIR!;
-    sdk(path.join(own, "zephyr-sdk-0.17.0"), "arm-zephyr-eabi");
+    sdk(path.join(own, "zephyr-sdk-1.0.1"), "arm-zephyr-eabi");
     expect(toolchainProblem("nucleo_g431rb")).toMatch(/No compiler/);
-    writeFileSync(path.join(own, ".installed-sdk-arm-zephyr-eabi"), "");
+    writeFileSync(path.join(own, "zephyr-sdk-1.0.1", ".installed-arm-zephyr-eabi"), "");
     expect(toolchainProblem("nucleo_g431rb")).toBeUndefined();
+  });
+  it.skipIf(!hasTree)("is not an SDK too old for the installed Zephyr, which its build would refuse", () => {
+    process.env.ZEPHYR_BASE = TREE;
+    sdk(path.join(home, "zephyr-sdk-0.17.4"), "arm-zephyr-eabi");
+    expect(toolchainProblem("nucleo_g431rb")).toMatch(/No compiler for Arm chips/);
+    const fits = sdk(path.join(home, "zephyr-sdk-1.0.1"), "arm-zephyr-eabi");
+    expect(toolchainEnv("nucleo_g431rb").ZEPHYR_SDK_INSTALL_DIR).toBe(fits);
   });
   it.skipIf(!hasTree)("is the Arm GNU toolchain on the PATH for an Arm board, and only for one", () => {
     process.env.ZEPHYR_BASE = TREE;
@@ -172,12 +194,12 @@ describe("the compiler for a real board", () => {
   });
   it.skipIf(!hasTree)("is the newest Zephyr SDK, as Zephyr picks it, in a folder named with or without its version", () => {
     process.env.ZEPHYR_BASE = TREE;
-    sdk(path.join(home, "zephyr-sdk-0.16.5"), "arm-zephyr-eabi");
-    const newest = sdk(path.join(home, ".local", "zephyr-sdk-0.17.0"), "arm-zephyr-eabi");
+    sdk(path.join(home, "zephyr-sdk-1.0.0"), "arm-zephyr-eabi");
+    const newest = sdk(path.join(home, ".local", "zephyr-sdk-1.0.1"), "arm-zephyr-eabi");
     expect(toolchainEnv("nucleo_g431rb").ZEPHYR_SDK_INSTALL_DIR).toBe(newest);
     // The one the person named comes first, whatever its version.
-    process.env.ZEPHYR_SDK_INSTALL_DIR = path.join(home, "zephyr-sdk-0.16.5");
-    expect(toolchainEnv("nucleo_g431rb").ZEPHYR_SDK_INSTALL_DIR).toBe(path.join(home, "zephyr-sdk-0.16.5"));
+    process.env.ZEPHYR_SDK_INSTALL_DIR = path.join(home, "zephyr-sdk-1.0.0");
+    expect(toolchainEnv("nucleo_g431rb").ZEPHYR_SDK_INSTALL_DIR).toBe(path.join(home, "zephyr-sdk-1.0.0"));
     delete process.env.ZEPHYR_SDK_INSTALL_DIR;
     // CMake finds <place>/zephyr-sdk* in any letter case: so does this.
     const bare = sdk(path.join(home, "bin", "Zephyr-SDK"), "riscv64-zephyr-elf");
@@ -227,6 +249,26 @@ describe("the steps of a build", () => {
     expect(board("native_sim/native")).toBe("native_sim/native/64");
     expect(board("native_posix")).toBe("native_posix/native/64");
     expect(board("native_sim/native/64")).toBe("native_sim/native/64");
+  });
+  it("start the build folder afresh once chip support its board needs was fetched after it was set up", () => {
+    const dir = tmp("project");
+    const ws = path.join(tmp("ws"), "ws");
+    mkdirSync(ws, { recursive: true });
+    symlinkSync(TREE, path.join(ws, "zephyr"));
+    mkdirSync(path.join(dir, "build"));
+    writeFileSync(path.join(dir, "build", "CMakeCache.txt"), "CONF_FILE:STRING=\n");
+    writeFileSync(path.join(dir, "build", "zephyr_modules.txt"), '"cmsis_6":"/w/modules/hal/cmsis_6":"x"\n');
+    const kept = process.env.ZEPHYR_BASE;
+    process.env.ZEPHYR_BASE = path.join(ws, "zephyr");
+    try {
+      // Not fetched: nothing a folder set up afresh would find.
+      expect(boardFilesChanged(dir, "nucleo_g431rb")).toBe(false);
+      mkdirSync(path.join(ws, "modules", "hal", "stm32", "zephyr"), { recursive: true });
+      expect(boardFilesChanged(dir, "nucleo_g431rb")).toBe(true);
+      expect(boardFilesChanged(dir, "nrf52840dk")).toBe(false);
+      writeFileSync(path.join(dir, "build", "zephyr_modules.txt"), '"cmsis_6":"/w/modules/hal/cmsis_6":"x"\n"hal_stm32":"/w/modules/hal/stm32":"/w/modules/hal/stm32/zephyr"\n');
+      expect(boardFilesChanged(dir, "nucleo_g431rb")).toBe(false);
+    } finally { if (kept === undefined) delete process.env.ZEPHYR_BASE; else process.env.ZEPHYR_BASE = kept; }
   });
   it("start the build folder afresh once the board's overlay or settings files are not the ones it was set up with", () => {
     // Zephyr lists these files once, when it sets the folder up: an overlay written after a failed build is otherwise never read.
@@ -306,7 +348,7 @@ describe("Zephyr and Renode, where Deployable installs them", () => {
     mkdirSync(path.join(own, "ws", "zephyr"), { recursive: true });
     writeFileSync(path.join(own, "ws", "zephyr", "west.yml"), "manifest: {}\n");
     expect(findZephyr()).toBeUndefined();
-    writeFileSync(path.join(own, ".installed-v4.1.0"), "");
+    writeFileSync(path.join(own, ".installed-v4.5.1"), "");
     expect(findZephyr()).toBe(path.join(own, "ws", "zephyr"));
   });
   it("put the installer's west on the PATH when ZEPHYR_BASE is set to its tree and west is nowhere else", () => {
@@ -338,35 +380,134 @@ describe.skipIf(!hasBash)("the installers", () => {
     for (const tool of ["pip", "west"]) script(path.join(root, "venv", "bin", tool), `echo "${tool} $*" >> "${log}"`);
     mkdirSync(path.join(root, "ws", "zephyr", "scripts"), { recursive: true });
     writeFileSync(path.join(root, "ws", "zephyr", "west.yml"), "manifest: {}\n");
+    writeFileSync(path.join(root, "ws", "zephyr", "SDK_VERSION"), "9.9.9\n");
     writeFileSync(path.join(root, "ws", "zephyr", "scripts", "requirements-base.txt"), "");
     return log;
   };
+  /** A release of the Zephyr SDK as GitHub has one, in a folder, with a curl that takes its files from there and notes each. */
+  const sdkRelease = (toolchains: string[]) => {
+    const dir = tmp("release"), make = tmp("make"), bin = tmp("bin"), log = path.join(bin, "downloads.log");
+    const host = `${process.platform === "darwin" ? "macos" : "linux"}-${process.arch === "arm64" ? "aarch64" : "x86_64"}`;
+    const sum = (f: string) => createHash("sha256").update(readFileSync(f)).digest("hex");
+    mkdirSync(path.join(make, "zephyr-sdk-9.9.9"));
+    writeFileSync(path.join(make, "zephyr-sdk-9.9.9", "sdk_version"), "9.9.9\n");
+    for (const t of toolchains) script(path.join(make, t, "bin", `${t}-gcc`), "exit 0");
+    const files = [[`zephyr-sdk-9.9.9_${host}_minimal.tar.xz`, "zephyr-sdk-9.9.9"], ...toolchains.map((t) => [`toolchain_gnu_${host}_${t}.tar.xz`, t])] as [string, string][];
+    for (const [name, folder] of files) spawnSync("tar", ["-cJf", path.join(dir, name), "-C", make, folder]);
+    writeFileSync(path.join(dir, "sha256.sum"), files.map(([name]) => `${sum(path.join(dir, name))}  ${name}\n`).join(""));
+    script(path.join(bin, "curl"), `while [ "$#" -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; http*) url="$1" ;; esac; shift; done; echo "\${url##*/}" >> "${log}"; cp "${dir}/\${url##*/}" "$out"`);
+    return { dir, files: files.map(([name]) => name), downloads: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []), env: { PATH: `${bin}${path.delimiter}${process.env.PATH}`, ZEPHYR_SDK_SUMS: sum(path.join(dir, "sha256.sum")) } };
+  };
   const install = (args: string[], env: Record<string, string>) => spawnSync("bash", [path.join(PLUGIN, "install-zephyr.sh"), ...args], { env: { ...process.env, ...env }, encoding: "utf8" });
-  const hasTools = ["python3", "git", "cmake", "ninja"].every((t) => spawnSync("bash", ["-c", `command -v ${t}`]).status === 0);
+  const hasTools = ["python3", "git", "cmake", "ninja", "tar", "xz"].every((t) => spawnSync("bash", ["-c", `command -v ${t}`]).status === 0);
   it.skipIf(!hasTools)("Zephyr: finish an install that was cut short, mark it complete last, and install one compiler on request", () => {
     const root = tmp("zephyr");
     const log = zephyrFakes(root);
-    let r = install(["--sdk", "arm", "hal_stm32"], { DEPLOYABLE_ZEPHYR_DIR: root });
+    const arm = "arm-zephyr-eabi", esp32 = "xtensa-espressif_esp32_zephyr-elf";
+    const release = sdkRelease([arm, esp32]);
+    const env = { DEPLOYABLE_ZEPHYR_DIR: root, ...release.env };
+    let r = install(["--sdk", "arm", "hal_stm32"], env);
     expect(r.status, r.stdout + r.stderr).toBe(0);
     const calls = readFileSync(log, "utf8");
     // The clone was there but west had not been set up: that step is done, the clone is not made again.
     expect(calls).toMatch(/^west init -l zephyr$/m);
     expect(calls).toMatch(/^west update hal_stm32 --narrow -o=--depth=1$/m);
-    expect(calls).toMatch(new RegExp(`^west sdk install --no-hosttools --toolchains arm-zephyr-eabi --install-base ${root}$`, "m"));
-    expect(existsSync(path.join(root, ".installed-v4.1.0"))).toBe(true);
-    expect(existsSync(path.join(root, ".installed-sdk-arm-zephyr-eabi"))).toBe(true);
-    // Run again: everything is marked done, so nothing but the module fetch asked for runs.
+    // Every Python package is one of a version named here, or on Zephyr's own list.
+    expect(calls).toMatch(/^pip install --quiet west==\d+\.\d+\.\d+$/m);
+    expect(calls).toMatch(/^pip install --quiet -r \S+requirements-base\.txt lpc-checksum==\d+\.\d+\.\d+ imgtool==\d+\.\d+\.\d+$/m);
+    // The compiler's files come from the SDK's release by name, without asking GitHub's API for a list first.
+    const sdk = path.join(root, "zephyr-sdk-9.9.9");
+    expect(release.downloads()).toEqual(["sha256.sum", ...release.files.slice(0, 2)]);
+    expect(existsSync(path.join(sdk, "sdk_version"))).toBe(true);
+    expect(existsSync(path.join(sdk, "gnu", arm, "bin", `${arm}-gcc`))).toBe(true);
+    expect(existsSync(path.join(root, ".installed-v4.5.1"))).toBe(true);
+    expect(existsSync(path.join(sdk, `.installed-${arm}`))).toBe(true);
+    expect(existsSync(path.join(root, "sdk.tmp"))).toBe(false);
+    // Run again: everything is marked done, so nothing is run or downloaded.
     writeFileSync(log, "");
-    r = install(["--sdk", "arm-zephyr-eabi"], { DEPLOYABLE_ZEPHYR_DIR: root });
+    r = install(["--sdk", arm], env);
     expect(r.status).toBe(0);
     expect(readFileSync(log, "utf8")).toBe("");
-    // An Xtensa chip's compiler is named for the chip, with _zephyr-elf: the name the board's build asks for.
-    r = install(["--sdk", "xtensa-espressif_esp32_zephyr-elf"], { DEPLOYABLE_ZEPHYR_DIR: root });
+    expect(release.downloads()).toHaveLength(3);
+    // An Xtensa chip's compiler is named for the chip, with _zephyr-elf: the name the board's build asks for. It joins the SDK that is there.
+    r = install(["--sdk", esp32], env);
     expect(r.status, r.stdout + r.stderr).toBe(0);
-    expect(readFileSync(log, "utf8")).toMatch(/^west sdk install --no-hosttools --toolchains xtensa-espressif_esp32_zephyr-elf /m);
-    expect(install(["--sdk", "z80"], { DEPLOYABLE_ZEPHYR_DIR: root }).status).toBe(2);
-    expect(install(["--sdk", "x_zephyr-elf;rm"], { DEPLOYABLE_ZEPHYR_DIR: root }).status).toBe(2);
-    expect(install(["hal_stm32;rm"], { DEPLOYABLE_ZEPHYR_DIR: root }).status).toBe(2);
+    expect(release.downloads().slice(3)).toEqual(["sha256.sum", release.files[2]]);
+    expect(readdirSync(path.join(sdk, "gnu")).sort()).toEqual([arm, esp32]);
+    expect(install(["--sdk", "z80"], env).status).toBe(2);
+    expect(install(["--sdk", "x_zephyr-elf;rm"], env).status).toBe(2);
+    expect(install(["hal_stm32;rm"], env).status).toBe(2);
+  });
+  it.skipIf(!hasTools)("Zephyr: use no download that is not the file they know", () => {
+    const root = tmp("zephyr");
+    zephyrFakes(root);
+    const arm = "arm-zephyr-eabi";
+    const release = sdkRelease([arm]);
+    const env = { DEPLOYABLE_ZEPHYR_DIR: root, ...release.env };
+    // A compiler that is not the one the release's list names.
+    writeFileSync(path.join(release.dir, release.files[1]!), "something else");
+    let r = install(["--sdk", "arm"], env);
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).toMatch(/What was downloaded as toolchain_gnu_\S+ is not the file this installer knows \(checksum [0-9a-f]{64}, expected [0-9a-f]{64}\)\. It was not used\./);
+    expect(existsSync(path.join(root, "zephyr-sdk-9.9.9", "gnu"))).toBe(false);
+    expect(existsSync(path.join(root, "zephyr-sdk-9.9.9", `.installed-${arm}`))).toBe(false);
+    // The list itself is held to its own checksum, and a release nobody gave one for is not taken.
+    r = install(["--sdk", "arm"], { ...env, ZEPHYR_SDK_SUMS: "0".repeat(64) });
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).toMatch(/What was downloaded as sha256\.sum is not the file/);
+    r = install(["--sdk", "arm"], { ...env, ZEPHYR_SDK_SUMS: "" });
+    expect(r.status).toBe(1);
+    expect(r.stdout).toMatch(/Zephyr SDK 9\.9\.9 is not one this installer knows/);
+    // A compiler the release does not have for this computer.
+    r = install(["--sdk", "riscv"], env);
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).toMatch(/has no toolchain_gnu_\S+riscv64-zephyr-elf\.tar\.xz: no such compiler/);
+  });
+  describe.skipIf(!hasTools)("Zephyr: where an earlier Deployable installed another release", () => {
+    /** An install of 4.1.0 and a git that stands in for the real one: a tree's commit is in its .git/at, its changes in .git/changes. */
+    const older = (clone: string) => {
+      const root = tmp("zephyr"), bin = tmp("bin");
+      const commit = /v4\.5\.1\) COMMIT="\$\{ZEPHYR_COMMIT:-([0-9a-f]{40})\}"/.exec(readFileSync(path.join(PLUGIN, "install-zephyr.sh"), "utf8"))![1]!;
+      zephyrFakes(root);
+      const tree = path.join(root, "ws", "zephyr");
+      mkdirSync(path.join(tree, ".git"));
+      writeFileSync(path.join(tree, ".git", "at"), "7823374e872145b5bd018bfe447839eb36042611\n");
+      writeFileSync(path.join(tree, "old.txt"), "4.1.0");
+      writeFileSync(path.join(root, ".installed-v4.1.0"), "");
+      mkdirSync(path.join(root, "zephyr-sdk-0.17.0"));
+      script(path.join(bin, "git"), `case " $* " in
+*" clone "*) ${clone}; for last; do :; done; mkdir -p "$last/.git" "$last/scripts"; echo "manifest: {}" > "$last/west.yml"; echo 9.9.9 > "$last/SDK_VERSION"; : > "$last/scripts/requirements-base.txt"; echo ${commit} > "$last/.git/at" ;;
+*" rev-parse "*) cat "$2/.git/at" ;;
+*" status "*) cat "$2/.git/changes" 2>/dev/null; exit 0 ;;
+esac`);
+      return { root, tree, run: () => install([], { DEPLOYABLE_ZEPHYR_DIR: root, PATH: `${bin}${path.delimiter}${process.env.PATH}` }) };
+    };
+    const marks = (root: string) => readdirSync(root).filter((f) => f.startsWith(".installed"));
+    it("put the new one in its place, and take the compilers away that it does not use", () => {
+      const { root, tree, run } = older("true");
+      const r = run();
+      expect(r.status, r.stdout + r.stderr).toBe(0);
+      expect(existsSync(path.join(tree, "old.txt"))).toBe(false);
+      expect(marks(root)).toEqual([".installed-v4.5.1"]);
+      expect(readdirSync(root).filter((f) => /^ws|^zephyr-sdk/.test(f))).toEqual(["ws"]);
+    });
+    it("keep a tree that was changed by hand, beside the new one", () => {
+      const { root, tree, run } = older("true");
+      writeFileSync(path.join(tree, ".git", "changes"), " M kernel/sched.c\n");
+      const r = run();
+      expect(r.status, r.stdout + r.stderr).toBe(0);
+      const kept = readdirSync(root).find((f) => f.startsWith("ws-before-v4.5.1-"))!;
+      expect(readFileSync(path.join(root, kept, "zephyr", "old.txt"), "utf8")).toBe("4.1.0");
+      expect(r.stdout).toContain(`had changes of its own, so it was kept: ${path.join(root, kept)}`);
+      expect(existsSync(path.join(tree, "old.txt"))).toBe(false);
+    });
+    it("leave it whole where the new one cannot be fetched", () => {
+      const { root, tree, run } = older('echo "fatal: unable to access: Could not resolve host: github.com" >&2; exit 128');
+      expect(run().status).not.toBe(0);
+      expect(readFileSync(path.join(tree, "old.txt"), "utf8")).toBe("4.1.0");
+      expect(marks(root)).toEqual([".installed-v4.1.0"]);
+      expect(existsSync(path.join(root, "zephyr-sdk-0.17.0"))).toBe(true);
+    });
   });
   it.skipIf(!hasTools)("Zephyr: two runs at once take turns (each Claude window runs its own Deployable), and a lock left by a stopped run is taken over", () => {
     const root = tmp("zephyr");
@@ -374,13 +515,13 @@ describe.skipIf(!hasBash)("the installers", () => {
     mkdirSync(path.join(root, "ws", ".west"), { recursive: true });
     writeFileSync(path.join(root, "ws", ".west", "config"), "");
     const order = path.join(root, "order.log");
-    script(path.join(root, "venv", "bin", "west"), `echo "start $2" >> "${order}"; sleep 1; echo "end $2" >> "${order}"`);
+    script(path.join(root, "venv", "bin", "west"), `echo "start $1 $2" >> "${order}"; sleep 0.5; echo "end $1 $2" >> "${order}"`);
     const both = spawnSync("bash", ["-c", `bash "$1" hal_a & bash "$1" hal_b & wait`, "-", path.join(PLUGIN, "install-zephyr.sh")], { env: { ...process.env, DEPLOYABLE_ZEPHYR_DIR: root }, encoding: "utf8" });
     expect(both.status, both.stdout + both.stderr).toBe(0);
     const lines = readFileSync(order, "utf8").trim().split("\n");
-    expect(lines).toHaveLength(4);
-    // Never two at once: each run ends before the next starts.
-    expect([lines[0]!.split(" ")[0], lines[1]!.split(" ")[0], lines[2]!.split(" ")[0], lines[3]!.split(" ")[0]]).toEqual(["start", "end", "start", "end"]);
+    // Never two at once: each step ends before the next starts, and a run's two steps (the module, the Python packages it names) come together.
+    expect(lines.map((l) => l.split(" ")[0])).toEqual(["start", "end", "start", "end", "start", "end", "start", "end"]);
+    expect(lines.filter((l) => l.startsWith("start")).map((l) => l.split(" ")[1])).toEqual(["update", "packages", "update", "packages"]);
     expect(both.stdout).toMatch(/Another install is running in .*; waiting for it to finish/);
     expect(existsSync(path.join(root, ".install.lock"))).toBe(false);
     // A run killed when its caller gave up leaves its lock behind: the next run takes it over at once.
@@ -388,14 +529,14 @@ describe.skipIf(!hasBash)("the installers", () => {
     writeFileSync(path.join(root, ".install.lock", "owner"), `999999999 ${os.hostname()}\n`);
     const after = spawnSync("bash", [path.join(PLUGIN, "install-zephyr.sh"), "hal_c"], { env: { ...process.env, DEPLOYABLE_ZEPHYR_DIR: root }, encoding: "utf8", timeout: 10_000 });
     expect(after.status, after.stdout + after.stderr).toBe(0);
-    expect(readFileSync(order, "utf8")).toMatch(/start hal_c\nend hal_c\n$/);
+    expect(readFileSync(order, "utf8")).toMatch(/start update hal_c\nend update hal_c\nstart packages pip\nend packages pip\n$/);
   });
   it("Zephyr: a failed step leaves no mark of a complete install", () => {
     const root = tmp("zephyr");
     zephyrFakes(root);
     script(path.join(root, "venv", "bin", "pip"), "exit 1");
     expect(install([], { DEPLOYABLE_ZEPHYR_DIR: root }).status).not.toBe(0);
-    expect(existsSync(path.join(root, ".installed-v4.1.0"))).toBe(false);
+    expect(readdirSync(root).filter((f) => f.startsWith(".installed"))).toEqual([]);
   });
   it("Renode: keep a copy installed before the mark existed when it starts, without downloading", () => {
     const root = path.join(tmp("renode"), "renode");
@@ -415,11 +556,10 @@ describe.skipIf(!hasBash)("installs started by Deployable", () => {
 sleep 0.6
 root="$DEPLOYABLE_ZEPHYR_DIR"
 mkdir -p "$root/ws/zephyr" "$root/ws/.west"
-[ -e "$root/ws/zephyr/boards" ] || ln -s "${TREE}/boards" "$root/ws/zephyr/boards"
-[ -e "$root/ws/zephyr/soc" ] || ln -s "${TREE}/soc" "$root/ws/zephyr/soc"
+for d in boards soc modules cmake; do [ -e "$root/ws/zephyr/$d" ] || ln -s "${TREE}/$d" "$root/ws/zephyr/$d"; done
 [ -e "$root/ws/zephyr/west.yml" ] || cp "${TREE}/west.yml" "$root/ws/zephyr/west.yml"
-touch "$root/ws/.west/config" "$root/.installed-v4.1.0"
-if [ "$1" = --sdk ]; then sdk="$root/zephyr-sdk-0.17.0"; mkdir -p "$sdk/$2/bin"; echo 0.17.0 > "$sdk/sdk_version"; printf '#!/bin/sh\n' > "$sdk/$2/bin/$2-gcc"; touch "$root/.installed-sdk-$2"; exit 0; fi
+touch "$root/ws/.west/config" "$root/.installed-v4.5.1"
+if [ "$1" = --sdk ]; then sdk="$root/zephyr-sdk-1.0.1"; mkdir -p "$sdk/gnu/$2/bin"; echo 1.0.1 > "$sdk/sdk_version"; printf '#!/bin/sh\n' > "$sdk/gnu/$2/bin/$2-gcc"; touch "$sdk/.installed-$2"; exit 0; fi
 for m in "$@"; do case "$m" in hal_*) mkdir -p "$root/ws/modules/hal/\${m#hal_}" && touch "$root/ws/modules/hal/\${m#hal_}/x";; *) d="$root/ws/modules/hal/$m"; [ "$m" = picolibc ] && d="$root/ws/modules/lib/$m"; mkdir -p "$d" && touch "$d/x";; esac; done`);
     process.argv[1] = path.join(dir, "deployable-connector.cjs");
     return log;
@@ -455,7 +595,7 @@ for m in "$@"; do case "$m" in hal_*) mkdir -p "$root/ws/modules/hal/\${m#hal_}"
     expect(toolchainProblem("nucleo_g431rb")).toMatch(/install-zephyr\.sh --sdk arm-zephyr-eabi/);
     expect(await ensureToolchain("nucleo_g431rb")).toBeUndefined();
     expect(runs(log).at(-1)).toBe("run --sdk arm-zephyr-eabi");
-    expect(toolchainEnv("nucleo_g431rb")).toEqual({ ZEPHYR_TOOLCHAIN_VARIANT: "zephyr", ZEPHYR_SDK_INSTALL_DIR: path.join(process.env.DEPLOYABLE_ZEPHYR_DIR!, "zephyr-sdk-0.17.0") });
+    expect(toolchainEnv("nucleo_g431rb")).toEqual({ ZEPHYR_TOOLCHAIN_VARIANT: "zephyr", ZEPHYR_SDK_INSTALL_DIR: path.join(process.env.DEPLOYABLE_ZEPHYR_DIR!, "zephyr-sdk-1.0.1") });
     expect(await ensureToolchain("bbc_microbit_v2")).toBeUndefined();
     expect(runs(log)).toHaveLength(2);
   });
@@ -733,7 +873,7 @@ Traceback (most recent call last):
 Exception: Failed to fetch: 403, {"message":"GitHub access to this repository is not enabled for this session. If this session has an add_repo tool, call it now to request access."}`;
   it("names the refusal and the host, with no traceback and none of the reply's own words", () => {
     const line = installFailure(TRACE);
-    expect(line).toBe("the download from api.github.com (the Zephyr SDK's releases) was refused: HTTP 403 (this machine's network does not allow it)");
+    expect(line).toBe("the download from github.com (the Zephyr SDK's releases) was refused: HTTP 403 (this machine's network does not allow it)");
     expect(line).not.toMatch(/Traceback|File "|add_repo|message/);
     expect(line.split("\n")).toHaveLength(1);
   });
@@ -746,6 +886,92 @@ Exception: Failed to fetch: 403, {"message":"GitHub access to this repository is
     expect(installFailure("tar: write error: No space left on device")).toBe("the disk is full (no space left on device)");
     expect(installFailure("")).toBe("the installer stopped without saying why");
     expect(installFailure(`x\n${"y".repeat(500)}`).length).toBeLessThanOrEqual(201);
+  });
+});
+
+describe.skipIf(!hasBash)("the libraries a build went without", () => {
+  /** A Zephyr with four libraries in its list and none of them fetched, and a stand-in installer that puts the named ones there. */
+  const zephyr = (fetch = "") => {
+    delete process.env.ZEPHYR_BASE;
+    forgetInstallFailures();
+    const own = process.env.DEPLOYABLE_ZEPHYR_DIR!;
+    mkdirSync(path.join(own, "ws", "zephyr"), { recursive: true });
+    writeFileSync(path.join(own, "ws", "zephyr", "west.yml"), `manifest:\n  projects:\n${["mbedtls:modules/crypto/mbedtls", "tf-psa-crypto:modules/crypto/tf-psa-crypto", "hal_st:modules/hal/st", "lvgl:modules/lib/gui/lvgl"].map((x) => `    - name: ${x.split(":")[0]}\n      path: ${x.split(":")[1]}\n`).join("")}`);
+    writeFileSync(path.join(own, ".installed-v4.5.1"), "");
+    const dir = tmp("plugin");
+    const log = path.join(dir, "runs.log");
+    script(path.join(dir, "install-zephyr.sh"), `echo "$*" >> "${log}"\n${fetch || `for m in "$@"; do case "$m" in hal_st) d=hal/st;; lvgl) d=lib/gui/lvgl;; *) d=crypto/$m;; esac; mkdir -p "$DEPLOYABLE_ZEPHYR_DIR/ws/modules/$d"; touch "$DEPLOYABLE_ZEPHYR_DIR/ws/modules/$d/CMakeLists.txt"; done`}`);
+    process.argv[1] = path.join(dir, "deployable-connector.cjs");
+    return { own, runs: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []) };
+  };
+  /** A build that fails naming one library after another, and passes once it names no more. */
+  const build = (...asks: string[][]) => {
+    let at = 0;
+    const next = async () => ({ ok: at >= asks.length, needs: asks[at++] ?? [] });
+    return { next, made: () => at };
+  };
+  it("are never a maker's closed files without the person's yes to that maker's licence, and never in their own Zephyr", async () => {
+    const z = zephyr(`echo -n fw > "$DEPLOYABLE_ZEPHYR_DIR/ws/modules/hal/st/zephyr/blobs/fw.bin"`);
+    const at = path.join(z.own, "ws", "modules", "hal", "st", "zephyr");
+    const base = path.join(z.own, "ws", "zephyr");
+    mkdirSync(path.join(at, "blobs"), { recursive: true });
+    writeFileSync(path.join(at, "blobs", "licence.txt"), "ACME SOFTWARE LICENSE AGREEMENT\nYou agree to everything.\n");
+    writeFileSync(path.join(at, "module.yml"), `name: hal_st\nblobs:\n  - path: fw.bin\n    sha256: ${createHash("sha256").update("fw").digest("hex")}\n    license-path: zephyr/blobs/licence.txt\n`);
+    const failed = `Blob for path "${path.join(at, "blobs", "fw.bin")}" missing. Update with: west blobs fetch hal_st`;
+    expect(await ensureClosedFiles(base, failed)).toEqual({});
+    expect(await ensureClosedFiles(base, failed, "hal_nxp")).toEqual({});
+    expect(await ensureClosedFiles(base, failed, "yes")).toEqual({});
+    expect(z.runs()).toEqual([]);
+    // One tree is Deployable's; a copy of it elsewhere is the person's.
+    const theirs = path.join(tmp("theirs"), "ws");
+    mkdirSync(theirs);
+    symlinkSync(base, path.join(theirs, "zephyr"));
+    symlinkSync(path.join(z.own, "ws", "modules"), path.join(theirs, "modules"));
+    expect(await ensureClosedFiles(path.join(theirs, "zephyr"), failed.replace(path.join(z.own, "ws"), theirs), "hal_st")).toEqual({});
+    expect(z.runs()).toEqual([]);
+    expect((await ensureClosedFiles(base, failed, "hal_st")).fetched).toContain("which the person agreed to");
+    expect(z.runs()).toEqual(["--maker-files hal_st"]);
+    expect(await ensureClosedFiles(base, failed, "hal_st")).toEqual({});
+  });
+  it("are fetched round by round, as the build with the first of them names the next", async () => {
+    const z = zephyr();
+    const b = build(["MBEDTLS"], ["TF_PSA_CRYPTO"]);
+    const got = await buildWithLibraries(await b.next(), b.next, (f) => f.needs);
+    expect(got).toMatchObject({ result: { ok: true }, fetched: ["mbedtls", "tf-psa-crypto"] });
+    expect(got.problem).toBeUndefined();
+    expect(z.runs()).toEqual(["mbedtls", "tf-psa-crypto"]);
+    expect(b.made()).toBe(3);
+  });
+  it("are fetched once: a build that fails for another reason, or names one that is there, is not made again", async () => {
+    const z = zephyr();
+    const b = build(["HAL_ST"], ["HAL_ST"], ["HAL_ST"]);
+    const got = await buildWithLibraries(await b.next(), b.next, (f) => f.needs);
+    expect(got).toMatchObject({ result: { ok: false }, fetched: ["hal_st"] });
+    expect(b.made()).toBe(2);
+    const other = build([], []);
+    expect(await buildWithLibraries(await other.next(), other.next, () => [])).toMatchObject({ result: { ok: false }, fetched: [] });
+    expect(await buildWithLibraries({ ok: false as boolean }, async () => ({ ok: true }), () => ["NO_SUCH_LIBRARY"])).toEqual({ result: { ok: false }, fetched: [], files: [] });
+    expect(z.runs()).toEqual(["hal_st"]);
+  });
+  it("say why where one could not be fetched, and leave the failed build as it was", async () => {
+    zephyr(`echo "fatal: unable to access 'https://github.com/zephyrproject-rtos/lvgl/': The requested URL returned error: 403"; exit 1`);
+    const b = build(["LVGL"], []);
+    const got = await buildWithLibraries(await b.next(), b.next, (f) => f.needs);
+    expect(got).toMatchObject({ result: { ok: false }, fetched: [] });
+    expect(got.problem).toMatch(/^The code needs lvgl, which could not be fetched from github\.com: .*HTTP 403/);
+    expect(b.made()).toBe(1);
+    forgetInstallFailures();
+  });
+  it("are named with the command, and nothing is changed, in a Zephyr the person set up", async () => {
+    const z = zephyr();
+    const theirs = path.join(tmp("theirs"), "zephyr");
+    mkdirSync(theirs, { recursive: true });
+    writeFileSync(path.join(theirs, "west.yml"), readFileSync(path.join(z.own, "ws", "zephyr", "west.yml"), "utf8"));
+    process.env.ZEPHYR_BASE = theirs;
+    const got = await buildWithLibraries({ ok: false as boolean }, async () => ({ ok: true }), () => ["LVGL"]);
+    expect(got).toMatchObject({ result: { ok: false }, fetched: [] });
+    expect(got.problem).toMatch(/It is the person's own Zephyr, so nothing was changed in it: `west update lvgl`/);
+    expect(z.runs()).toEqual([]);
   });
 });
 
@@ -782,10 +1008,9 @@ describe.skipIf(!hasBash)("an install that failed", () => {
     const dir = tmp("plugin");
     script(path.join(dir, "install-zephyr.sh"), `root="$DEPLOYABLE_ZEPHYR_DIR"
 mkdir -p "$root/ws/zephyr" "$root/ws/.west"
-[ -e "$root/ws/zephyr/boards" ] || ln -s "${TREE}/boards" "$root/ws/zephyr/boards"
-[ -e "$root/ws/zephyr/soc" ] || ln -s "${TREE}/soc" "$root/ws/zephyr/soc"
+for d in boards soc modules cmake; do [ -e "$root/ws/zephyr/$d" ] || ln -s "${TREE}/$d" "$root/ws/zephyr/$d"; done
 [ -e "$root/ws/zephyr/west.yml" ] || cp "${TREE}/west.yml" "$root/ws/zephyr/west.yml"
-touch "$root/ws/.west/config" "$root/.installed-v4.1.0"
+touch "$root/ws/.west/config" "$root/.installed-v4.5.1"
 [ "$#" -eq 0 ] || { echo "fatal: unable to access 'https://github.com/zephyrproject-rtos/hal_nordic/': The requested URL returned error: 403"; exit 1; }`);
     process.argv[1] = path.join(dir, "deployable-connector.cjs");
     expect(await ensureZephyr()).toBeUndefined();
@@ -802,11 +1027,11 @@ describe.skipIf(!hasBash)("the Zephyr installer's own safeguards", () => {
   const text = readFileSync(path.join(PLUGIN, "install-zephyr.sh"), "utf8");
   it("pins west, checks the commit that was cloned, and starts python without the current folder", () => {
     expect(text).toMatch(/^WEST_VERSION="\d+\.\d+\.\d+"$/m);
-    expect(text).toMatch(/pip" install --quiet "west==\$WEST_VERSION"/);
+    expect(text).toMatch(/^ {2}tools=\("west==\$WEST_VERSION"\)$/m);
     expect(text).not.toMatch(/pip" install --quiet west\b/);
-    expect(text).toMatch(/v4\.1\.0\) COMMIT="\$\{ZEPHYR_COMMIT:-[0-9a-f]{40}\}"/);
+    expect(text).toMatch(/v4\.5\.1\) COMMIT="\$\{ZEPHYR_COMMIT:-[0-9a-f]{40}\}"/);
     expect(text).toMatch(/rev-parse HEAD/);
-    expect(text).toMatch(/python3 -I -m venv/);
+    expect(text).toMatch(/"\$p" -I -m venv/);
     expect(text).toMatch(/^cd "\$ROOT"$/m);
     expect(readFileSync(path.join(PLUGIN, "install-renode.sh"), "utf8")).toMatch(/^cd "\$tmp"$/m);
   });
@@ -821,7 +1046,7 @@ describe.skipIf(!hasBash)("the Zephyr installer's own safeguards", () => {
     const env = { ...process.env, DEPLOYABLE_ZEPHYR_DIR: root, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
     const r = spawnSync("bash", [path.join(PLUGIN, "install-zephyr.sh")], { env, encoding: "utf8" });
     expect(r.status, r.stdout + r.stderr).toBe(1);
-    expect(r.stdout).toMatch(/is not release v4\.1\.0 as this installer knows it \(commit 0+bad, expected [0-9a-f]{40}\)\. Nothing was installed\./);
+    expect(r.stdout).toMatch(/is not release v4\.5\.1 as this installer knows it \(commit 0+bad, expected [0-9a-f]{40}\)\. Nothing was installed\./);
     expect(existsSync(path.join(root, "ws"))).toBe(false);
     expect(existsSync(path.join(root, "ws.tmp"))).toBe(false);
     expect(readdirSync(root).filter((f) => f.startsWith(".installed"))).toEqual([]);
@@ -886,5 +1111,24 @@ CMake Error at /home/user/.deployable/zephyr/ws/zephyr/cmake/modules/kconfig.cma
     expect(led).not.toContain("pwm-leds");
     expect(explainBuildFailure("error: 'DT_N_NODELABEL_usart9_P_status' undeclared", "nucleo_g431rb")).toContain("node label usart9");
     expect(explainBuildFailure("src/main.c:3:1: error: expected ';' before '}' token")).toBe("");
+  });
+  it("names the property a driver reads and the node is not given, once for each", () => {
+    const line = "error: 'DT_N_S_soc_S_spi_40003000_S_enc28j60_0_P_local_mac_address_IDX_0' undeclared here (not in a function)";
+    const why = explainBuildFailure(`${line}\n${line}`, "nrf52840dk/nrf52840");
+    expect(why).toBe("The driver of the devicetree node enc28j60@0 reads its property local-mac-address, which the node is not given. Add it to the node in boards/nrf52840dk_nrf52840.overlay; dts/bindings in the Zephyr tree says what it means.");
+  });
+  it("says that a program does not fit, by how much and in what", () => {
+    const over = (region: string, n: number) => explainBuildFailure(`ld.bfd: zephyr/zephyr_pre0.elf section \`noinit' will not fit in region \`${region}'\nld.bfd: region \`${region}' overflowed by ${n} bytes`, "nucleo_g431rb");
+    expect(over("RAM", 7364)).toMatch(/^The program does not fit: it needs 7,364 bytes more RAM than nucleo_g431rb has for it\. .*CONFIG_MAIN_STACK_SIZE/);
+    expect(over("FLASH", 120)).toMatch(/^The program does not fit: it needs 120 bytes more flash than nucleo_g431rb has for it\./);
+  });
+  it("names the settings a misspelt one is near to, from the tree itself", () => {
+    const base = path.join(tmp("near"), "zephyr");
+    mkdirSync(path.join(base, "lib"), { recursive: true });
+    writeFileSync(path.join(base, "VERSION"), "VERSION_MAJOR = 4\nVERSION_MINOR = 5\nPATCHLEVEL = 1\n");
+    writeFileSync(path.join(base, "lib", "Kconfig"), "config ZVFS_OPEN_MAX\n\tint \"Maximum number of open files\"\n\nconfig OTHER\n\tbool \"Other\"\n");
+    process.env.ZEPHYR_BASE = base;
+    expect(explainBuildFailure("/work/fw/prj.conf:7: warning: attempt to assign the value '16' to the undefined symbol OPEN_MAX", "nucleo_g431rb"))
+      .toContain("prj.conf line 7 sets CONFIG_OPEN_MAX, which does not exist in this Zephyr (it has CONFIG_ZVFS_OPEN_MAX): check its spelling");
   });
 });

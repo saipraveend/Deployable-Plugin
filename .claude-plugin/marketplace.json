@@ -11,7 +11,109 @@
       "name": "deployable",
       "source": "./plugin",
       "description": "Write, build, run and check firmware from inside your coding agent, held to what you asked for.",
-      "version": "0.5.0"
+      "version": "0.6.0"
+    },
+    {
+      "name": "nordic-docs",
+      "source": "./makers",
+      "strict": false,
+      "description": "Nordic Semiconductor's own documentation server for coding agents, run by Nordic Semiconductor and not by Deployable: its chips' documentation and the nRF Connect SDK. Sign in with a free myNordic account (/mcp). What you ask goes to Nordic Semiconductor.",
+      "version": "1.0.0",
+      "category": "documentation",
+      "mcpServers": {
+        "nordic": {
+          "type": "http",
+          "url": "https://aidev.nordicsemi.com/mcp"
+        }
+      }
+    },
+    {
+      "name": "espressif-docs",
+      "source": "./makers",
+      "strict": false,
+      "description": "Espressif's own documentation server for coding agents, run by Espressif and not by Deployable: data sheets, technical reference manuals and the ESP-IDF guide. Sign in with GitHub or WeChat (/mcp). What you ask goes to Espressif.",
+      "version": "1.0.0",
+      "category": "documentation",
+      "mcpServers": {
+        "espressif": {
+          "type": "http",
+          "url": "https://mcp.espressif.com/docs"
+        }
+      }
+    },
+    {
+      "name": "nxp-docs",
+      "source": "./makers",
+      "strict": false,
+      "description": "NXP's own documentation server for coding agents, run by NXP and not by Deployable: its documentation. Sign in with a free NXP account (/mcp). What you ask goes to NXP.",
+      "version": "1.0.0",
+      "category": "documentation",
+      "mcpServers": {
+        "nxp": {
+          "type": "http",
+          "url": "https://mcp.gw.ext.nxp.com/mcp"
+        }
+      }
+    },
+    {
+      "name": "silabs-docs",
+      "source": "./makers",
+      "strict": false,
+      "description": "Silicon Labs's own documentation server for coding agents, run by Silicon Labs and not by Deployable: its documentation, SDKs and application notes. Sign in as its page shows (/mcp). What you ask goes to Silicon Labs.",
+      "version": "1.0.0",
+      "category": "documentation",
+      "mcpServers": {
+        "silabs": {
+          "type": "http",
+          "url": "https://silabs.mcp.kapa.ai"
+        }
+      }
+    },
+    {
+      "name": "renesas-docs",
+      "source": "./makers",
+      "strict": false,
+      "description": "Renesas's own documentation server for coding agents, run by Renesas and not by Deployable: its product catalogue, documentation and lifecycle data. It needs no account. What you ask goes to Renesas.",
+      "version": "1.0.0",
+      "category": "documentation",
+      "mcpServers": {
+        "renesas": {
+          "type": "http",
+          "url": "https://api.renesas.com/mcp"
+        }
+      }
+    },
+    {
+      "name": "microchip-docs",
+      "source": "./makers",
+      "strict": false,
+      "description": "Microchip's own documentation server for coding agents, run by Microchip and not by Deployable: technical documentation, code examples and product data. It needs no account. What you ask goes to Microchip.",
+      "version": "1.0.0",
+      "category": "documentation",
+      "mcpServers": {
+        "microchip-docs": {
+          "type": "http",
+          "url": "https://ai.microchip.com/tools/mplabdocs/mcp"
+        },
+        "microchip-products": {
+          "type": "http",
+          "url": "https://api.microchip.com/mcp/resources"
+        }
+      }
+    },
+    {
+      "name": "zephyr-docs",
+      "source": "./makers",
+      "strict": false,
+      "description": "The Zephyr project's own documentation server for coding agents, run by the Zephyr project and not by Deployable: Zephyr's documentation, drivers, bindings and settings. Sign in as its page shows, if it asks (/mcp). What you ask goes to the Zephyr project.",
+      "version": "1.0.0",
+      "category": "documentation",
+      "mcpServers": {
+        "zephyr": {
+          "type": "http",
+          "url": "https://zephyrproject.mcp.kapa.ai"
+        }
+      }
     }
   ]
 }

@@ -3,7 +3,9 @@ import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DATA_NOTE, cleanOutput, shownData } from "./clean.js";
+import { askText, closedFiles, fetchedText, isThere, needNoYes } from "./closed.js";
 import { run, tail, type RunResult } from "./exec.js";
+import { movedIn, movedText, settingsNear } from "./moved.js";
 
 export const BUILD_SYSTEMS = ["platformio", "zephyr", "espidf", "cmake", "make", "cargo", "arduino-cli"] as const;
 export type BuildSystem = (typeof BUILD_SYSTEMS)[number];
@@ -156,8 +158,10 @@ export const zephyrRoot = (): string => path.resolve(process.env.DEPLOYABLE_ZEPH
 /** Deployable's own Renode: where its installer puts it (DEPLOYABLE_RENODE_DIR, else ~/.deployable/renode). */
 export const renodeRoot = (): string => path.resolve(process.env.DEPLOYABLE_RENODE_DIR || path.join(home(), ".deployable", "renode"));
 /** The Zephyr release the installer installs; the file it writes as its last step says that release is complete. */
-const zephyrRelease = () => process.env.ZEPHYR_VERSION || "v4.1.0";
+const zephyrRelease = () => process.env.ZEPHYR_VERSION || "v4.5.1";
 const zephyrDone = (root: string) => existsSync(path.join(root, `.installed-${zephyrRelease()}`));
+/** A complete install of another release, by an earlier Deployable: it is replaced, and still works until it is. */
+const olderZephyr = (root: string): string | undefined => list(root).map((f) => /^\.installed-(v\d[\w.]*)$/.exec(f)?.[1]).find((v) => v && v !== zephyrRelease());
 /** A workspace that is usable: complete by the installer's own mark, or (set up before the mark existed, or by hand) initialised by west. */
 const zephyrUsable = (root: string) => zephyrDone(root) || (existsSync(path.join(root, "ws", "zephyr", "west.yml")) && existsSync(path.join(root, "ws", ".west", "config")));
 const list = (dir: string): string[] => { try { return readdirSync(dir); } catch { return []; } };
@@ -189,7 +193,8 @@ export function findZephyr(): string | undefined {
   return process.env.ZEPHYR_BASE;
 }
 
-const beside = (name: string): string | undefined => {
+/** A file that ships beside the connector. */
+export const beside = (name: string): string | undefined => {
   const file = path.join(path.dirname(process.argv[1] ?? ""), name);
   return existsSync(file) ? file : undefined;
 };
@@ -237,6 +242,8 @@ function installOnce(script: string, args: string[], timeoutMs: number, onOutput
     lanes.set(script, promise);
     void promise.then((r) => {
       finished++;
+      // What was read of the tree may be of the one this install replaced.
+      for (const index of [boardIndexes, socIndexes, kconfigs, renames]) index.clear();
       jobs.delete(key);
       if (lanes.get(script) === promise) lanes.delete(script);
       if (r.exitCode === 0) failures.delete(key); else failures.set(key, { at: Date.now(), result: r });
@@ -284,7 +291,7 @@ export function installFailure(output: string, requested?: string): string {
   // A download that was answered with a refusal: the status and the host say all there is to say.
   const status = /(?:Failed to fetch:?|The requested URL returned error:?|HTTP Error|HTTP error|HTTP status(?: code)?|status code|returned HTTP)\s*:?\s*(\d{3})\b/i.exec(text) ?? /\bcurl: \(\d+\)[^\n]*?\b(\d{3})\b/.exec(text);
   if (status) {
-    const from = host(text.slice(0, status.index + status[0].length)) ?? host(text) ?? (/sdk/i.test(text) ? "api.github.com (the Zephyr SDK's releases)" : undefined);
+    const from = host(text.slice(0, status.index + status[0].length)) ?? host(text) ?? (/sdk/i.test(text) ? "github.com (the Zephyr SDK's releases)" : undefined);
     const code = Number(status[1]);
     const how = code === 401 || code === 403 || code === 407 ? "was refused" : code === 404 ? "was not found" : "failed";
     return `the download${from ? ` from ${from}` : ""} ${how}: HTTP ${code}${code === 403 || code === 407 ? " (this machine's network does not allow it)" : ""}`;
@@ -377,6 +384,13 @@ export function parseYaml(text: string): Yaml {
       const m = /^([^:]+?):(?:\s+(.*))?$/.exec(lines[i]!.text);
       i++;
       if (!m) continue;
+      // A text over several lines (full_name: >-), set in below its key.
+      if (/^[|>][+-]?\d?$/.test(m[2] ?? "")) {
+        const said: string[] = [];
+        while (i < lines.length && lines[i]!.indent > indent) said.push(lines[i++]!.text);
+        out[m[1]!] = said.join(m[2]!.startsWith("|") ? "\n" : " ");
+        continue;
+      }
       const next = lines[i];
       out[m[1]!] = m[2] ? value(m[2]) : next && (next.indent > indent || (next.indent === indent && item(next.text))) ? block(next.indent) : "";
     }
@@ -385,12 +399,12 @@ export function parseYaml(text: string): Yaml {
   return lines.length ? block(lines[0]!.indent) : {};
 }
 
-const field = (y: Yaml | undefined, key: string): Yaml | undefined => (y && typeof y === "object" && !Array.isArray(y) ? y[key] : undefined);
-const items = (y: Yaml | undefined): Yaml[] => (Array.isArray(y) ? y : []);
-const text = (y: Yaml | undefined): string => (typeof y === "string" ? y : "");
+export const field = (y: Yaml | undefined, key: string): Yaml | undefined => (y && typeof y === "object" && !Array.isArray(y) ? y[key] : undefined);
+export const items = (y: Yaml | undefined): Yaml[] => (Array.isArray(y) ? y : []);
+export const text = (y: Yaml | undefined): string => (typeof y === "string" ? y : "");
 
 /** A variant's name is its path below the SoC or processor: a variant of a variant is "sense/uf2". */
-interface BoardEntry { dir: string; socs: { name: string; variants: { name: string; cluster?: string }[] }[] }
+interface BoardEntry { dir: string; full: string; maker: string; revisions: string[]; socs: { name: string; variants: { name: string; cluster?: string }[] }[] }
 interface SocEntry { dir: string; series?: string; clusters: string[] }
 const boardIndexes = new Map<string, Map<string, BoardEntry>>();
 const socIndexes = new Map<string, Map<string, SocEntry>>();
@@ -422,7 +436,8 @@ function boardIndex(base: string): Map<string, BoardEntry> {
             const cluster = text(field(v, "cpucluster"));
             return variantPaths([v]).map((p) => ({ name: p, ...(cluster ? { cluster } : {}) }));
           });
-          if (name) index!.set(name, { dir, socs: items(field(b, "socs")).map((s) => ({ name: text(field(s, "name")), variants: variants(s) })) });
+          const revisions = items(field(field(b, "revision"), "revisions")).map((r) => text(field(r, "name"))).filter(Boolean);
+          if (name) index!.set(name, { dir, full: text(field(b, "full_name")) || name, maker: text(field(b, "vendor")), revisions, socs: items(field(b, "socs")).map((s) => ({ name: text(field(s, "name")), variants: variants(s) })) });
         }
       } else if (depth < 4 && !f.includes(".")) walk(full, depth + 1);
     }
@@ -437,6 +452,25 @@ export function zephyrBoardNames(base: string): string[] {
   return [...boardIndex(base).keys()];
 }
 
+/** A board of the tree: Zephyr's name and its maker's, its versions, and the names a build can be made as. */
+export interface BoardRow { name: string; full: string; maker: string; revisions: string[]; targets: string[] }
+
+/** Every board the tree has. */
+export function zephyrBoardRows(base: string): BoardRow[] {
+  return [...boardIndex(base)].map(([name, e]) => ({ name, full: e.full, maker: e.maker, revisions: e.revisions, targets: buildable(e, name, targetsOf(base, name, e)) }));
+}
+
+const renames = new Map<string, Map<string, string>>();
+
+/** The names the tree still takes for boards that were given another name, with that name (boards/deprecated.cmake). */
+export function renamedBoards(base: string): Map<string, string> {
+  const known = renames.get(base);
+  if (known) return known;
+  const read = new Map([...readText(path.join(base, "boards", "deprecated.cmake")).matchAll(/^\s*set\(\s*([\w/@.-]+)_DEPRECATED\s+([\w/@.-]+)\s*\)/gm)].map((m) => [m[1]!, m[2]!]));
+  renames.set(base, read);
+  return read;
+}
+
 /** The tree's version ("4.1.0"), from its VERSION file; undefined where there is none. */
 export function zephyrVersion(base: string): string | undefined {
   const v = readText(path.join(base, "VERSION"));
@@ -445,7 +479,7 @@ export function zephyrVersion(base: string): string | undefined {
 }
 
 /** Every SoC the tree has, by name, with the folder of the soc.yml that lists it (soc/<maker>/...). Read once per tree. */
-function socIndex(base: string): Map<string, SocEntry> {
+export function socIndex(base: string): Map<string, SocEntry> {
   let index = socIndexes.get(base);
   if (index) return index;
   index = new Map();
@@ -476,29 +510,105 @@ function socIndex(base: string): Map<string, SocEntry> {
  * The Zephyr module that holds the drivers of each maker's chips, by the folder of soc/ their SoC is described in.
  * Zephyr's own names; an empty name is a chip Zephyr's own drivers cover (the emulated Stellaris of qemu_cortex_m3).
  */
-const SOC_MODULE: Record<string, string> = { st: "hal_stm32", nordic: "hal_nordic", nxp: "hal_nxp", espressif: "hal_espressif", raspberrypi: "hal_rpi_pico", ti: "hal_ti", "ti/lm3s6965": "", silabs: "hal_silabs", infineon: "hal_infineon", renesas: "hal_renesas", microchip: "hal_microchip", "microchip/miv": "", atmel: "hal_atmel", gd: "hal_gigadevice", adi: "hal_adi", ambiq: "hal_ambiq", nuvoton: "hal_nuvoton", wch: "hal_wch", telink: "hal_telink", openisa: "hal_openisa", quicklogic: "hal_quicklogic" };
+const SOC_MODULE: Record<string, string> = { st: "hal_stm32", oct: "hal_stm32", nordic: "hal_nordic", nxp: "hal_nxp", espressif: "hal_espressif", raspberrypi: "hal_rpi_pico", ti: "hal_ti", "ti/lm3s6965": "", silabs: "hal_silabs", infineon: "hal_infineon", renesas: "hal_renesas", microchip: "hal_microchip", "microchip/miv": "", atmel: "hal_atmel", gd: "hal_gigadevice", adi: "hal_adi", ambiq: "hal_ambiq", nuvoton: "hal_nuvoton", wch: "hal_wch", telink: "hal_telink", openisa: "hal_openisa", quicklogic: "hal_quicklogic", bflb: "hal_bouffalolab", realtek: "hal_realtek", "realtek/ec": "", sifli: "hal_sifli", "intel/intel_ish": "hal_intel" };
+
+/** One "config" of a Kconfig file: what it selects, and the text defaults it gives, each with the condition it holds under. */
+interface KconfigSymbol { selects: { name: string; when?: string }[]; defaults: { value: string; when?: string }[] }
+const kconfigs = new Map<string, Map<string, KconfigSymbol>>();
+
+/** The configs in Kconfig files, those of one name put together (a chip is described in Kconfig.soc and again in Kconfig). */
+export function parseKconfig(files: string[], into: Map<string, KconfigSymbol> = new Map()): Map<string, KconfigSymbol> {
+  for (const f of files) {
+    let cur: KconfigSymbol | undefined;
+    for (const line of readText(f).replace(/\\\r?\n/g, " ").split(/\r?\n/)) {
+      const config = /^\s*(?:menu)?config\s+(\w+)/.exec(line);
+      if (config) { cur = into.get(config[1]!) ?? { selects: [], defaults: [] }; into.set(config[1]!, cur); continue; }
+      const select = /^\s*select\s+(\w+)(?:\s+if\s+(.+))?$/.exec(line.replace(/\s+#.*$/, "").trimEnd());
+      if (select) { cur?.selects.push({ name: select[1]!, ...(select[2] ? { when: select[2] } : {}) }); continue; }
+      const def = /^\s*default\s+"([^"]*)"(?:\s+if\s+(.+))?$/.exec(line.trimEnd());
+      if (def) cur?.defaults.push({ value: def[1]!, ...(def[2] ? { when: def[2] } : {}) });
+    }
+  }
+  return into;
+}
+
+/** Whether a Kconfig condition (names, !, &&, ||, brackets) holds where the names in `on` are set. One that compares values is not decided here and does not hold. */
+export function kconfigHolds(when: string | undefined, on: Set<string>): boolean {
+  if (!when) return true;
+  const tokens = when.match(/&&|\|\||[!()]|\w+|\S/g) ?? [];
+  let i = 0;
+  let known = true;
+  const one = (): boolean => {
+    const t = tokens[i++];
+    if (t === "!") return !one();
+    if (t === "(") { const v = any(); if (tokens[i++] !== ")") known = false; return v; }
+    if (!t || !/^\w+$/.test(t)) { known = false; return false; }
+    return on.has(t);
+  };
+  const all = (): boolean => { let v = one(); while (tokens[i] === "&&") { i++; v = one() && v; } return v; };
+  const any = (): boolean => { let v = all(); while (tokens[i] === "||") { i++; v = all() || v; } return v; };
+  const value = any();
+  return known && i === tokens.length && value;
+}
+
+/** Zephyr's names for the processor architectures, as a chip selects them, and as its board files (arch:) write them. */
+const ARCH_SYMBOL: Record<string, string> = { ARM: "arm", ARM64: "arm64", RISCV: "riscv", XTENSA: "xtensa", X86: "x86", ARC: "arc", SPARC: "sparc", MIPS: "mips", RX: "rx", OPENRISC: "openrisc", MICROBLAZE: "microblaze", NIOS2: "nios2", HEXAGON: "hexagon", TRICORE: "tricore" };
 
 /**
- * The processor architecture a SoC (or one processor of it) is built for, and its toolchain name where Zephyr names
- * one per SoC (Xtensa), from the SoC's Kconfig files.
+ * The processor architecture a board's build is for, and its toolchain name where Zephyr names one per chip (Xtensa).
+ * Found as Zephyr finds it: the board selects its chip, the chip its series, and one of them its architecture. The
+ * makers write that in different places, and a chip can have processors of two kinds, so the selections are followed
+ * from the board's own name instead of being looked for in a file. Where they lead nowhere, the board's own .yaml
+ * file says it.
  */
-function socArch(base: string, soc: SocEntry, cluster?: string): { arch?: string; toolchainName?: string } {
-  const root = path.join(base, "soc", soc.dir);
-  const dirs = [...(soc.series ? [path.join(root, soc.series)] : []), root];
-  const ARCH = /^\s*select\s+(ARM64|ARM|RISCV\w*|XTENSA|X86|ARC|SPARC|MIPS|NIOS2)\s*$/gm;
-  const archOf = (sym: string) => (sym.startsWith("RISCV") ? "riscv" : sym.toLowerCase());
-  for (const d of dirs) {
-    const kconfig = list(d).filter((f) => f.startsWith("Kconfig")).map((f) => readText(path.join(d, f))).join("\n");
-    const found = new Set([...kconfig.matchAll(ARCH)].map((m) => archOf(m[1]!)));
-    if (!found.size) continue;
-    const toolchainName = /config SOC_TOOLCHAIN_NAME[\s\S]*?default\s+"([^"]+)"/.exec(kconfig)?.[1];
-    // A chip with processors of more than one kind (an Arm core beside a RISC-V one): the processor named decides.
-    const own = cluster && found.size > 1 ? new RegExp(`^config SOC_\\w*_${cluster.toUpperCase().replace(/[^A-Z0-9_]/g, "")}\\s*$([\\s\\S]*?)(?=^\\S)`, "m").exec(kconfig)?.[1] : undefined;
-    const ownArch = own ? [...own.matchAll(ARCH)].map((m) => archOf(m[1]!))[0] : undefined;
-    return { arch: ownArch ?? (found.has("arm") ? "arm" : [...found][0]!), ...(toolchainName ? { toolchainName } : {}) };
+function boardArch(base: string, dir: string, name: string, quals: string[], socDir: string | undefined): { arch?: string; toolchainName?: string; core?: string } {
+  const symbol = (parts: string[]) => parts.join("_").toUpperCase().replace(/[^A-Z0-9_]/g, "_");
+  const on = new Set<string>([`BOARD_${symbol([name])}`, `BOARD_${symbol([name, ...quals])}`]);
+  const board = parseKconfig(list(dir).filter((f) => /^Kconfig(\.|$)/.test(f) && !/defconfig/.test(f)).map((f) => path.join(dir, f)));
+  const maker = path.join(base, "soc", (socDir ?? "").split("/")[0]!);
+  let chips = kconfigs.get(maker);
+  if (!chips) {
+    const files: string[] = [];
+    const walk = (d: string, depth: number) => { for (const f of list(d)) { if (/^Kconfig(\.|$)/.test(f)) files.push(path.join(d, f)); else if (depth < 6 && !f.includes(".")) walk(path.join(d, f), depth + 1); } };
+    if (socDir) walk(maker, 0);
+    chips = parseKconfig(files);
+    kconfigs.set(maker, chips);
   }
-  return {};
+  const todo = [...on];
+  for (let next = todo.pop(); next !== undefined; next = todo.pop()) {
+    for (const sel of [...(board.get(next)?.selects ?? []), ...(chips.get(next)?.selects ?? [])]) if (!on.has(sel.name) && kconfigHolds(sel.when, on)) { on.add(sel.name); todo.push(sel.name); }
+  }
+  let arch = Object.keys(ARCH_SYMBOL).filter((a) => on.has(a)).map((a) => ARCH_SYMBOL[a]!)[0];
+  if (!arch) {
+    const said = list(dir).filter((f) => f.endsWith(".yaml")).map((f) => readText(path.join(dir, f))).map((t) => ({ id: /^identifier:\s*(\S+)/m.exec(t)?.[1]?.replace(/@[^/]*/, ""), arch: /^arch:\s*(\w+)/m.exec(t)?.[1] })).filter((y) => y.id && y.arch);
+    const target = [name, ...quals].join("/");
+    const kinds = new Set(said.filter((y) => y.id!.split("/")[0] === name).map((y) => y.arch));
+    arch = said.find((y) => y.id === target)?.arch ?? (kinds.size === 1 ? [...kinds][0] : undefined);
+  }
+  const toolchainName = chips.get("SOC_TOOLCHAIN_NAME")?.defaults.find((d) => kconfigHolds(d.when, on))?.value;
+  const core = [...on].map((x) => /^CPU_(CORTEX_[AMR]\w*)$/.exec(x)?.[1]).find(Boolean);
+  return { ...(arch ? { arch } : {}), ...(toolchainName ? { toolchainName } : {}), ...(core ? { core } : {}) };
 }
+
+/** The names a board has as Zephyr lists them: each processor of its chip (or the chip, where it has one), then the variants of each. */
+function targetsOf(base: string, name: string, entry: BoardEntry): string[] {
+  const socs = socIndex(base);
+  return entry.socs.flatMap((s) => {
+    const clusters = socs.get(s.name)?.clusters ?? [];
+    if (!clusters.length) return [`${name}/${s.name}`, ...s.variants.map((v) => `${name}/${s.name}/${v.name}`)];
+    return [...clusters.map((c) => `${name}/${s.name}/${c}`), ...clusters.flatMap((c) => s.variants.filter((v) => v.cluster === c).map((v) => `${name}/${s.name}/${c}/${v.name}`))];
+  });
+}
+
+/** The devicetree file of a full name, as Zephyr picks it: <board>_<qualifiers>.dts, else the short form without the SoC. */
+function dtsOf(dir: string, target: string): string | undefined {
+  const [name, ...quals] = target.split("/");
+  const names = new Set([[name, ...quals].join("_"), [name, ...quals.slice(1)].join("_")]);
+  return [...names].map((f) => path.join(dir, `${f}.dts`)).find((f) => existsSync(f));
+}
+
+/** Of a board's names, the ones it has a devicetree file for: the others Zephyr lists, and cannot build. */
+const buildable = (entry: BoardEntry, name: string, targets: string[]): string[] => targets.filter((t) => dtsOf(entry.dir, t));
 
 export interface ZephyrBoard {
   /** The board's name and the folder that describes it. */
@@ -509,6 +619,8 @@ export interface ZephyrBoard {
   socDir?: string;
   /** The Zephyr module the chip's drivers are in, where they are not Zephyr's own. */
   module?: string;
+  /** Every module a build for the board reads: the one above, and the one that describes its processor's core. */
+  modules?: string[];
   /** The processor architecture (arm, riscv, xtensa, ...) and the Zephyr SDK compiler for it. */
   arch?: string;
   toolchain?: string;
@@ -521,14 +633,15 @@ export interface ZephyrBoard {
 }
 
 /** The compiler in the Zephyr SDK for each architecture. */
-const SDK_TOOLCHAIN: Record<string, string> = { arm: "arm-zephyr-eabi", arm64: "aarch64-zephyr-elf", riscv: "riscv64-zephyr-elf", x86: "x86_64-zephyr-elf", arc: "arc-zephyr-elf", sparc: "sparc-zephyr-elf", mips: "mips-zephyr-elf", nios2: "nios2-zephyr-elf" };
+const SDK_TOOLCHAIN: Record<string, string> = { arm: "arm-zephyr-eabi", arm64: "aarch64-zephyr-elf", riscv: "riscv64-zephyr-elf", x86: "x86_64-zephyr-elf", arc: "arc-zephyr-elf", sparc: "sparc-zephyr-elf", mips: "mips-zephyr-elf", rx: "rx-zephyr-elf", openrisc: "or1k-zephyr-elf", microblaze: "microblazeel-zephyr-elf", nios2: "nios2-zephyr-elf" };
 
 /**
  * A board name (name[@revision][/soc[/cpucluster][/variant]]) resolved the way Zephyr resolves it, through the
  * tree's board.yml and soc.yml files. Undefined where the tree has no board of that name.
  */
 export function zephyrBoard(base: string, board: string): ZephyrBoard | undefined {
-  const m = /^([^@/]+)(?:@[^/]*)?(?:\/(.*))?$/.exec(board.trim());
+  // A name from before a board or its processor was renamed (rpi_pico2/rp2350a/m33) builds as the name it has now.
+  const m = /^([^@/]+)(?:@[^/]*)?(?:\/(.*))?$/.exec(renamedBoards(base).get(board.trim().replace(/@[^/]*/, "")) ?? board.trim());
   if (!m) return undefined;
   const name = m[1]!;
   const entry = boardIndex(base).get(name);
@@ -537,12 +650,7 @@ export function zephyrBoard(base: string, board: string): ZephyrBoard | undefine
   const rest = m[2] ?? "";
   const given = (rest.startsWith("/") && entry.socs.length === 1 ? `${entry.socs[0]!.name}${rest}` : rest).split("/").filter(Boolean);
   const socs = socIndex(base);
-  // As Zephyr lists them: each processor of the chip (or the chip, where it has one), then the variants of each.
-  const targets = entry.socs.flatMap((s) => {
-    const clusters = socs.get(s.name)?.clusters ?? [];
-    if (!clusters.length) return [`${name}/${s.name}`, ...s.variants.map((v) => `${name}/${s.name}/${v.name}`)];
-    return [...clusters.map((c) => `${name}/${s.name}/${c}`), ...clusters.flatMap((c) => s.variants.filter((v) => v.cluster === c).map((v) => `${name}/${s.name}/${c}/${v.name}`))];
-  });
+  const targets = targetsOf(base, name, entry);
   const out: ZephyrBoard = { name, dir: entry.dir, targets };
   const soc = given[0] ? entry.socs.find((x) => x.name === given[0]) : entry.socs[0];
   const s = soc ? socs.get(soc.name) : undefined;
@@ -550,10 +658,12 @@ export function zephyrBoard(base: string, board: string): ZephyrBoard | undefine
   // A board with more than one chip, or a chip with processors, must be named down to one processor.
   if (!soc || !targets.includes([name, ...quals].join("/")) || (entry.socs.length > 1 && !given.length)) {
     const kind = s?.clusters.length ? "processor" : "chip";
-    const count = s?.clusters.length || entry.socs.length;
+    const can = buildable(entry, name, targets);
+    const names = (can.length ? can : targets).join(", ");
+    const count = s?.clusters.length ? new Set((can.length ? can : targets).map((t) => t.split("/").slice(0, 3).join("/"))).size : entry.socs.length;
     out.problem = soc && given.length <= 1 && (s?.clusters.length || entry.socs.length > 1)
-      ? `${board} ${count > 1 ? `has more than one ${kind}; name the one to build for` : `must be named with its ${kind}`}: ${targets.join(", ")}`
-      : `${board} is not one of the names ${name} can be built as: ${targets.join(", ")}`;
+      ? `${board} ${count > 1 ? `has more than one ${kind}; name the one to build for` : `must be named with its ${kind}`}: ${names}`
+      : `${board} is not one of the names ${name} can be built as: ${names}`;
   }
   if (!soc) return out;
   out.soc = soc.name;
@@ -561,15 +671,16 @@ export function zephyrBoard(base: string, board: string): ZephyrBoard | undefine
     out.socDir = s.dir;
     const module = SOC_MODULE[s.dir] ?? SOC_MODULE[s.dir.split("/")[0]!];
     if (module) out.module = module;
-    const { arch, toolchainName } = socArch(base, s, s.clusters.find((c) => quals.includes(c)));
+    const { arch, toolchainName, core } = boardArch(base, entry.dir, name, quals, s.dir);
     if (arch) out.arch = arch;
+    // Arm's description of its cores: version 6 for the Cortex-M ones where the tree uses it (Zephyr 4.2 and newer),
+    // version 5 for the others and in older trees. An Xtensa core's is Espressif's own, else a module by itself.
+    const cores = arch === "arm" ? [!/^CORTEX_[AR]/.test(core ?? "") && existsSync(path.join(base, "modules", "cmsis_6")) ? "cmsis_6" : "cmsis"] : arch === "xtensa" && module !== "hal_espressif" ? ["hal_xtensa"] : [];
+    out.modules = [...cores, ...(module ? [module] : [])];
     const toolchain = arch === "xtensa" ? (toolchainName ? `xtensa-${toolchainName}_zephyr-elf` : undefined) : arch ? SDK_TOOLCHAIN[arch] : undefined;
     if (toolchain) out.toolchain = toolchain;
   }
-  // Zephyr's own choice: <board>_<qualifiers>.dts, else the short form without the SoC.
-  const full = [name, ...quals].join("_");
-  const short = [name, ...quals.slice(1)].join("_");
-  const dts = [full, short].map((f) => path.join(entry.dir, `${f}.dts`)).find((f) => existsSync(f));
+  const dts = dtsOf(entry.dir, [name, ...quals].join("/"));
   if (dts && !out.problem) out.dts = dts;
   return out;
 }
@@ -597,10 +708,24 @@ function sdkDirs(): string[] {
   return [...named.filter((d) => existsSync(path.join(d, "sdk_version"))), ...found];
 }
 
-/** An SDK with that compiler in it. One Deployable's installer put in its own folder counts only once the installer marked it complete. */
-function sdkWith(toolchain: string): string | undefined {
+/** Whether a tree takes an SDK of that version: it names the oldest it takes, and SDK 1.0 is not for a tree that takes older ones. */
+function sdkFits(base: string | undefined, sdk: string): boolean {
+  const least = base ? /find_package\(Zephyr-sdk\s+(\d+)\.(\d+)/.exec(readText(path.join(base, "cmake", "modules", "FindHostTools.cmake"))) : null;
+  const [major = 0, minor = 0] = readText(path.join(sdk, "sdk_version")).trim().split(/[.-]/).map((n) => parseInt(n, 10) || 0);
+  if (!least) return true;
+  const [needMajor, needMinor] = [Number(least[1]), Number(least[2])];
+  return major === needMajor ? minor >= needMinor : major > needMajor && needMajor >= 1;
+}
+
+/**
+ * An SDK with that compiler in it that the tree takes. From SDK 1.0 on the GNU compilers are in a folder of their own
+ * (gnu/). One Deployable's installer put in its own folder counts only once the installer marked it complete.
+ */
+function sdkWith(toolchain: string, base = process.env.ZEPHYR_BASE): string | undefined {
   const root = zephyrRoot();
-  return sdkDirs().find((d) => existsSync(path.join(d, toolchain, "bin", `${toolchain}-gcc${process.platform === "win32" ? ".exe" : ""}`)) && (!d.startsWith(root + path.sep) || existsSync(path.join(root, `.installed-sdk-${toolchain}`))));
+  const gcc = path.join(toolchain, "bin", `${toolchain}-gcc${process.platform === "win32" ? ".exe" : ""}`);
+  return sdkDirs().find((d) => (existsSync(path.join(d, "gnu", gcc)) || existsSync(path.join(d, gcc))) && sdkFits(base, d)
+    && (!d.startsWith(root + path.sep) || existsSync(path.join(d, `.installed-${toolchain}`)) || existsSync(path.join(root, `.installed-sdk-${toolchain}`))));
 }
 
 const NO_COMPILER_NEEDED = /^(native_|unit_testing)/;
@@ -617,7 +742,7 @@ export function toolchainEnv(board: string): Record<string, string> {
   const sdk = b?.toolchain ? sdkWith(b.toolchain) : undefined;
   if (sdk) return { ZEPHYR_TOOLCHAIN_VARIANT: "zephyr", ZEPHYR_SDK_INSTALL_DIR: sdk };
   const gcc = process.env.GNUARMEMB_TOOLCHAIN_PATH ? [path.join(process.env.GNUARMEMB_TOOLCHAIN_PATH, "bin", "arm-none-eabi-gcc")].find((f) => existsSync(f) || existsSync(`${f}.exe`)) : which("arm-none-eabi-gcc");
-  if (gcc && (!b?.arch || b.arch === "arm")) return { ZEPHYR_TOOLCHAIN_VARIANT: "gnuarmemb", GNUARMEMB_TOOLCHAIN_PATH: process.env.GNUARMEMB_TOOLCHAIN_PATH ?? path.dirname(path.dirname(gcc)) };
+  if (gcc && (!b || b.arch === "arm")) return { ZEPHYR_TOOLCHAIN_VARIANT: "gnuarmemb", GNUARMEMB_TOOLCHAIN_PATH: process.env.GNUARMEMB_TOOLCHAIN_PATH ?? path.dirname(path.dirname(gcc)) };
   return {};
 }
 
@@ -638,8 +763,8 @@ export function toolchainProblem(board: string): string | undefined {
   const own = base && path.resolve(base) === path.join(zephyrRoot(), "ws", "zephyr");
   const sdk = b.toolchain
     ? script && own
-      ? `Deployable installs it by itself when it builds for the board; to do it now run: bash ${script} --sdk ${b.toolchain}  (Zephyr's own compiler for ${kind} chips: about 100 to 200 MB to download, a few minutes, no administrator rights). By hand it is: ${path.join(zephyrRoot(), "venv", "bin", "west")} sdk install -H -t ${b.toolchain}, run in ${path.join(zephyrRoot(), "ws")}.`
-      : `Install the Zephyr SDK with just that compiler: west sdk install -H -t ${b.toolchain}, run in the Zephyr workspace (about 100 to 200 MB, a few minutes).`
+      ? `Deployable installs it by itself when it builds for the board; to do it now run: bash ${script} --sdk ${b.toolchain}  (Zephyr's own compiler for ${kind} chips: about 100 to 200 MB to download, a few minutes, no administrator rights).`
+      : `Install the Zephyr SDK with just that compiler: west sdk install --no-hosttools --gnu-toolchains ${b.toolchain}, run in the Zephyr workspace (--toolchains in place of --gnu-toolchains before Zephyr 4.4; about 100 to 200 MB, a few minutes).`
     : `Install the Zephyr SDK with the compiler for this chip (west sdk install, run in the Zephyr workspace).`;
   const gnu = b.arch === "arm" ? " Or put the Arm GNU toolchain (arm-none-eabi-gcc) on the PATH, or name its folder in GNUARMEMB_TOOLCHAIN_PATH." : "";
   return `No compiler for ${kind} chips is installed on this machine, so the program cannot be built for ${board} yet. This is not a fault in the program, and changing its code or settings will not fix it; the simulated run does not need this compiler. ${sdk}${gnu}`;
@@ -675,6 +800,22 @@ function modulePaths(base: string): Map<string, string> {
   return out;
 }
 
+/** The modules the tree lists that are on this computer: the name each gives itself, its folder, and its files on the web at the release the tree takes. */
+export function modulePlaces(base: string): { name: string; dir: string; web?: string }[] {
+  const manifest = field(parseYaml(readText(path.join(base, "west.yml"))), "manifest");
+  const remotes = new Map(items(field(manifest, "remotes")).map((r) => [text(field(r, "name")), text(field(r, "url-base"))]));
+  const usual = text(field(field(manifest, "defaults"), "remote"));
+  return items(field(manifest, "projects")).flatMap((p) => {
+    const listed = text(field(p, "name"));
+    const dir = path.join(path.dirname(base), text(field(p, "path")) || listed);
+    const own = readText(path.join(dir, "zephyr", "module.yml"));
+    if (!listed || !own) return [];
+    const from = remotes.get(text(field(p, "remote")) || usual);
+    const web = from && /^https:\/\/github\.com\//.test(from) ? `${from}/${text(field(p, "repo-path")) || listed}/blob/${text(field(p, "revision"))}` : undefined;
+    return [{ name: /^name:\s*['"]?([\w-]+)/m.exec(own)?.[1] ?? listed, dir, ...(web ? { web } : {}) }];
+  });
+}
+
 /** A module is there once its files are: a fetch that failed leaves its folder with nothing in it but .git. */
 function moduleFetched(base: string, name: string, paths: Map<string, string>): boolean {
   const ws = path.dirname(base);
@@ -700,24 +841,125 @@ export async function ensureZephyr(board?: string, onOutput?: (chunk: string) =>
   const ownBase = path.join(root, "ws", "zephyr");
   let base = findZephyr();
   if (script && (!base || path.resolve(base) === ownBase) && !zephyrDone(root)) {
+    const older = olderZephyr(root);
+    if (older) onOutput?.(`This Deployable builds with Zephyr ${zephyrRelease()}; the ${older} an earlier one installed is replaced now (once)…\n`);
     const r = await installOnce(script, [], 30 * 60_000, onOutput, signal, waitMs);
-    if ("waiting" in r) return stillInstalling("Zephyr (about 500 MB, the first time only)", r.waiting);
+    if ("waiting" in r) return stillInstalling(`Zephyr ${zephyrRelease()} (about 750 MB, once)`, r.waiting);
     base = findZephyr();
-    if (r.exitCode !== 0 || !base) return `Zephyr could not be installed: ${installFailure(r.output)}.${notRetried(r)}\n\n${ZEPHYR_MISSING()}`;
+    // An update that could not be fetched (no network just now) leaves the older release whole, and it still builds.
+    if (r.exitCode !== 0 && base && olderZephyr(root)) onOutput?.(`Zephyr ${zephyrRelease()} could not be fetched (${installFailure(r.output)}), so ${olderZephyr(root)} is used for now.\n`);
+    else if (r.exitCode !== 0 || !base) return `Zephyr could not be installed: ${installFailure(r.output)}.${notRetried(r)}\n\n${ZEPHYR_MISSING()}`;
   }
   if (!base) return ZEPHYR_MISSING();
   if (!board || /^(native_|qemu_x86|unit_testing)/.test(board) || !script || path.resolve(base) !== ownBase) return undefined;
-  const module = zephyrBoard(base, board)?.module;
+  // The C library comes with the Zephyr SDK's compilers; a build with another compiler takes it from a module.
+  const other = process.env.ZEPHYR_TOOLCHAIN_VARIANT ? process.env.ZEPHYR_TOOLCHAIN_VARIANT !== "zephyr" : toolchainEnv(board).ZEPHYR_TOOLCHAIN_VARIANT === "gnuarmemb";
   const paths = modulePaths(base);
-  const missing = ["cmsis", "picolibc", ...(module ? [module] : [])].filter((m) => !moduleFetched(base!, m, paths));
+  const missing = [...(zephyrBoard(base, board)?.modules ?? []), ...(other ? ["picolibc"] : [])].filter((m) => paths.has(m) && !moduleFetched(base!, m, paths));
   if (!missing.length) return undefined;
   // Said before it starts: a chip maker's module is some hundred MB, and the wait is otherwise unexplained.
-  onOutput?.(`Fetching the Zephyr modules ${board} needs (${missing.join(", ")}) from github.com: first time only, and a chip maker's module can be a few hundred MB…\n`);
+  onOutput?.(`Fetching the Zephyr modules ${board} needs (${missing.join(", ")}) from github.com: first time only, and a chip maker's module can be several hundred MB…\n`);
   const r = await installOnce(script, missing, 30 * 60_000, onOutput, signal, waitMs);
   if ("waiting" in r) return stillInstalling(`The Zephyr modules ${board} needs (${missing.join(", ")})`, r.waiting);
   // Most often the network: the modules come from github.com. The next build tries again (west carries on from what
   // a failed fetch left).
   return r.exitCode === 0 && missing.every((m) => moduleFetched(base!, m, paths)) ? undefined : `The Zephyr modules this board needs (${missing.join(", ")}) could not be fetched. They come from github.com, so this machine must be able to reach it; a build for the board tries again${r.earlier === undefined ? " (not within the next 10 minutes)" : ""}.\nWhy: ${installFailure(r.output)}.${notRetried(r)}`;
+}
+
+/**
+ * Fetches libraries Zephyr keeps outside its own tree (LVGL, a file system, the sensor code of a chip maker), each
+ * under the name Zephyr's settings know it by (HAL_ST). Only those its own list has, into Deployable's own Zephyr:
+ * a tree the person set up is never changed, and the command is given instead. Nothing is fetched that is there.
+ */
+export async function ensureLibraries(symbols: string[], onOutput?: (chunk: string) => void, signal?: AbortSignal, waitMs?: number): Promise<{ fetched: string[]; problem?: string }> {
+  const base = findZephyr();
+  if (!base || !symbols.length) return { fetched: [] };
+  const paths = modulePaths(base);
+  const names = [...paths.keys()].filter((n) => symbols.includes(n.toUpperCase().replace(/[^A-Z0-9]+/g, "_")) && !moduleFetched(base, n, paths));
+  if (!names.length) return { fetched: [] };
+  const script = installer();
+  if (!script || path.resolve(base) !== path.join(zephyrRoot(), "ws", "zephyr")) return { fetched: [], problem: `The code needs ${names.join(", ")}, which the Zephyr in ${base} does not have yet. It is the person's own Zephyr, so nothing was changed in it: \`west update ${names.join(" ")}\`, run there, fetches ${names.length === 1 ? "it" : "them"}.` };
+  onOutput?.(`The code uses ${names.join(", ")}: fetching ${names.length === 1 ? "it" : "them"} from github.com (once)…\n`);
+  const r = await installOnce(script, names, 30 * 60_000, onOutput, signal, waitMs);
+  if ("waiting" in r) return { fetched: [], problem: stillInstalling(names.join(", "), r.waiting) };
+  if (r.exitCode === 0 && names.every((n) => moduleFetched(base, n, paths))) return { fetched: names };
+  return { fetched: [], problem: `The code needs ${names.join(", ")}, which could not be fetched from github.com: ${installFailure(r.output)}.${notRetried(r)}` };
+}
+
+/** Whether a tree is the person's own, which is never changed, and not the one Deployable installed. */
+const theirOwn = (base: string): boolean => !installer() || path.resolve(base) !== path.join(zephyrRoot(), "ws", "zephyr");
+
+/**
+ * Fetches the files a chip maker gives only compiled that a failed build stopped for (closed.ts): by itself where they
+ * are under an open licence, and where they are under the maker's own once the person has agreed, which `agreed` says
+ * by the module's name. Fetches nothing otherwise, and never into the person's own Zephyr: explainBuildFailure then
+ * says what to ask, or gives the command.
+ */
+export async function ensureClosedFiles(base: string, output: string, agreed?: string, onOutput?: (chunk: string) => void, signal?: AbortSignal, waitMs?: number): Promise<{ fetched?: string; problem?: string }> {
+  const c = closedFiles(base, output);
+  const script = installer();
+  if (!c || !script || theirOwn(base) || isThere(c)) return {};
+  const free = needNoYes(c);
+  if (!free && agreed !== c.module) return {};
+  onOutput?.(`The program uses files ${c.maker} gives only compiled: fetching ${c.count === 1 ? "one" : c.count} (once)…\n`);
+  const r = await installOnce(script, ["--maker-files", c.module, ...(c.only ? ["--only", c.only] : [])], 30 * 60_000, onOutput, signal, waitMs);
+  if ("waiting" in r) return { problem: stillInstalling(`What ${c.maker} gives only compiled (${c.module})`, r.waiting) };
+  if (isThere(c)) return { fetched: fetchedText(c, !free) };
+  return { problem: `The program uses files ${c.maker} gives only compiled (${c.module}), which could not be fetched: ${installFailure(r.output)}.${notRetried(r)}` };
+}
+
+/** The times a build is made again with what was fetched for it: a library can need another, which only the build with the first one says. */
+const LIBRARY_ROUNDS = 4;
+
+/**
+ * Makes a failed build again with the libraries it went without, as often as it names others. `build` is the build,
+ * always from a fresh folder; `lacking` reads what one that failed went without, and `closed` fetches the maker's
+ * compiled files one stopped for. Returns the last build, the libraries fetched for it, what is said of the maker's
+ * files, and what could not be fetched.
+ */
+export async function buildWithLibraries<T extends { ok: boolean }>(first: T, build: () => Promise<T>, lacking: (failed: T) => string[], onOutput?: (chunk: string) => void, signal?: AbortSignal, closed?: (failed: T) => Promise<{ fetched?: string; problem?: string }>): Promise<{ result: T; fetched: string[]; files: string[]; problem?: string }> {
+  let result = first;
+  const fetched: string[] = [];
+  const files: string[] = [];
+  for (let round = 0; round < (closed ? 2 : 1) * LIBRARY_ROUNDS && !result.ok && !signal?.aborted; round++) {
+    const got = await ensureLibraries(lacking(result), onOutput, signal);
+    if (got.problem) return { result, fetched, files, problem: got.problem };
+    if (got.fetched.length) fetched.push(...got.fetched);
+    else {
+      const more = await closed?.(result);
+      if (more?.problem) return { result, fetched, files, problem: more.problem };
+      if (!more?.fetched) break;
+      if (!files.includes(more.fetched)) files.push(more.fetched);
+    }
+    result = await build();
+  }
+  return { result, fetched, files };
+}
+
+/**
+ * Starts what a first run on this computer still has to download (Zephyr, the board's chip support, its compiler), so
+ * that it goes on while the code is being written, and says what that is; empty where nothing is missing or nothing
+ * can be installed here. A build or run waits for what is still going on, and reports what failed.
+ */
+export function prepareZephyr(board?: string): string[] {
+  const root = zephyrRoot();
+  const base = findZephyr();
+  if (process.platform === "win32" || !installer() || (base && path.resolve(base) !== path.join(root, "ws", "zephyr"))) return [];
+  const real = board && !/^(?:native_|qemu_x86|unit_testing)/.test(board) ? board : undefined;
+  if (process.platform !== "linux" && !real) return [];
+  const done = Boolean(base) && zephyrDone(root);
+  const paths = base ? modulePaths(base) : undefined;
+  const modules = done && real ? (zephyrBoard(base!, real)?.modules ?? []).filter((m) => paths!.has(m) && !moduleFetched(base!, m, paths!)) : [];
+  const lacking = [
+    ...(done ? [] : [`Zephyr ${zephyrRelease().replace(/^v/, "")} (about 750 MB on the disk)`]),
+    ...(real && (!done || modules.length) ? [`the chip support for ${real} (up to 1.5 GB for the makers with most chips)`] : []),
+    ...(real && (!done || toolchainProblem(real)) ? ["its compiler (100 to 200 MB)"] : []),
+  ];
+  if (lacking.length) void (async () => {
+    if (process.platform === "linux" && await ensureZephyr()) return;
+    if (real && !(await ensureZephyr(real))) await ensureToolchain(real);
+  })().catch(() => undefined);
+  return lacking;
 }
 
 /**
@@ -732,6 +974,22 @@ export function boardFilesChanged(dir: string, board: string, buildDir = path.jo
   const kept = (name: string) => (new RegExp(`^${name}:[A-Z]+=(.*)$`, "m").exec(cache)?.[1] ?? "").split(/[;\s]+/).filter(Boolean).map((f) => path.resolve(dir, f));
   const listed = new Set([...kept("DTC_OVERLAY_FILE"), ...kept("CONF_FILE")]);
   if ([...listed].some((f) => !existsSync(f))) return true;
+  // Set up with another release of Zephyr (Deployable was updated since) or another compiler: neither carries over.
+  const made = field(parseYaml(readText(path.join(buildDir, "build_info.yml"))), "cmake");
+  const release = text(field(field(made, "zephyr"), "version"));
+  const now = process.env.ZEPHYR_BASE ? zephyrVersion(process.env.ZEPHYR_BASE) : undefined;
+  if (release && now && release.split("-")[0] !== now) return true;
+  // Chip support that was fetched since: the folder keeps the list of modules it was set up with.
+  const modules = readText(path.join(buildDir, "zephyr_modules.txt"));
+  if (modules && process.env.ZEPHYR_BASE) {
+    const base = process.env.ZEPHYR_BASE;
+    const paths = modulePaths(base);
+    const needs = (zephyrBoard(base, board)?.modules ?? []).filter((m) => paths.has(m) && moduleFetched(base, m, paths));
+    if (needs.some((m) => !modules.includes(`/${paths.get(m)}":`))) return true;
+  }
+  const compiler = text(field(field(made, "toolchain"), "path"));
+  const sdk = toolchainEnv(board).ZEPHYR_SDK_INSTALL_DIR;
+  if (compiler && sdk && path.resolve(compiler) !== path.resolve(sdk)) return true;
   // The board's own files are named after it; a file for another board (the simulated one's) is not this build's.
   // A board with qualifiers has exact names in Zephyr 4.1: the board and its qualifiers joined with _
   // (native_sim_native_64, nrf5340dk_nrf5340_cpuapp), or the same without the SoC (native_sim_64), either followed
@@ -1070,9 +1328,10 @@ export const SIM_PARTS = "led0 to led3, sw0 and sw1, pwm_led0 to pwm_led3, two a
  * A failed Zephyr build's cause in plain words, where its output shows one of the causes that the compiler's own
  * lines do not explain: a setting in prj.conf that does not exist or did not take, or a name (an alias, a label)
  * the board's description does not have. `board` is the real board built for; left out, the build was for the
- * simulated board. Empty when the output shows neither.
+ * simulated board. Empty when the output shows neither. `there` names what this Zephyr has and the build did not turn
+ * on (linked.ts): nothing became of those, so its guides are not asked about them.
  */
-export function explainBuildFailure(output: string, board?: string): string {
+export function explainBuildFailure(output: string, board?: string, there?: ReadonlySet<string>): string {
   const out: string[] = [];
   const text = cleanOutput(output);
   // Kconfig stops at "Aborting due to Kconfig warnings"; the cause is the warning lines above it.
@@ -1080,7 +1339,10 @@ export function explainBuildFailure(output: string, board?: string): string {
   for (const m of text.matchAll(/^(?:.*[\\/])?([^\\/\s:]+\.conf):(\d+): warning: attempt to assign the value '([^'\n]*)' to the undefined symbol (\w+)/gm)) {
     if (seen.has(m[4]!) || seen.size >= 4) continue;
     seen.add(m[4]!);
-    out.push(`${m[1]} line ${m[2]} sets CONFIG_${m[4]}, which does not exist in this Zephyr: check its spelling, or remove the line. (Zephyr treats a setting it does not know as an error.)`);
+    // Where Zephyr's guides say what became of it, that is said below; else the settings it has of nearly that name.
+    const base = process.env.ZEPHYR_BASE;
+    const near = base && !movedIn(base, `CONFIG_${m[4]}`).length ? settingsNear(base, m[4]!) : [];
+    out.push(`${m[1]} line ${m[2]} sets CONFIG_${m[4]}, which does not exist in this Zephyr${near.length ? ` (it has ${near.map((n) => `CONFIG_${n}`).join(", ")})` : ""}: check its spelling, or remove the line. (Zephyr treats a setting it does not know as an error.)`);
   }
   for (const m of text.matchAll(/^warning: (\w+) \(defined at ([^)\n]*)\) was assigned the value '([^'\n]*)' but got\s+the value '([^'\n]*)'\.?\s*(?:Check these unsatisfied dependencies: ([^\n]*(?:\n(?!\n)[^\n]*)?))?/gm)) {
     if (seen.has(m[1]!) || seen.size >= 4) continue;
@@ -1088,6 +1350,11 @@ export function explainBuildFailure(output: string, board?: string): string {
     const needs = m[5] ? [...m[5].matchAll(/\b([A-Z][A-Z0-9_]*) \(=/g)].map((d) => `CONFIG_${d[1]}`).slice(0, 6).join(", ") : "";
     out.push(`prj.conf sets CONFIG_${m[1]}=${m[3]}, but it came out as ${m[4] || "unset"}: it depends on settings that are off${board ? " for this board" : " on the simulated board"}${needs ? ` (${needs})` : ""}. Turn those on as well, or remove the line.`);
   }
+  // A radio's firmware is the chip maker's own file. Under the maker's own licence, taking it is the person's decision.
+  const closed = process.env.ZEPHYR_BASE ? closedFiles(process.env.ZEPHYR_BASE, text) : undefined;
+  const command = closed && theirOwn(process.env.ZEPHYR_BASE!) ? `west blobs fetch ${closed.module}, run in ${process.env.ZEPHYR_BASE}` : undefined;
+  if (closed && !needNoYes(closed)) out.push(askText(closed, { ...(command ? { command } : {}) }));
+  else if (closed && command) out.push(`This build needs files that ${closed.maker} gives only compiled (${closed.count}, under ${closed.licences[0]!.name}, which anybody may use them under). This Zephyr is the person's own, so nothing was changed in it. The command: ${command}`);
   // A name the board's description lacks shows only as a generated macro that is not declared.
   const names = (re: RegExp) => [...new Set([...text.matchAll(re)].map((m) => m[1]!))].slice(0, 4);
   const aliases = names(/DT_N_ALIAS_([a-z0-9_]+?)(?:_P_|_FOREACH|_EXISTS|_ORD|_FULL_NAME|_PATH|\b)/g);
@@ -1105,6 +1372,18 @@ export function explainBuildFailure(output: string, board?: string): string {
     out.push(`The program names ${a} (DT_ALIAS(${a})), which ${board} does not declare (the simulated board does, so the simulated build passed). Declare it in ${overlay}, on a pin the person has agreed to, with the alias ${written}.${pwm}`);
   }
   for (const l of labels) out.push(`The program names the node label ${l} (DT_NODELABEL(${l})), which ${board ?? "the simulated board"} does not have${board ? "" : `. The simulated board has ${SIM_PARTS}`}. Use a name the board has, or declare the node in ${overlay}.`);
+  // A driver that reads a property its description calls optional, and the node does not give.
+  for (const m of [...new Map([...text.matchAll(/['‘`]DT_N_S_(?:\w+?_S_)*(\w+?)_P_([a-z]\w*?)(?:_IDX_\d+\w*|_LEN|_ENUM_IDX|_STRING\w*|_FOREACH\w*|_EXISTS)?['’] undeclared/g)].map((x) => [`${x[1]} ${x[2]}`, x])).values()].slice(0, 4)) {
+    out.push(`The driver of the devicetree node ${m[1]!.replace(/_([0-9a-f]+)$/, "@$1")} reads its property ${m[2]!.replace(/_/g, "-")}, which the node is not given. Add it to the node in ${overlay}; dts/bindings in the Zephyr tree says what it means.`);
+  }
+  // The linker's own words name a region and a number: what to do about it is not in them.
+  for (const m of [...new Map([...text.matchAll(/region [`'‘]([\w.]+)['’] overflowed by (\d+) bytes/g)].map((x) => [x[1]!, x])).values()].slice(0, 2)) {
+    const ram = !/flash|rom|irom|drom/i.test(m[1]!);
+    out.push(`The program does not fit: it needs ${Number(m[2]).toLocaleString("en-US")} bytes more ${ram ? "RAM" : "flash"} than ${board ?? "the board"} has for it. ${ram ? "Stacks and buffers are the usual places to save (CONFIG_MAIN_STACK_SIZE, CONFIG_HEAP_MEM_POOL_SIZE, CONFIG_NET_PKT_RX_COUNT, CONFIG_NET_BUF_RX_COUNT and their TX halves, CONFIG_LOG_BUFFER_SIZE)" : "Logging, the shell and floating-point printing are the usual places to save (CONFIG_LOG=n, CONFIG_SHELL=n, CONFIG_CBPRINTF_FP_SUPPORT=n, CONFIG_SIZE_OPTIMIZATIONS=y)"}; where that is not enough, the person needs a board with more of it, and is told so.`);
+  }
+  // Code written for an earlier Zephyr: what became of the calls and settings the build stopped at, in Zephyr's own words.
+  const moved = movedText(process.env.ZEPHYR_BASE, text, there);
+  if (moved) out.push(moved);
   return out.join("\n");
 }
 

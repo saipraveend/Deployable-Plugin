@@ -17,8 +17,10 @@ import { lstat, mkdir, mkdtemp, readlink, rm, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { boundedTest } from "./bounded.js";
-import { boardFilesChanged, ensureZephyr, explainBuildFailure, foreignWestNote } from "./build.js";
+import { boardFilesChanged, buildWithLibraries, ensureZephyr, foreignWestNote } from "./build.js";
 import { DATA_MARK, DATA_NOTE, cleanOutput, endOf, shownData } from "./clean.js";
+import { librariesLacking } from "./drivers.js";
+import { undriven, whyNotBuilt } from "./linked.js";
 import { run, tail, toolEnv } from "./exec.js";
 import { NOT_SUPPORTED, PRETEND_SENSORS, hostLimits, notSupportedText, simBuildLimit, simBuildLimitText, zephyrInstallLimit } from "./support.js";
 import { LinkRefused, canvasPath, canvasPathForRead, readRegular, writeWhole } from "./safefs.js";
@@ -1697,7 +1699,7 @@ const DTS_FAILED = /devicetree error|failed to preprocess devicetree|CMake Error
 /** What the simulator writes besides the recorder's files (its own warnings, the program's writes to stderr) is read whole up to this. */
 const REST_LIMIT_CHARS = 4 * 1024 * 1024;
 
-/** The overlays Zephyr 4.1 applies to SIM_BOARD from a project's boards folder: its full and short names, not native_sim.overlay. */
+/** The overlays Zephyr applies to SIM_BOARD from a project's boards folder: its full and short names, not native_sim.overlay. */
 const SIM_BOARD_OVERLAYS = ["native_sim_native_64.overlay", "native_sim_64.overlay"];
 
 /** What the keys of the console's Enter send. */
@@ -1876,9 +1878,18 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
   // fresh build; otherwise the run would be of the program as built before that file.
   // West is started in the Zephyr tree, with every path given in full: started in the project, it would take its
   // commands from any west workspace found in or above the project folder.
-  const configure = (pins: boolean) => run("west", ["build", "-p", boardFilesChanged(src, SIM_BOARD, path.join(src, SIM_BUILD)) ? "always" : "auto", "-b", SIM_BOARD, "-d", path.join(src, SIM_BUILD), src, "--", `-DZEPHYR_EXTRA_MODULES=${probeDir}`, `-DEXTRA_CONF_FILE=${path.join(probeDir, "sim.conf")}${pins ? `;${path.join(probeDir, "sim-parts.conf")}` : ""}`, `-DEXTRA_DTC_OVERLAY_FILE=${pins ? path.join(probeDir, "sim.overlay") : ""}`], { cwd: process.env.ZEPHYR_BASE ?? probeDir, timeoutMs: 10 * 60_000, signal: p.signal, env, onOutput: p.onOutput });
+  const configure = (pins: boolean, afresh = false) => run("west", ["build", "-p", afresh || boardFilesChanged(src, SIM_BOARD, path.join(src, SIM_BUILD)) ? "always" : "auto", "-b", SIM_BOARD, "-d", path.join(src, SIM_BUILD), src, "--", `-DZEPHYR_EXTRA_MODULES=${probeDir}`, `-DEXTRA_CONF_FILE=${path.join(probeDir, "sim.conf")}${pins ? `;${path.join(probeDir, "sim-parts.conf")}` : ""}`, `-DEXTRA_DTC_OVERLAY_FILE=${pins ? path.join(probeDir, "sim.overlay") : ""}`], { cwd: process.env.ZEPHYR_BASE ?? probeDir, timeoutMs: 10 * 60_000, signal: p.signal, env, onOutput: p.onOutput });
   const build = async () => {
-    const b = await configure(withPins);
+    const base = process.env.ZEPHYR_BASE;
+    let b = await configure(withPins);
+    if (b.exitCode !== 0 && base) {
+      // A library the code uses that is not on this computer yet (LVGL, a file system) is fetched, and the build made again.
+      const asked = async (afresh: boolean) => { const run = await configure(withPins, afresh); return { ok: run.exitCode === 0, run }; };
+      const got = await buildWithLibraries({ ok: false, run: b }, () => asked(true), (failed) => librariesLacking(base, failed.run.output, path.join(src, SIM_BUILD)), p.onOutput, p.signal);
+      b = got.result.run;
+      if (got.fetched.length) notes.push(`The code uses ${got.fetched.join(", ")}, which was fetched for it (once for this computer).`);
+      if (got.problem) notes.push(got.problem);
+    }
     if (b.exitCode === 0 || !withPins || !DTS_FAILED.test(b.output)) return b;
     const again = await configure(false);
     if (again.exitCode !== 0) return b;
@@ -1896,9 +1907,11 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
     const stopped = Boolean(b.spawnError || b.timedOut || p.signal?.aborted);
     // A device the pretend board lacks, a library or a compiler this computer lacks: a limit of the simulated run,
     // said as one, and no fault of the program's.
-    const limit = stopped ? undefined : simBuildLimit(b.output);
+    // A device whose driver a setting of the program's would build is none: that is said as what went wrong.
+    const said = stopped ? undefined : simBuildLimit(b.output);
+    const limit = said?.kind === "console" && undriven(process.env.ZEPHYR_BASE, b.output, path.join(src, SIM_BUILD)).length ? undefined : said;
     if (limit) return { ok: false, command, stage: "build", ...(board ? { board } : {}), setup: true, notSupported: true, report: `${notes.length ? `${notes.join("\n")}\n\n` : ""}${simBuildLimitText(limit)}\n\nThe build's own lines (${DATA_NOTE}):\n${shownData(firstBuildErrors(b.output))}` };
-    const why = stopped ? "" : explainBuildFailure(b.output);
+    const why = stopped ? "" : whyNotBuilt(b.output, undefined, path.join(src, SIM_BUILD));
     return {
       ok: false, command, stage: "build", ...(board ? { board } : {}), ...(stopped ? { setup: true } : {}),
       report: `${notes.length ? `${notes.join("\n")}\n\n` : ""}${

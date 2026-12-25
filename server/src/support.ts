@@ -183,22 +183,41 @@ export function contextAsks(quote: string): string[] {
 const NICKNAMES: [nick: RegExp, boards: string[]][] = [
   [/^blue[-_ ]?pill/, ["stm32_min_dev@blue"]],
   [/^black[-_ ]?pill/, ["blackpill_f411ce", "blackpill_f401ce", "blackpill_f401cc", "stm32_min_dev@black"]],
-  [/^(?:raspberry[-_ ]?pi[-_ ]?)?pico[-_ ]?2/, ["rpi_pico2"]],
+  [/^(?:raspberry[-_ ]?pi[-_ ]?)?pico[-_ ]?2(?![-_ ]?w)/, ["rpi_pico2"]],
   [/^(?:raspberry[-_ ]?pi[-_ ]?)?pico[-_ ]?w$/, ["rpi_pico/rp2040/w"]],
   [/^(?:raspberry[-_ ]?pi[-_ ]?)?pico$/, ["rpi_pico"]],
   [/^micro[-_: ]?bit(?:[-_ ]?v?1)?$/, ["bbc_microbit", "bbc_microbit_v2"]],
   [/^micro[-_: ]?bit[-_ ]?v?2$/, ["bbc_microbit_v2"]],
   [/^(?:stm32)?f4[-_ ]?disco(?:very)?$|^discovery[-_ ]?f4/, ["stm32f4_disco"]],
-  [/^esp32[-_ ]?(?:dev[-_ ]?(?:kit|module|board)?|wroom)/, ["esp32_devkitc_wroom", "esp32_devkitc"]],
-  [/^teensy[-_ ]?4/, ["teensy40", "teensy41"]],
+  [/^esp[-_ ]?32[-_ ]?(?:dev[-_ ]?(?:kit|module|board)?|wroom|wrover|node[-_ ]?mcu)|^node[-_ ]?mcu[-_ ]?(?:esp[-_ ]?)?32/, ["esp32_devkitc"]],
+  [/^esp[-_ ]?32[-_ ]?s3[-_ ]?(?:dev[-_ ]?(?:kit|module|board)?|wroom)/, ["esp32s3_devkitc"]],
+  [/^esp[-_ ]?32[-_ ]?c3[-_ ]?(?:dev[-_ ]?(?:kit|module|board)?|wroom|mini)(?![\w-]*c)/, ["esp32c3_devkitm"]],
+  [/^esp[-_ ]?32[-_ ]?c6[-_ ]?(?:dev[-_ ]?(?:kit|module|board)?|wroom)/, ["esp32c6_devkitc"]],
+  [/^(?:seeed(?:uino)?[-_ ]?(?:studio)?[-_ ]?)?xiao[-_ ]?nrf[-_ ]?52840[-_ ]?sense/, ["xiao_ble/nrf52840/sense"]],
+  [/^(?:seeed(?:uino)?[-_ ]?(?:studio)?[-_ ]?)?xiao[-_ ]?(?:nrf[-_ ]?52840|ble)(?![-_ ]?sense)/, ["xiao_ble"]],
+  [/^(?:seeed(?:uino)?[-_ ]?(?:studio)?[-_ ]?)?xiao[-_ ]?samd21/, ["seeeduino_xiao"]],
+  [/^(?:raspberry[-_ ]?pi[-_ ]?)?pico[-_ ]?2[-_ ]?w$/, ["rpi_pico2/rp2350a/m33_0/w"]],
+  [/^(?:arduino[-_ ]?)?uno[-_ ]?r4[-_ ]?wi-?fi$/, ["arduino_uno_r4@wifi"]],
+  [/^(?:arduino[-_ ]?)?uno[-_ ]?r4(?:[-_ ]?minima)?$/, ["arduino_uno_r4@minima"]],
+  [/^teensy[-_ ]?4\.?0/, ["teensy40"]],
+  [/^teensy[-_ ]?4\.?1/, ["teensy41"]],
+  [/^teensy[-_ ]?4$/, ["teensy40", "teensy41"]],
 ];
+
+/** The boards a well-known everyday name is used for, whether or not a tree has them; more than one where the name does not say which. */
+export function nicknamed(name: string): string[] {
+  const plain = name.trim().toLowerCase();
+  // The entry that says most is the one meant: "pico 2 w" is not only a "pico 2".
+  const hits = NICKNAMES.filter(([re]) => re.test(plain)).map(([re, boards]) => ({ boards, said: re.exec(plain)![0].length }));
+  const most = Math.max(0, ...hits.map((h) => h.said));
+  return hits.filter((h) => h.said === most).flatMap((h) => h.boards);
+}
 
 /** Up to five board names of the tree that share most with a name it does not have, best first. */
 export function nearBoards(name: string, known: Iterable<string>, limit = 5): string[] {
   const all = [...known];
   const has = new Set(all);
-  const plain = name.trim().toLowerCase();
-  const nick = NICKNAMES.filter(([re]) => re.test(plain)).flatMap(([, boards]) => boards).filter((b) => has.has(b.split(/[@/]/)[0]!));
+  const nick = nicknamed(name).filter((b) => has.has(b.split(/[@/]/)[0]!));
   const rest = nearByWords(name, all, limit);
   return [...new Set([...nick, ...rest])].slice(0, limit);
 }
@@ -223,8 +242,32 @@ function nearByWords(name: string, known: Iterable<string>, limit: number): stri
   return scored.sort((a, b) => b.score - a.score || a.board.length - b.board.length || a.board.localeCompare(b.board)).slice(0, limit).map((s) => s.board);
 }
 
-/** A board the tree does not have: the image for it is the person's to build; the simulated run is not affected. */
-export function unknownBoard(name: string, zephyrVersion: string | undefined, near: string[]): Unsupported {
+/**
+ * A name that is no one board: a chip's, one that several boards share, or one that leaves open which of the board's
+ * processors is meant. No image is built until the person has said which; `why` names them.
+ */
+export function boardToName(name: string, why: string): Unsupported {
+  return {
+    what: `building for "${name}" as it is named`,
+    evidence: why,
+    scope: "board",
+    instead: "No board build is made until one is named. The simulated run is not affected.",
+    carryOn: "ask the person which one they have, then call plan again with that name as board",
+  };
+}
+
+/**
+ * A board the tree does not have: the image for it is the person's to build; the simulated run is not affected.
+ * `same`: boards it has with the same chip, one of which builds an image that chip runs.
+ */
+export function unknownBoard(name: string, zephyrVersion: string | undefined, near: string[], same: string[] = []): Unsupported {
+  if (same.length) return {
+    what: `building for "${name}"`,
+    evidence: `Zephyr${zephyrVersion ? ` ${zephyrVersion}` : ""}, which Deployable builds with, has no board of that name`,
+    scope: "board",
+    instead: `Zephyr has boards with the same chip: ${same.slice(0, 6).join(", ")}${same.length > 6 ? ", …" : ""}. An image built for one of them runs on that chip, with the pins of the person's own board set in an overlay.`,
+    carryOn: "tell the person that, ask which pins their board uses, and call plan again with the nearest of those boards; the overlay then names their pins. Its clock crystal and memory must match theirs, so have them check before they program the board",
+  };
   return {
     what: `building for "${name}"`,
     evidence: `Zephyr${zephyrVersion ? ` ${zephyrVersion}` : ""}, which Deployable builds with, has no board of that name${near.length ? `; near names it has: ${near.join(", ")}` : ""}`,
@@ -270,7 +313,7 @@ export function hostLimits(platform: string, arch: string, opts: { wsl?: boolean
 
 /** The command the installer gives for what is missing, for the person to agree to: it needs administrator rights. */
 const installCommand = (output: string): string => {
-  const command = /The command: (sudo apt-get install -y [a-z0-9 .+-]+)/.exec(output)?.[1]?.trim().replace(/\.$/, "");
+  const command = /The command: ((?:sudo (?:apt-get|dnf|zypper) install -y|sudo pacman -S --needed|brew install) [a-z0-9 .+-]+)/.exec(output)?.[1]?.trim().replace(/\.$/, "");
   return command ? ` with \`${command}\` (show them the command and run it only if they agree; where it asks for a password, they run it themselves)` : "";
 };
 
@@ -278,7 +321,7 @@ const installCommand = (output: string): string => {
  * Why an install could not be made on this computer, from the installer's output: a host that could not be reached,
  * or a tool that is missing. Undefined when the output shows neither (the failure is then reported as it is).
  */
-export function installLimit(output: string, what = "the first simulated run downloads Zephyr (about 500 MB from github.com, plus Python packages from pypi.org)"): Unsupported | undefined {
+export function installLimit(output: string, what = "the first simulated run downloads Zephyr (from github.com, about 750 MB on the disk, and Python packages from pypi.org)"): Unsupported | undefined {
   const missing = /^Missing: ([^\n]+?)\.?\s*(?:Install|$)/m.exec(output)?.[1]?.trim();
   if (missing) {
     return {
@@ -503,16 +546,32 @@ export function zephyrTreeLimit(version: string | undefined, base: string): Unsu
   };
 }
 
-/** The programs a simulated run needs on this computer: a C compiler for it, and what Zephyr's build is made of. */
-export const RUN_TOOLS = ["gcc", "cmake", "ninja", "python3", "git"];
+/**
+ * The programs a simulated run needs on this computer. With Deployable's own Zephyr: a C compiler for this computer,
+ * git, and something to download with; the installer brings the rest. With a Zephyr the person set up themselves
+ * (ZEPHYR_BASE), what its build is made of as well.
+ */
+export const runToolsMissing = (own: boolean, has: (tool: string) => boolean): string[] =>
+  [...["gcc", "git", ...(own ? [] : ["cmake", "ninja", "python3"])].filter((t) => !has(t)), ...(own && !has("curl") && !has("wget") ? ["curl"] : [])];
+
+/** The command that installs programs with this computer's package manager; undefined where none is known. */
+export function installWith(missing: string[], has: (tool: string) => boolean): string | undefined {
+  const names = (map: Record<string, string>) => missing.map((m) => map[m] ?? m).join(" ");
+  if (has("apt-get")) return `sudo apt-get install -y ${names({ gcc: "gcc libc6-dev", ninja: "ninja-build", python3: "python3 python3-venv" })}`;
+  if (has("dnf")) return `sudo dnf install -y ${names({ ninja: "ninja-build" })}`;
+  if (has("pacman")) return `sudo pacman -S --needed ${names({ python3: "python" })}`;
+  if (has("zypper")) return `sudo zypper install -y ${names({})}`;
+  if (has("brew")) return `brew install ${names({ python3: "python" })}`;
+  return undefined;
+}
 
 /** Simulated runs this computer cannot make until the named programs are installed. Undefined when none is missing. */
-export function missingToolsLimit(missing: string[]): Unsupported | undefined {
+export function missingToolsLimit(missing: string[], command?: string): Unsupported | undefined {
   if (!missing.length) return undefined;
   return {
     what: "simulated runs", evidence: `${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} not installed on this computer, and a simulated run needs ${missing.length === 1 ? "it" : "them"}`,
     limit: "yet", scope: "machine",
     instead: "Nothing in the request or the code is at fault. The requirements are still held to the person's words, and the page is written.",
-    carryOn: `write the code as planned; tell the person that ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} missing and ask before installing anything; call verify once ${missing.length === 1 ? "it is" : "they are"} there`,
+    carryOn: `write the code as planned; tell the person that ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} missing${command ? ` and that \`${command}\` installs ${missing.length === 1 ? "it" : "them"} (run it only if they agree; where it asks for a password, they run it themselves)` : " and ask before installing anything"}; call verify once ${missing.length === 1 ? "it is" : "they are"} there`,
   };
 }

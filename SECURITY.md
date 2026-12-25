@@ -58,15 +58,22 @@ is sandboxed.
 
 ## What leaves your machine
 
-- **The first Zephyr run** downloads about 500 MB: Zephyr and its modules from github.com (the clone is checked
-  against the commit of release v4.1.0), and Python packages from pypi.org (west 1.5.0, pinned, and the
-  requirements of Zephyr's build scripts, which are not pinned by Deployable). A board whose chip needs another
-  compiler downloads that compiler from the Zephyr SDK releases on github.com.
+- **The first Zephyr run** downloads Zephyr and its modules from github.com (the clone is checked against the commit
+  of release v4.5.1), and Python packages from pypi.org (west, cmake, ninja and two small image tools, pinned, and the
+  requirements of Zephyr's build scripts, which are not pinned by Deployable). Where this computer's Python is too
+  old, one is fetched with uv, also from pypi.org and github.com. A board's compiler comes from the Zephyr SDK
+  releases on github.com, each file held to a SHA-256 this plugin pins.
+- **Libraries and makers' files** a build needs are fetched from where Zephyr's own list says, mostly github.com.
+  Files a maker gives only compiled are held to the checksum in that list; under a licence of the maker's own they are
+  fetched only after you have said yes. That yes reaches Deployable through the model (`maker_files`).
 - **Renode** (for the register trace) is downloaded from github.com and checked against a fixed SHA-256.
 - **Chip data** (SVD files, packs, pin data) is downloaded when a chip is first asked about: the pack index from
   keil.com, packs from the chip makers' own servers that the index names, and files from the Open-CMSIS-Pack and
   STMicroelectronics repositories on github.com. The request names the chip.
-- **Vendor knowledge sources** you list in `knowledge.json` receive the questions Deployable sends them.
+- **Chip makers' servers** receive nothing until you add one: as a plugin of this marketplace (Claude Code then talks
+  to it), by a yes to `knowledge_search`'s offer for the two that want no account (Renesas, Microchip), or in
+  `knowledge.json`. From then on the company that runs it receives the questions Claude asks, under its own terms. Do
+  not have it ask about what that company should not read.
 - **The workbench page** loads its fonts from Google Fonts when it is opened. A published page holds your request,
   requirements, results and source code; files named like secrets are left out and values of settings named like
   passwords, keys or tokens are shown as "(hidden)", by name only. The same is done where a build's summary, error
