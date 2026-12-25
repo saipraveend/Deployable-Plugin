@@ -17,9 +17,10 @@ import { lstat, mkdir, mkdtemp, readlink, rm, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { boundedTest } from "./bounded.js";
-import { boardFilesChanged, buildWithLibraries, ensureZephyr, explainBuildFailure, foreignWestNote } from "./build.js";
+import { boardFilesChanged, buildWithLibraries, ensureZephyr, foreignWestNote } from "./build.js";
 import { DATA_MARK, DATA_NOTE, cleanOutput, endOf, shownData } from "./clean.js";
 import { librariesLacking } from "./drivers.js";
+import { undriven, whyNotBuilt } from "./linked.js";
 import { run, tail, toolEnv } from "./exec.js";
 import { NOT_SUPPORTED, PRETEND_SENSORS, hostLimits, notSupportedText, simBuildLimit, simBuildLimitText, zephyrInstallLimit } from "./support.js";
 import { LinkRefused, canvasPath, canvasPathForRead, readRegular, writeWhole } from "./safefs.js";
@@ -1906,9 +1907,11 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
     const stopped = Boolean(b.spawnError || b.timedOut || p.signal?.aborted);
     // A device the pretend board lacks, a library or a compiler this computer lacks: a limit of the simulated run,
     // said as one, and no fault of the program's.
-    const limit = stopped ? undefined : simBuildLimit(b.output);
+    // A device whose driver a setting of the program's would build is none: that is said as what went wrong.
+    const said = stopped ? undefined : simBuildLimit(b.output);
+    const limit = said?.kind === "console" && undriven(process.env.ZEPHYR_BASE, b.output, path.join(src, SIM_BUILD)).length ? undefined : said;
     if (limit) return { ok: false, command, stage: "build", ...(board ? { board } : {}), setup: true, notSupported: true, report: `${notes.length ? `${notes.join("\n")}\n\n` : ""}${simBuildLimitText(limit)}\n\nThe build's own lines (${DATA_NOTE}):\n${shownData(firstBuildErrors(b.output))}` };
-    const why = stopped ? "" : explainBuildFailure(b.output);
+    const why = stopped ? "" : whyNotBuilt(b.output, undefined, path.join(src, SIM_BUILD));
     return {
       ok: false, command, stage: "build", ...(board ? { board } : {}), ...(stopped ? { setup: true } : {}),
       report: `${notes.length ? `${notes.join("\n")}\n\n` : ""}${

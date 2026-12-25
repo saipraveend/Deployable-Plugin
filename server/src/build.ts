@@ -1267,9 +1267,10 @@ export const SIM_PARTS = "led0 to led3, sw0 and sw1, pwm_led0 to pwm_led3, two a
  * A failed Zephyr build's cause in plain words, where its output shows one of the causes that the compiler's own
  * lines do not explain: a setting in prj.conf that does not exist or did not take, or a name (an alias, a label)
  * the board's description does not have. `board` is the real board built for; left out, the build was for the
- * simulated board. Empty when the output shows neither.
+ * simulated board. Empty when the output shows neither. `there` names what this Zephyr has and the build did not turn
+ * on (linked.ts): nothing became of those, so its guides are not asked about them.
  */
-export function explainBuildFailure(output: string, board?: string): string {
+export function explainBuildFailure(output: string, board?: string, there?: ReadonlySet<string>): string {
   const out: string[] = [];
   const text = cleanOutput(output);
   // Kconfig stops at "Aborting due to Kconfig warnings"; the cause is the warning lines above it.
@@ -1318,7 +1319,7 @@ export function explainBuildFailure(output: string, board?: string): string {
     out.push(`The program does not fit: it needs ${Number(m[2]).toLocaleString("en-US")} bytes more ${ram ? "RAM" : "flash"} than ${board ?? "the board"} has for it. ${ram ? "Stacks and buffers are the usual places to save (CONFIG_MAIN_STACK_SIZE, CONFIG_HEAP_MEM_POOL_SIZE, CONFIG_NET_PKT_RX_COUNT, CONFIG_NET_BUF_RX_COUNT and their TX halves, CONFIG_LOG_BUFFER_SIZE)" : "Logging, the shell and floating-point printing are the usual places to save (CONFIG_LOG=n, CONFIG_SHELL=n, CONFIG_CBPRINTF_FP_SUPPORT=n, CONFIG_SIZE_OPTIMIZATIONS=y)"}; where that is not enough, the person needs a board with more of it, and is told so.`);
   }
   // Code written for an earlier Zephyr: what became of the calls and settings the build stopped at, in Zephyr's own words.
-  const moved = movedText(process.env.ZEPHYR_BASE, text);
+  const moved = movedText(process.env.ZEPHYR_BASE, text, there);
   if (moved) out.push(moved);
   return out.join("\n");
 }

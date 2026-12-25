@@ -76,7 +76,7 @@ arduino_spi: &spi1 { status = "okay"; pinctrl-0 = <&spi1_default>; cs-gpios = <&
   "dts/bindings/mipi-dbi/mipi-dbi-device.yaml": "include: base.yaml\non-bus: mipi-dbi\nproperties:\n  mipi-max-frequency:\n    type: int\n    required: true\n",
   "dts/bindings/display/vnd,vtft.yaml": 'description: VTFT display controller\ncompatible: "vnd,vtft"\ninclude: ["mipi-dbi-device.yaml"]\nproperties:\n  width:\n    type: int\n    required: true\n  height:\n    type: int\n    required: true\n',
   "drivers/display/Kconfig.vtft": "config VTFT\n\tbool\n\tdefault y\n\tdepends on DT_HAS_VND_VTFT_ENABLED\n",
-  "drivers/display/vtft.c": "#define DT_DRV_COMPAT vnd_vtft\n",
+  "drivers/display/vtft.c": "#define DT_DRV_COMPAT vnd_vtft\n#undef DT_DRV_COMPAT\n#define DT_DRV_COMPAT vnd_vtft9\n",
   "boards/shields/tft/tft.overlay": '/ { mipi_dbi { compatible = "zephyr,mipi-dbi-spi"; vtft@0 { compatible = "vnd,vtft"; reg = <0>; mipi-max-frequency = <20000000>; width = <240>; height = <320>; }; }; };\n',
   // An EEPROM, whose size is in its number; a GPS on a serial port.
   "dts/bindings/mtd/atmel,at24.yaml": 'description: I2C EEPROMs\ncompatible: "atmel,at24"\ninclude: ["i2c-device.yaml"]\nproperties:\n  size:\n    type: int\n    required: true\n  pagesize:\n    type: int\n    required: true\n  address-width:\n    type: int\n    required: true\n  timeout:\n    type: int\n    required: true\n',
@@ -95,6 +95,36 @@ arduino_spi: &spi1 { status = "okay"; pinctrl-0 = <&spi1_default>; cs-gpios = <&
   "dts/bindings/lora/vnd,vlora1.yaml": 'description: VLORA1 modem\ncompatible: "vnd,vlora1"\ninclude: ["spi-device.yaml"]\n',
   "drivers/lora/Kconfig": 'menuconfig LORA\n\tbool "LoRa"\n\nchoice LORA_BACKEND\n\tprompt "backend"\n\nconfig LORA_BACKEND_LIB\n\tbool\n\tdepends on ZEPHYR_VLIB_MODULE\n\tdepends on DT_HAS_VND_VLORA1_ENABLED || DT_HAS_VND_VLORA2_ENABLED\n\nconfig LORA_BACKEND_NATIVE\n\tbool\n\tdepends on DT_HAS_VND_VLORA2_ENABLED\n\nendchoice\n\nconfig VLORA\n\tbool "driver"\n\tdefault y\n\tdepends on DT_HAS_VND_VLORA1_ENABLED || DT_HAS_VND_VLORA2_ENABLED\n',
   "drivers/lora/vlora.c": "#define DT_DRV_COMPAT vnd_vlora1\n#undef DT_DRV_COMPAT\n#define DT_DRV_COMPAT vnd_vlora2\n",
+  // A radio that must be told one of a few things, which its boards say each in their own way.
+  "dts/bindings/lora/vnd,vlora3.yaml": 'description: VLORA3 modem\ncompatible: "vnd,vlora3"\ninclude: ["spi-device.yaml"]\nproperties:\n  power-output:\n    type: string\n    description: Which pin the antenna uses. Required when neither of the two enable pins is given.\n    enum: ["rfo", "pa-boost"]\n',
+  "drivers/lora/Kconfig.vlora3": "config LORA_VLORA3\n\tbool\n\tdefault y\n\tdepends on DT_HAS_VND_VLORA3_ENABLED\n",
+  "drivers/lora/vlora3.c": "#define DT_DRV_COMPAT vnd_vlora3\n",
+  ...Object.fromEntries(["one", "two", "three"].map((b, i) => [`boards/shields/lora_${b}/lora_${b}.overlay`, `&arduino_spi { vlora3@0 { compatible = "vnd,vlora3"; reg = <0>; spi-max-frequency = <1000000>; power-output = "${i ? "pa-boost" : "rfo"}"; }; };\n`])),
+  // An I/O expander: the usual number of pins is none it takes, and a sample still says a property that went.
+  "dts/bindings/gpio/gpio-controller.yaml": "properties:\n  ngpios:\n    type: int\n    default: 32\n    description: This property indicates the number of in-use slots\n",
+  "dts/bindings/gpio/vnd,vpcf857x.yaml": 'description: VPCF857x 8/16-bit I/O expander\ncompatible: "vnd,vpcf857x"\ninclude: ["i2c-device.yaml", "gpio-controller.yaml"]\nproperties:\n  ngpios:\n    enum: [8, 16]\n  width:\n    type: int\n    required: true\n',
+  "drivers/gpio/Kconfig.vpcf857x": "config GPIO_VPCF857X\n\tbool\n\tdefault y\n\tdepends on DT_HAS_VND_VPCF857X_ENABLED\n",
+  "drivers/gpio/gpio_vpcf857x.c": "#define DT_DRV_COMPAT vnd_vpcf857x\n",
+  "samples/drivers/vpcf/boards/ac100dk.overlay": '&arduino_i2c { vpcf857x@20 { compatible = "vnd,vpcf857x"; reg = <0x20>; width = <1>; old-one = <5>; }; };\n',
+  // Another display on the same driver, which no board of the tree has.
+  "dts/bindings/display/vnd,vtft9.yaml": 'description: VTFT9 display controller\ncompatible: "vnd,vtft9"\ninclude: ["mipi-dbi-device.yaml"]\nproperties:\n  width:\n    type: int\n    required: true\n  height:\n    type: int\n    required: true\n',
+  "drivers/display/Kconfig.vtft9": "config VTFT9\n\tbool\n\tdefault y\n\tdepends on DT_HAS_VND_VTFT9_ENABLED\n",
+  // A converter only a test has, at no speed at all, whose number of cells is fixed.
+  "dts/bindings/adc/vnd,vadc.yaml": 'description: VADC3208 converter\ncompatible: "vnd,vadc3208"\ninclude: ["spi-device.yaml"]\nproperties:\n  "#io-channel-cells":\n    const: 1\n    required: true\n    type: int\n  gain:\n    type: int\n    required: true\n',
+  "drivers/adc/Kconfig": "config ADC_VADC\n\tbool\n\tdefault y\n\tdepends on DT_HAS_VND_VADC3208_ENABLED\n",
+  "drivers/adc/vadc.c": "#define DT_DRV_COMPAT vnd_vadc3208\n",
+  "tests/drivers/build_all/adc/app.overlay": '&spi1 { vadc@1 { compatible = "vnd,vadc3208"; reg = <1>; spi-max-frequency = <0>; gain = <3>; }; };\n',
+  // Drivers Zephyr does not turn on by itself, one of which it means to take away.
+  "dts/bindings/modem/vnd,vgsm.yaml": 'description: VGSM cellular modem\ncompatible: "vnd,vgsm"\ninclude: ["uart-device.yaml"]\n',
+  "drivers/modem/Kconfig": 'config MODEM_VGSM\n\tbool "VGSM modem"\n\tdepends on DT_HAS_VND_VGSM_ENABLED\n',
+  "drivers/modem/vgsm.c": "#define DT_DRV_COMPAT vnd_vgsm\n",
+  "dts/bindings/wifi/vnd,vwifi.yaml": 'description: VWIFI Wi-Fi module\ncompatible: "vnd,vwifi"\ninclude: ["spi-device.yaml"]\n',
+  "drivers/wifi/Kconfig": 'config WIFI_VWIFI\n\tbool "VWIFI"\n\tdefault y\n\tselect DEPRECATED\n\tdepends on DT_HAS_VND_VWIFI_ENABLED\n',
+  "drivers/wifi/vwifi.c": "#define DT_DRV_COMPAT vnd_vwifi\n",
+  // An Ethernet chip, which has no address of its own.
+  "dts/bindings/ethernet/vnd,veth5500.yaml": 'description: VETH5500 Ethernet\ncompatible: "vnd,veth5500"\ninclude: ["spi-device.yaml"]\nproperties:\n  local-mac-address:\n    type: uint8-array\n',
+  "drivers/ethernet/Kconfig": "config ETH_VETH5500\n\tbool\n\tdefault y\n\tdepends on DT_HAS_VND_VETH5500_ENABLED\n",
+  "drivers/ethernet/veth5500.c": "#define DT_DRV_COMPAT vnd_veth5500\n",
 };
 
 let base: string;
@@ -208,6 +238,43 @@ describe("the overlay for a board", () => {
     expect(said).toContain("size = <32768>; pagesize = <64>; address-width = <16>;");
     expect(driverText(base, "24C256", "ac100dk")).toContain("Its kind is eeprom: read and written with eeprom_read and eeprom_write");
   });
+  it("says one of a few things as most boards say it, and names the others", () => {
+    expect(overlay(driverText(base, "VLORA3", "ac100dk"))).toContain('power-output = "pa-boost"; /* or rfo: Which pin the antenna uses */');
+  });
+  it("gives an I/O expander its number of pins, from its own number, and no property its description no longer has", () => {
+    const said = overlay(driverText(base, "VPCF8574", "ac100dk"));
+    expect(said).toContain("ngpios = <8>; /* the number of its pins */ width = <1>; };");
+    expect(said).not.toContain("old-one");
+    expect(overlay(driverText(base, "VPCF8575", "ac100dk"))).toContain("ngpios = <16>;");
+  });
+  it("takes what no board says from the part's nearest relative on the same driver, and says that", () => {
+    const said = driverText(base, "VTFT9", "ac100dk");
+    expect(overlay(said)).toContain('compatible = "vnd,vtft9"; reg = <0>; mipi-max-frequency = <20000000>; width = <240>; height = <320>;');
+    expect(said).toContain("No board of Zephyr's has this part: the values are those of boards/shields/tft/tft.overlay for its relative vnd,vtft, which has the same driver. Check each against the person's own module.");
+    expect(driverText(base, "VTFT", "ac100dk")).not.toContain("relative");
+  });
+  it("gives a bus a speed that works where only a test of the driver has the part, and the cells their fixed number", () => {
+    const said = overlay(driverText(base, "VADC3208", "ac100dk"));
+    expect(said).toContain("spi-max-frequency = <1000000>; /* a speed any part takes: its data sheet gives the fastest */");
+    expect(said).toContain("#io-channel-cells = <1>;");
+    expect(said).toContain("gain = <3>; /* from a test of the driver: check it against the part */");
+    expect(said).not.toContain("<…>");
+  });
+  it("turns on a driver that does not follow from the node, and the settings its kind is of no use without", () => {
+    const said = driverText(base, "VGSM", "ac100dk");
+    expect(said).toContain("Its kind is cellular modem");
+    expect(said).toMatch(/prj\.conf: CONFIG_MODEM=y, .*CONFIG_UART_INTERRUPT_DRIVEN=y, CONFIG_MODEM_VGSM=y, CONFIG_SERIAL=y\. CONFIG_MODEM_VGSM is its driver\./);
+  });
+  it("says that Zephyr means to take a driver away", () => {
+    const said = driverText(base, "VWIFI", "ac100dk");
+    expect(said).toContain("Zephyr marks this driver as deprecated: a later release may not have it.");
+    expect(said).toContain("CONFIG_WIFI=y, CONFIG_NETWORKING=y, CONFIG_NET_IPV4=y, CONFIG_NET_SOCKETS=y, CONFIG_NET_MGMT=y, CONFIG_NET_MGMT_EVENT=y, CONFIG_SPI=y.");
+  });
+  it("gives an Ethernet chip an address, and says it is to be another for each board", () => {
+    const said = driverText(base, "VETH5500", "ac100dk");
+    expect(overlay(said)).toContain("local-mac-address = [02 00 00 00 00 01]; /* its address on the network: another one for each board made */");
+    expect(said).toContain("CONFIG_ETH_DRIVER=y");
+  });
   it("says so where the board is not one Zephyr has, and writes the overlay for none", () => {
     expect(driverText(base, "VNDT280", "no_such_board")).toContain("The overlay below is not written for it.");
     expect(driverText(base, "VNDT280")).toContain("OVERLAY boards/<board>.overlay");
@@ -241,6 +308,16 @@ describe("pins as the board's legend has them", () => {
 describe("the libraries a failed build went without", () => {
   it("reads them from the settings' own report", () => {
     expect(librariesLacking(base, "warning: LSM6DSO (defined at …) has direct dependencies ZEPHYR_HAL_ST_MODULE (=n) && SENSOR (=y)", "/nowhere")).toEqual(["HAL_ST"]);
+  });
+  it("reads them from a library that takes another, from Zephyr's own part for one, and from a header that is not there", () => {
+    expect(librariesLacking(base, "CMake Error at CMakeLists.txt:3 (add_subdirectory):\n  … ZEPHYR_TF_PSA_CRYPTO_MODULE_DIR …", "/nowhere")).toEqual(["TF_PSA_CRYPTO"]);
+    expect(librariesLacking(base, "warning: HAS_SEMTECH_RADIO_DRIVERS (defined at modules/loramac-node/Kconfig:9) has direct dependencies 0 with value n", "/nowhere")).toEqual(["LORAMAC_NODE"]);
+    expect(librariesLacking(base, "fatal error: ff.h: No such file or directory", "/nowhere")).toEqual(["FATFS"]);
+    expect(librariesLacking(base, "src/main.c:2:10: fatal error: lvgl.h: No such file or directory", "/nowhere")).toEqual(["LVGL"]);
+    expect(librariesLacking(base, "src/main.c:2:10: fatal error: mine.h: No such file or directory", "/nowhere")).toEqual([]);
+  });
+  it("asks for Mbed TLS and the cryptography it is built on together", () => {
+    expect(librariesLacking(base, "warning: MBEDTLS (defined at …) has direct dependencies ZEPHYR_MBEDTLS_MODULE (=n)", "/nowhere").sort()).toEqual(["MBEDTLS", "TF_PSA_CRYPTO"]);
   });
   it("finds the part behind a device the link did not find", () => {
     const build = path.join(path.dirname(base), "build");

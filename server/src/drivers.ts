@@ -82,6 +82,7 @@ function propertiesOf(lines: string[] | undefined): Property[] {
       if (key[1] === "type") cur.type = v.replace(/["']/g, "");
       else if (key[1] === "required") cur.required = v === "true";
       else if (key[1] === "default") cur.usual = v.replace(/^["']|["']$/g, "");
+      else if (key[1] === "const") cur.choices = [v.replace(/^["']|["']$/g, "")];
       else if (choices && v) cur.choices = v.replace(/^\[|\]$/g, "").split(",").map((x) => x.trim().replace(/^["']|["']$/g, ""));
       else if (about && !/^[|>]/.test(v)) cur.about = v.replace(/^["']|["']$/g, "");
     } else if (choices && /^ {6}- /.test(line)) (cur.choices ??= []).push(line.trim().slice(2).replace(/\s+#.*$/, "").trim().replace(/^["']|["']$/g, ""));
@@ -414,6 +415,8 @@ function drivers(base: string): Drivers {
   return out;
 }
 const symbolOf = (compatible: string) => compatible.replace(/[^A-Za-z0-9]+/g, "_");
+/** The files that make a driver for a part or a peripheral. */
+export const driverSources = (base: string, compatible: string): string[] => drivers(base).sources.get(symbolOf(compatible).toLowerCase()) ?? [];
 
 /** What a driver's own source says: the channels it answers, the setting that turns it on (`byHand` where the part in the devicetree does not), and the libraries outside Zephyr it is built from. */
 export function driverFacts(base: string, b: Binding): { channels: string[]; modules: string[]; setting?: string; byHand?: true; leaving?: true } {
@@ -544,11 +547,11 @@ function nodeOf(b: Binding, kind: string, nodes: Example[], label: string, contr
   const stands = (p: { name: string; value: string }) => !known.size || (known.has(p.name) && takes(known.get(p.name)!, p.value));
   const has = new Map((model ? propertiesIn(model.text) : []).filter(stands).map((p) => [p.name, p.value]));
   const test = new Map(tests.flatMap((n) => propertiesIn(n.text)).filter(stands).map((p) => [p.name, p.value]));
-  /** The value most of the tree's boards and modules with this part give a property. */
-  const mostGive = (name: string) => {
+  /** What the tree's boards and modules with this part give a property, the value most of them give first. */
+  const given = (name: string) => {
     const seen = new Map<string, number>();
     for (const n of own) for (const p of propertiesIn(n.text)) if (p.name === name && stands(p)) seen.set(p.value, (seen.get(p.value) ?? 0) + 1);
-    return [...seen].sort((x, y) => y[1] - x[1])[0]?.[0];
+    return [...seen].sort((x, y) => y[1] - x[1]).map(([value]) => value);
   };
   const pins: string[] = [];
   const lines: string[] = [];
@@ -571,14 +574,23 @@ function nodeOf(b: Binding, kind: string, nodes: Example[], label: string, contr
     if (eeprom) { put(p.name, `<${eeprom[EEPROM_FIGURES[p.name]!]}>`); continue; }
     // The pins of an I/O expander are in its number: a PCF8574 has 8, a PCF8575 16.
     if (p.name === "ngpios" && p.choices?.includes("16") && p.choices.includes("8")) { put(p.name, /(?:75|17|16|55|35|39)[a-z]*$/.test(asked[0] ?? "") ? "<16>" : "<8>", "the number of its pins"); continue; }
-    if (has.has(p.name)) { put(p.name, has.get(p.name)); continue; }
-    if (test.has(p.name) && !/&/.test(test.get(p.name)!)) { put(p.name, test.get(p.name), p.name.startsWith("#") ? "" : "from a test of the driver: check it against the part"); continue; }
-    if (p.choices?.length) {
-      const first = mostGive(p.name) ?? (p.type.startsWith("string") ? `"${p.choices[0]}"` : `<${p.choices[0]}>`);
-      const others = p.choices.filter((c) => c !== first.replace(/^["<]|[">]$/g, ""));
+    // One of a few things is as most of the tree's boards say it, not as the first one does; the others are named
+    // where they do not all say the same.
+    const said = given(p.name);
+    if (p.choices && p.choices.length > 1 ? said.length > 0 : has.has(p.name)) {
+      const first = p.choices && p.choices.length > 1 ? said[0]! : has.get(p.name)!;
+      const others = p.choices && said.length > 1 ? p.choices.filter((c) => c !== first.replace(/^["<]|[">]$/g, "")) : [];
       put(p.name, first, others.length ? `or ${others.slice(0, 5).join(", ")}: ${short(p.about)}` : "");
       continue;
     }
+    // A test has no bus to run at a speed, and says so.
+    if (test.has(p.name) && !/&/.test(test.get(p.name)!) && !(p.name === "spi-max-frequency" && test.get(p.name) === "<0>")) { put(p.name, test.get(p.name), p.name.startsWith("#") || p.type === "boolean" || p.choices?.length === 1 ? "" : "from a test of the driver: check it against the part"); continue; }
+    if (p.choices?.length) {
+      put(p.name, p.type.startsWith("string") ? `"${p.choices[0]}"` : `<${p.choices[0]}>`, p.choices.length > 1 ? `or ${p.choices.slice(1, 6).join(", ")}: ${short(p.about)}` : "");
+      continue;
+    }
+    // Slow enough for any part on short wires; the driver works at it all the same.
+    if (p.name === "spi-max-frequency") { put(p.name, "<1000000>", "a speed any part takes: its data sheet gives the fastest"); continue; }
     put(p.name, p.type === "boolean" ? undefined : "<…>", p.about.slice(0, 90) || "the part needs it");
   }
   // A driver for several parts can have a property that says which it is (dht22, where the default is the DHT11).
@@ -593,6 +605,24 @@ function nodeOf(b: Binding, kind: string, nodes: Example[], label: string, contr
     if (compatible && !/partition/.test(compatible) && !/&|^\s*reg\s*=/m.test(m[2]!)) lines.push(`${m[1]} {`, ...m[2]!.split(";").map((x) => x.trim().replace(/\s+/g, " ")).filter(Boolean).map((x) => `${x};`), "};");
   }
   return { lines, pins, ...(model ? { model } : {}) };
+}
+
+/**
+ * Where nothing in the tree says what a part must be given: the boards of its nearest relative, one with the same
+ * driver that is asked for the same things (an SSD1309 is laid out as an SSD1306 is).
+ */
+function relative(base: string, d: Binding, its: Example[]): { of: Binding; nodes: Example[] } | undefined {
+  const mine = new Set(driverSources(base, d.compatible));
+  const figures = (b: Binding) => demanded(Object.values(b.on).flat()).filter((p) => p.type !== "boolean" && p.choices?.length !== 1 && !isPin(p.name) && p.name !== "spi-max-frequency").map((p) => p.name);
+  const needs = [...new Set(figures(d))];
+  const told = new Set(its.flatMap((n) => propertiesIn(n.text).map((p) => p.name)));
+  if (!mine.size || its.some((n) => !/^tests/.test(n.file)) || needs.every((n) => told.has(n))) return undefined;
+  const asks = (b: Binding) => new Set(figures(b));
+  const shared = (b: Binding) => { const x = nameOf(b), y = nameOf(d); let i = 0; while (i < x.length && x[i] === y[i]) i++; return i; };
+  return bindings(base)
+    .filter((b) => b.group === d.group && b.compatible !== d.compatible && driverSources(base, b.compatible).some((f) => mine.has(f)) && needs.every((n) => asks(b).has(n)))
+    .map((b) => ({ of: b, nodes: examples(base, b.compatible).filter((n) => !/^tests/.test(n.file)) }))
+    .filter((x) => x.nodes.length).sort((x, y) => shared(y.of) - shared(x.of))[0];
 }
 
 /** Devicetree lines set out by their brackets. */
@@ -644,8 +674,10 @@ export function driverText(base: string, part: string, asked?: string): string {
     if (near.length > 6 || (near.length && !/\d/.test(part))) return `Parts Zephyr ${version} has drivers for that match "${part}": ${near.map((b) => b.compatible).join(", ")}. Ask the person which part they have, then call part_driver with its name.`;
     return `Zephyr ${version} has no driver for "${part}" by that name.${near.length ? ` Near names it has: ${near.map(line).join("; ")}. One of these serves only if the person's part really is that one, or its data sheet says it answers the same registers.` : ""} Check the part number with the person. A part with no driver is used over its bus directly (i2c_write_read_dt, spi_transceive_dt), from its data sheet: tell the person that is what it takes, and that the simulated run does not model it.`;
   }
-  const nodes = examples(base, d.compatible);
-  const { names: compatibles, by } = namesFor(base, d, nodes);
+  const its = examples(base, d.compatible);
+  const { names: compatibles, by } = namesFor(base, d, its);
+  const kin = relative(base, d, its);
+  const nodes = [...its, ...(kin?.nodes ?? [])];
   const use = useOf(d);
   const facts = driverFacts(base, by ?? d);
   // Described, and no driver answers for it: a node of it would be a device that is never there.
@@ -731,7 +763,8 @@ export function driverText(base: string, part: string, asked?: string): string {
     if (bus) out.push(`On ${board}: the ${wire!.toUpperCase()} bus ${bus.label}${bus.label === bus.node ? "" : ` (${bus.node})`}${bus.pins.length ? `, pins ${bus.pins.join(", ")}` : ""}${bus.cs && wire === "spi" ? `, chip select ${pinWritten(bus.cs, dts)}` : ""}. Tell the person to wire the part to these pins${wire === "uart" ? " (its TX to the board's RX, its RX to the board's TX)" : ""}, with its supply as its data sheet says and ground. If theirs is wired elsewhere, change the bus.`);
     else if (dts && wire) out.push(`${board}: its own file gives no ${wire === "uart" ? "serial port beside the one it prints on" : `${wire.toUpperCase()} bus`} its pins. The overlay must also give one its pins (pinctrl-0 and pinctrl-names, as another board with this chip does: see ${path.relative(base, target!.dir)}); ask the person which pins they use.`);
     out.push(`OVERLAY ${board ? overlayFile(board) : "boards/<board>.overlay"}:\n${heads.map((h) => `#include <${h}>\n`).join("")}${laidOut(text)}`);
-    if (d.group === "display" && model) out.push(`Its width, height and offsets are those of ${model.file}: set them to the person's own module.`);
+    if (kin) out.push(`No board of Zephyr's has this part: the values are those of ${model?.file ?? "one"} for its relative ${kin.of.compatible}, which has the same driver. Check each against the person's own module.`);
+    else if (d.group === "display" && model) out.push(`Its width, height and offsets are those of ${model.file}: set them to the person's own module.`);
     const wiring = wiringSaid(d);
     if (wiring) out.push(`Its description on wiring: ${wiring}.`);
     if (pins.length) out.push(`PIN stands for a pin the person must name (${[...new Set(pins)].join(", ")}), and &${controller} for the port it is on: ask them, never pick one.`);

@@ -35,7 +35,7 @@ export function plainRst(s: string): string {
 
 const guides = new Map<string, Entry[]>();
 /** A tree is known by its folder and its release: an update puts another release in the same folder. */
-const keyOf = (base: string) => `${base} ${readText(path.join(base, "VERSION"))}`;
+export const keyOf = (base: string) => `${base} ${readText(path.join(base, "VERSION"))}`;
 const readText = (f: string) => { try { return readFileSync(f, "utf8"); } catch { return ""; } };
 
 /** The entries of every migration guide in a tree and what its release notes list as removed or deprecated, the newest release's first; none where the tree has no documentation. */
@@ -333,7 +333,7 @@ function propertiesNow(output: string): string {
 }
 
 /** What became of the names a failed build stopped at, for the reader who has to change the code: at most four lines; empty where the tree says nothing of them. */
-export function movedText(base: string | undefined, output: string): string {
+export function movedText(base: string | undefined, output: string, there?: ReadonlySet<string>): string {
   if (!base) return "";
   const stops = stoppedAt(output);
   const { lines: now, known } = declaredNow(base, stops);
@@ -341,7 +341,7 @@ export function movedText(base: string | undefined, output: string): string {
   const said = new Set<string>();
   for (const { name, also } of stops) {
     if (lines.length === 3) break;
-    if (known.has(name)) continue;
+    if (known.has(name) || there?.has(name)) continue;
     // Before Zephyr 3.4 its headers could be named without the zephyr/ in front: <drivers/gpio.h>, <zephyr.h>.
     if (/\.h$/.test(name) && !name.startsWith("zephyr/")) {
       const now = name === "zephyr.h" ? "kernel.h" : name;

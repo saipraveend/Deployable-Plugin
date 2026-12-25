@@ -6,7 +6,8 @@ import { BOARD_PACKS } from "./packs.js";
 import { analyze, pickAnalyzer, type Analyzer } from "./analyze.js";
 import { settleBoard } from "./boards.js";
 import { librariesLacking } from "./drivers.js";
-import { arduinoBoard, arduinoMissing, coreListed, saysCoreMissing, which, boardFilesChanged, detectBuildSystem, detectToolchains, buildWithLibraries, ensureToolchain, ensureZephyr, explainBuildFailure, foreignWestNote, hostTestProblem, installsFinished, planBuild, planFlash, ensureRenode, runSteps, safeArg, type BuildAction, type BuildSystem } from "./build.js";
+import { whyNotBuilt } from "./linked.js";
+import { arduinoBoard, arduinoMissing, coreListed, saysCoreMissing, which, boardFilesChanged, detectBuildSystem, detectToolchains, buildWithLibraries, ensureToolchain, ensureZephyr, foreignWestNote, hostTestProblem, installsFinished, planBuild, planFlash, ensureRenode, runSteps, safeArg, type BuildAction, type BuildSystem } from "./build.js";
 import { cleanOutput } from "./clean.js";
 import { run } from "./exec.js";
 import { STEP_NAME, recordEvidence, type Actor, type Evidence, type EvidenceKind, type EvidenceLevel } from "./canvas.js";
@@ -365,7 +366,7 @@ export class Engine {
     if (system === "zephyr" && action === "build") {
       // What the compiler's own lines do not explain (a setting Zephyr does not know, a name the board lacks), in
       // plain words, and a west workspace above the project that was deliberately not used.
-      const why = result.ok ? "" : explainBuildFailure(result.report, board && !/^native_/.test(board) ? board : undefined);
+      const why = result.ok ? "" : whyNotBuilt(result.report, board && !/^native_/.test(board) ? board : undefined, path.join(dir, "build"));
       const west = foreignWestNote(dir);
       extra = `${settled?.note ? `\n\nBOARD: ${settled.note}.` : ""}${library}${why ? `\n\nWHAT WENT WRONG, in plain words:\n${why}` : ""}${west ? `\n\n${west}` : ""}`;
     }

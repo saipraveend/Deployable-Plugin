@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { countFindings } from "./analyze.js";
-import { boardFilesChanged, buildFailureKind, ensureRenode, ensureToolchain, ensureZephyr, explainBuildFailure, findZephyr, foreignWestNote, forgetInstallFailures, hostTestProblem, installFailure, parseYaml, planBuild, planFlash, renodeOnPath, runSteps, safePort, simulatedRunProblem, summarize, toolchainEnv, toolchainProblem, zephyrBoard } from "./build.js";
+import { boardFilesChanged, buildFailureKind, buildWithLibraries, ensureRenode, ensureToolchain, ensureZephyr, explainBuildFailure, findZephyr, foreignWestNote, forgetInstallFailures, hostTestProblem, installFailure, parseYaml, planBuild, planFlash, renodeOnPath, runSteps, safePort, simulatedRunProblem, summarize, toolchainEnv, toolchainProblem, zephyrBoard } from "./build.js";
 import { Engine, missingFlashTool } from "./engine.js";
 import { FAULT, simulate } from "./simulate.js";
 
@@ -860,6 +860,69 @@ Exception: Failed to fetch: 403, {"message":"GitHub access to this repository is
   });
 });
 
+describe.skipIf(!hasBash)("the libraries a build went without", () => {
+  /** A Zephyr with four libraries in its list and none of them fetched, and a stand-in installer that puts the named ones there. */
+  const zephyr = (fetch = "") => {
+    delete process.env.ZEPHYR_BASE;
+    forgetInstallFailures();
+    const own = process.env.DEPLOYABLE_ZEPHYR_DIR!;
+    mkdirSync(path.join(own, "ws", "zephyr"), { recursive: true });
+    writeFileSync(path.join(own, "ws", "zephyr", "west.yml"), `manifest:\n  projects:\n${["mbedtls:modules/crypto/mbedtls", "tf-psa-crypto:modules/crypto/tf-psa-crypto", "hal_st:modules/hal/st", "lvgl:modules/lib/gui/lvgl"].map((x) => `    - name: ${x.split(":")[0]}\n      path: ${x.split(":")[1]}\n`).join("")}`);
+    writeFileSync(path.join(own, ".installed-v4.5.1"), "");
+    const dir = tmp("plugin");
+    const log = path.join(dir, "runs.log");
+    script(path.join(dir, "install-zephyr.sh"), `echo "$*" >> "${log}"\n${fetch || `for m in "$@"; do case "$m" in hal_st) d=hal/st;; lvgl) d=lib/gui/lvgl;; *) d=crypto/$m;; esac; mkdir -p "$DEPLOYABLE_ZEPHYR_DIR/ws/modules/$d"; touch "$DEPLOYABLE_ZEPHYR_DIR/ws/modules/$d/CMakeLists.txt"; done`}`);
+    process.argv[1] = path.join(dir, "deployable-connector.cjs");
+    return { own, runs: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []) };
+  };
+  /** A build that fails naming one library after another, and passes once it names no more. */
+  const build = (...asks: string[][]) => {
+    let at = 0;
+    const next = async () => ({ ok: at >= asks.length, needs: asks[at++] ?? [] });
+    return { next, made: () => at };
+  };
+  it("are fetched round by round, as the build with the first of them names the next", async () => {
+    const z = zephyr();
+    const b = build(["MBEDTLS"], ["TF_PSA_CRYPTO"]);
+    const got = await buildWithLibraries(await b.next(), b.next, (f) => f.needs);
+    expect(got).toMatchObject({ result: { ok: true }, fetched: ["mbedtls", "tf-psa-crypto"] });
+    expect(got.problem).toBeUndefined();
+    expect(z.runs()).toEqual(["mbedtls", "tf-psa-crypto"]);
+    expect(b.made()).toBe(3);
+  });
+  it("are fetched once: a build that fails for another reason, or names one that is there, is not made again", async () => {
+    const z = zephyr();
+    const b = build(["HAL_ST"], ["HAL_ST"], ["HAL_ST"]);
+    const got = await buildWithLibraries(await b.next(), b.next, (f) => f.needs);
+    expect(got).toMatchObject({ result: { ok: false }, fetched: ["hal_st"] });
+    expect(b.made()).toBe(2);
+    const other = build([], []);
+    expect(await buildWithLibraries(await other.next(), other.next, () => [])).toMatchObject({ result: { ok: false }, fetched: [] });
+    expect(await buildWithLibraries({ ok: false as boolean }, async () => ({ ok: true }), () => ["NO_SUCH_LIBRARY"])).toEqual({ result: { ok: false }, fetched: [] });
+    expect(z.runs()).toEqual(["hal_st"]);
+  });
+  it("say why where one could not be fetched, and leave the failed build as it was", async () => {
+    zephyr(`echo "fatal: unable to access 'https://github.com/zephyrproject-rtos/lvgl/': The requested URL returned error: 403"; exit 1`);
+    const b = build(["LVGL"], []);
+    const got = await buildWithLibraries(await b.next(), b.next, (f) => f.needs);
+    expect(got).toMatchObject({ result: { ok: false }, fetched: [] });
+    expect(got.problem).toMatch(/^The code needs lvgl, which could not be fetched from github\.com: .*HTTP 403/);
+    expect(b.made()).toBe(1);
+    forgetInstallFailures();
+  });
+  it("are named with the command, and nothing is changed, in a Zephyr the person set up", async () => {
+    const z = zephyr();
+    const theirs = path.join(tmp("theirs"), "zephyr");
+    mkdirSync(theirs, { recursive: true });
+    writeFileSync(path.join(theirs, "west.yml"), readFileSync(path.join(z.own, "ws", "zephyr", "west.yml"), "utf8"));
+    process.env.ZEPHYR_BASE = theirs;
+    const got = await buildWithLibraries({ ok: false as boolean }, async () => ({ ok: true }), () => ["LVGL"]);
+    expect(got).toMatchObject({ result: { ok: false }, fetched: [] });
+    expect(got.problem).toMatch(/It is the person's own Zephyr, so nothing was changed in it: `west update lvgl`/);
+    expect(z.runs()).toEqual([]);
+  });
+});
+
 describe.skipIf(!hasBash)("an install that failed", () => {
   const failing = (body: string) => {
     const dir = tmp("plugin");
@@ -996,5 +1059,24 @@ CMake Error at /home/user/.deployable/zephyr/ws/zephyr/cmake/modules/kconfig.cma
     expect(led).not.toContain("pwm-leds");
     expect(explainBuildFailure("error: 'DT_N_NODELABEL_usart9_P_status' undeclared", "nucleo_g431rb")).toContain("node label usart9");
     expect(explainBuildFailure("src/main.c:3:1: error: expected ';' before '}' token")).toBe("");
+  });
+  it("names the property a driver reads and the node is not given, once for each", () => {
+    const line = "error: 'DT_N_S_soc_S_spi_40003000_S_enc28j60_0_P_local_mac_address_IDX_0' undeclared here (not in a function)";
+    const why = explainBuildFailure(`${line}\n${line}`, "nrf52840dk/nrf52840");
+    expect(why).toBe("The driver of the devicetree node enc28j60@0 reads its property local-mac-address, which the node is not given. Add it to the node in boards/nrf52840dk_nrf52840.overlay; dts/bindings in the Zephyr tree says what it means.");
+  });
+  it("says that a program does not fit, by how much and in what", () => {
+    const over = (region: string, n: number) => explainBuildFailure(`ld.bfd: zephyr/zephyr_pre0.elf section \`noinit' will not fit in region \`${region}'\nld.bfd: region \`${region}' overflowed by ${n} bytes`, "nucleo_g431rb");
+    expect(over("RAM", 7364)).toMatch(/^The program does not fit: it needs 7,364 bytes more RAM than nucleo_g431rb has for it\. .*CONFIG_MAIN_STACK_SIZE/);
+    expect(over("FLASH", 120)).toMatch(/^The program does not fit: it needs 120 bytes more flash than nucleo_g431rb has for it\./);
+  });
+  it("names the settings a misspelt one is near to, from the tree itself", () => {
+    const base = path.join(tmp("near"), "zephyr");
+    mkdirSync(path.join(base, "lib"), { recursive: true });
+    writeFileSync(path.join(base, "VERSION"), "VERSION_MAJOR = 4\nVERSION_MINOR = 5\nPATCHLEVEL = 1\n");
+    writeFileSync(path.join(base, "lib", "Kconfig"), "config ZVFS_OPEN_MAX\n\tint \"Maximum number of open files\"\n\nconfig OTHER\n\tbool \"Other\"\n");
+    process.env.ZEPHYR_BASE = base;
+    expect(explainBuildFailure("/work/fw/prj.conf:7: warning: attempt to assign the value '16' to the undefined symbol OPEN_MAX", "nucleo_g431rb"))
+      .toContain("prj.conf line 7 sets CONFIG_OPEN_MAX, which does not exist in this Zephyr (it has CONFIG_ZVFS_OPEN_MAX): check its spelling");
   });
 });

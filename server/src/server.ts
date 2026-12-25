@@ -5,7 +5,7 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, explainBuildFailure, findZephyr, prepareZephyr, renodeOnPath, toolchainProblem, which, zephyrBoard, zephyrBoardNames, zephyrRoot, zephyrVersion } from "./build.js";
+import { BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, findZephyr, prepareZephyr, renodeOnPath, toolchainProblem, which, zephyrBoard, zephyrBoardNames, zephyrRoot, zephyrVersion } from "./build.js";
 import { Devices, type DeviceFacts } from "./device.js";
 import { findExamples, recordExamples, scoreExamples } from "./examples.js";
 import { STEP_NAME, addRequirement, canvasState, clearChecked, fingerprint, linkEvidence, readChecked, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeCanvasFile, removeRequirement, replaceRequirements, sameRequest, writeCanvasText, writeChecked, writeReport, writeRequest, type Link } from "./canvas.js";
@@ -28,6 +28,7 @@ import { paidModels, relayChat, stepModels } from "./llm.js";
 import { boardsWithChip, catalogue, settleBoard } from "./boards.js";
 import { canAsk, howToAdd, makerLine, makerOf, sourcesOf, withChip } from "./makers.js";
 import { driverText } from "./drivers.js";
+import { whyNotBuilt } from "./linked.js";
 import { SESSION_PREFIX, sessionOk, sessionExpired } from "./session.js";
 import { createShare, readShare } from "./share.js";
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
@@ -1937,7 +1938,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           code: "The compiler for the board found a fault the simulated build did not: fix the first error above, then verify again.",
         };
         // The cause in plain words comes first, where the log shows one of the causes a compiler's own lines do not explain.
-        const boardWhy = built && !built.ok && kind !== "toolchain" ? explainBuildFailure(unmarked(built.report), board) : "";
+        const boardWhy = built && !built.ok && kind !== "toolchain" ? whyNotBuilt(unmarked(built.report), board, path.join(dir, "build")) : "";
         const boardLog = built && boardWhy ? built.report.replace(`\n\nWHAT WENT WRONG, in plain words:\n${boardWhy}`, "") : built?.report ?? "";
         const forBoard = built && !built.ok && kind === "toolchain" && board
           ? `\n\nBUILD for ${board}: not made.\n${notSupportedText(noCompiler(board, compilerReason(boardLog)))}\n${boardLog.length > 3000 ? `…\n${endOf(boardLog, 3000)}` : boardLog}`
@@ -1958,7 +1959,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const skippedChecks = sim.results.filter((c) => c.notJudged);
         const noPlan = opts.connector && !(await readRequest(dir)) ? "\nNo request is recorded here: call plan first, so that results attach to requirements held to the person's words." : "";
         // What stopped it decides the words: only a failed build has a first error to fix.
-        const simWhy = !sim.ok && !sim.setup && sim.stage !== "run" && sim.stage !== "inputs" ? explainBuildFailure(unmarked(sim.message)) : "";
+        const simWhy = !sim.ok && !sim.setup && sim.stage !== "run" && sim.stage !== "inputs" ? whyNotBuilt(unmarked(sim.message), undefined, path.join(dir, ".deployable", "sim-build")) : "";
         // What Deployable cannot check is in no count: the result is of the requirements it can.
         const apartReqs = after.requirements.filter((r) => r.status === "not-supported");
         const checkable = after.requirements.length - apartReqs.length;
