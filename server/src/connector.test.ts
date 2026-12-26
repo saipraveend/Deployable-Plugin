@@ -224,7 +224,8 @@ describe("starter code", () => {
     expect(wrote.text).toMatch(/^Wrote .*Makefile/);
     expect(wrote.text).toMatch(/Write the application in src\/main\.c/);
     expect(wrote.text).toMatch(/also holds prj\.conf/);
-    expect(wrote.text.length).toBeLessThan(2500);
+    // Short, not counting what it adds on a computer that lacks the compiler or the emulator.
+    expect(wrote.text.replace(/^Not installed on this computer:.*$/m, "").length).toBeLessThan(2500);
     const long = await b.call("starter", { board: "stm32f405-baremetal", full: true });
     expect(long.text.length).toBeGreaterThan(wrote.text.length);
     await writeFile(path.join(b.dir, "Makefile"), "all:\n\techo mine\n");
