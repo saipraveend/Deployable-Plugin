@@ -516,7 +516,10 @@ esac`);
     writeFileSync(path.join(root, "ws", ".west", "config"), "");
     const order = path.join(root, "order.log");
     script(path.join(root, "venv", "bin", "west"), `echo "start $1 $2" >> "${order}"; sleep 0.5; echo "end $1 $2" >> "${order}"`);
-    const both = spawnSync("bash", ["-c", `bash "$1" hal_a & bash "$1" hal_b & wait`, "-", path.join(PLUGIN, "install-zephyr.sh")], { env: { ...process.env, DEPLOYABLE_ZEPHYR_DIR: root }, encoding: "utf8" });
+    // A mkdir that says yes to both runs, as Ubuntu 26.04's can when they ask at the same moment.
+    const bin = path.join(root, "bin");
+    script(path.join(bin, "mkdir"), `PATH="\${PATH#*:}"; mkdir "$@" 2>/dev/null || [ -d "\${!#}" ]`);
+    const both = spawnSync("bash", ["-c", `bash "$1" hal_a & bash "$1" hal_b & wait`, "-", path.join(PLUGIN, "install-zephyr.sh")], { env: { ...process.env, DEPLOYABLE_ZEPHYR_DIR: root, PATH: `${bin}${path.delimiter}${process.env.PATH}` }, encoding: "utf8" });
     expect(both.status, both.stdout + both.stderr).toBe(0);
     const lines = readFileSync(order, "utf8").trim().split("\n");
     // Never two at once: each step ends before the next starts, and a run's two steps (the module, the Python packages it names) come together.

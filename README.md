@@ -6,15 +6,27 @@
 
 <sub>A real run, replayed. Request: "Blink the LED twice a second and print a counter once a second. My board is a Raspberry Pi Pico 2."</sub>
 
-Beta, version 0.6.0 · Linux, or Windows with WSL · free, [Apache-2.0](LICENSE)
+Beta, version 0.6.1 · Linux, or Windows with WSL · free, [Apache-2.0](LICENSE)
 
-**[Install](#install-in-3-steps) · [First request](#your-first-request) · [How it works](#how-it-works) · [Put it on your board](#put-it-on-your-board) · [Share it](#share-it) · [Something wrong?](#something-wrong)**
+**[Start](#start-in-one-click-or-one-line) · [Install](#install-in-3-steps) · [First request](#your-first-request) · [How it works](#how-it-works) · [Put it on your board](#put-it-on-your-board) · [Share it](#share-it) · [Something wrong?](#something-wrong)**
 
 ---
 
+## Start in one click, or one line
+
+**In your browser, nothing to install:** **[Try it in Claude Code on the web](https://claude.ai/code?repositories=saipraveend/deployable-plugin&prompt=Zephyr%2C%20no%20board%20yet.%20Blink%20the%20LED%20twice%20a%20second%20and%20print%20a%20counter%20once%20a%20second.)**. The first request is already typed. Read it and send it. This needs a Claude plan with Claude Code on the web, and GitHub connected to it.
+
+**On your computer, one line.** Paste this into a terminal, not into Claude. It adds the plugin and starts Claude Code with the first request:
+
+```bash
+claude plugin install deployable --marketplace saipraveend/deployable-plugin && claude "Zephyr, no board yet. Blink the LED twice a second and print a counter once a second."
+```
+
+**You need** [Claude Code](https://code.claude.com/docs/en/setup) 2.1.292 or newer and [Node.js](https://nodejs.org) 20 or newer, plus `git`, `curl` and a C compiler (`gcc`). You do not need a board, Zephyr, Python or CMake.
+
 ## Install in 3 steps
 
-**You need** [Claude Code](https://code.claude.com/docs/en/setup) and [Node.js](https://nodejs.org) 20 or newer, plus `git`, `curl` and a C compiler (`gcc`). You do not need a board, Zephyr, Python or CMake.
+For when Claude Code is already open.
 
 ### 1. Add the plugin
 
@@ -45,22 +57,11 @@ Open Claude Code in any folder and paste this:
 |---|---|
 | **Terminal** (also inside JetBrains) | The three steps above. |
 | **Terminal, before version 2.1.275** | In your shell, not in Claude: `claude plugin marketplace add saipraveend/deployable-plugin`, then `claude plugin install deployable@deployable`. |
-| **VS Code extension** | Type `/plugins`. On the **Marketplaces** tab add `saipraveend/deployable-plugin`, then install **deployable** on the **Plugins** tab. |
+| **VS Code extension** | Paste `vscode://anthropic.claude-code/install-plugin?plugin=deployable&marketplace=saipraveend/deployable-plugin` into your browser's address bar, or type `/plugins`. On the **Marketplaces** tab add `saipraveend/deployable-plugin`, then install **deployable** on the **Plugins** tab. |
 | **Desktop app**, Code tab | Add it once in a terminal as above. It then shows under **+** → **Plugins**. |
 | **Claude Code on the web** | Open [claude.ai/customize/plugins](https://claude.ai/customize/plugins), add the marketplace `saipraveend/deployable-plugin`, turn **deployable** on, and start a new session. |
 
 We ran the terminal steps. The other rows follow [Claude Code's own guide](https://code.claude.com/docs/en/discover-plugins).
-
-</details>
-
-<details>
-<summary><b>It says the repository cannot be found</b></summary>
-
-While this repository is private, only people it has been shared with can install from it. Ask the person who sent you here for access, accept the invitation from GitHub, then sign in once on your computer with [GitHub's command-line tool](https://cli.github.com) and repeat step 1:
-
-```bash
-gh auth login
-```
 
 </details>
 
