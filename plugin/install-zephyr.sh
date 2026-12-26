@@ -86,8 +86,11 @@ cd "$ROOT"
 LOCK="$ROOT/.install.lock"
 me="$$ $(uname -n)"
 alive() { kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1; }
+# The owner file decides who holds it: bash itself creates it only if it is not there. mkdir alone does not decide: the
+# one in Ubuntu 26.04 can report success to two runs that make the folder at the same moment.
+take() { mkdir "$LOCK" 2>/dev/null && (set -o noclobber; echo "$me" > "$LOCK/owner") 2>/dev/null; }
 waiting=""
-until mkdir "$LOCK" 2>/dev/null; do
+until take; do
   holder="$(cat "$LOCK/owner" 2>/dev/null || true)"
   stale=""
   if [ -z "$holder" ]; then
@@ -108,8 +111,7 @@ until mkdir "$LOCK" 2>/dev/null; do
   [ -n "$waiting" ] || { echo "Another install is running in $ROOT (process ${holder%% *}); waiting for it to finish…"; waiting=1; }
   sleep 2
 done
-echo "$me" > "$LOCK/owner"
-trap '[ "$(cat "$LOCK/owner" 2>/dev/null || true)" != "$me" ] || rm -rf "$LOCK"' EXIT
+trap '[ "$(cat "$LOCK/owner" 2>/dev/null || true)" != "$me" ] || { mv "$LOCK" "$LOCK.done.$$" && rm -rf "$LOCK.done.$$"; }' EXIT
 # The virtual environment everything here runs in. Zephyr 4.4 and newer need Python 3.12 (Ubuntu 22.04 and Debian 12
 # have an older one), and Debian and Ubuntu ship Python without what makes a virtual environment. Where the computer has
 # no Python that will do, uv (one program, checked against its SHA-256) brings one, inside this folder only.
