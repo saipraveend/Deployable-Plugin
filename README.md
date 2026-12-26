@@ -213,3 +213,7 @@ A pass in simulation is not a pass on hardware: nothing electrical is modelled. 
 - [The chip makers' servers](makers/README.md)
 - [Security and privacy](SECURITY.md)
 - [Working on the plugin](CONTRIBUTING.md)
+
+---
+
+<sub>**Disclaimer.** Deployable is a personal project, made to experiment with generating firmware with Claude. It is not connected to my professional work, and it does not represent the views of, and is not sponsored or endorsed by, any employer of mine, past or present. It is also not affiliated with Anthropic or with the chip makers named here. The software is provided "as is", without warranty, under the [Apache License 2.0](LICENSE): check all firmware yourself before you use it on real hardware.</sub>
