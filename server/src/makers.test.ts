@@ -10,6 +10,11 @@ const read = (f: string) => readFileSync(path.resolve(f), "utf8");
 const none = () => false;
 
 describe("the chip makers' own servers", () => {
+  // The boards are found beside the connector, so the tests stand where it does: they need no Zephyr on this computer.
+  const started = process.argv[1]!;
+  beforeAll(() => { process.argv[1] = path.resolve("plugin/deployable-connector.cjs"); });
+  afterAll(() => { process.argv[1] = started; });
+
   it("knows a chip's maker by the chip's name", () => {
     const of = (t: string) => makerOf(t)?.id;
     expect(["nRF52840", "esp32s3", "STM32G431RB", "MIMXRT1062", "R7FA4M1AB", "ATSAMD21G18A", "EFR32MG24", "MSPM0G3507", "PIC32CZ"].map(of)).toEqual(["nordic", "espressif", "st", "nxp", "renesas", "microchip", "silabs", "ti", "microchip"]);

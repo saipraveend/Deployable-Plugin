@@ -1,6 +1,6 @@
 name: Deployable said "not supported"
 description: Something you wanted checked that Deployable could not check (a framework, a board, a part, your computer).
-labels: [beta, support]
+labels: [enhancement]
 body:
   - type: textarea
     id: asked

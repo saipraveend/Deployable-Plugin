@@ -59,8 +59,8 @@ is sandboxed.
 ## What leaves your machine
 
 - **The first Zephyr run** downloads Zephyr and its modules from github.com (the clone is checked against the commit
-  of release v4.5.1), and Python packages from pypi.org (west, cmake, ninja and two small image tools, pinned, and the
-  requirements of Zephyr's build scripts, which are not pinned by Deployable). Where this computer's Python is too
+  of release v4.5.1), and Python packages from pypi.org (west, cmake, ninja and two small image tools, pinned, and what
+  Zephyr's build scripts and the chip makers' modules ask for, which Deployable does not pin). Where this computer's Python is too
   old, one is fetched with uv, also from pypi.org and github.com. A board's compiler comes from the Zephyr SDK
   releases on github.com, each file held to a SHA-256 this plugin pins.
 - **Libraries and makers' files** a build needs are fetched from where Zephyr's own list says, mostly github.com.
@@ -71,8 +71,8 @@ is sandboxed.
   keil.com, packs from the chip makers' own servers that the index names, and files from the Open-CMSIS-Pack and
   STMicroelectronics repositories on github.com. The request names the chip.
 - **Chip makers' servers** receive nothing until you add one: as a plugin of this marketplace (Claude Code then talks
-  to it), by a yes to `knowledge_search`'s offer for the two that want no account (Renesas, Microchip), or in
-  `knowledge.json`. From then on the company that runs it receives the questions Claude asks, under its own terms. Do
+  to it), by a yes to `knowledge_search`'s offer for the two that want no account (Renesas, Microchip; that yes
+  too reaches Deployable through the model), or in `knowledge.json`. From then on the company that runs it receives the questions Claude asks, under its own terms. Do
   not have it ask about what that company should not read.
 - **The workbench page** loads its fonts from Google Fonts when it is opened. A published page holds your request,
   requirements, results and source code; files named like secrets are left out and values of settings named like
