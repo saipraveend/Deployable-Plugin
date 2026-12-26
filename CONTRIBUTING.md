@@ -9,7 +9,7 @@ through the repository's **Security** tab, not a public issue ([SECURITY.md](SEC
 ```bash
 npm install
 npx tsc --noEmit
-npx vitest run        # needs Node 22; about two minutes with Zephyr installed, under one without
+npx vitest run        # needs Node 22; a few minutes with Zephyr installed, a minute or two without
 npm run bundle        # rebuilds plugin/deployable-connector.cjs and plugin/THIRD_PARTY_NOTICES.md
 npm run skill         # copies the plugin's skill to .claude/skills
 ```

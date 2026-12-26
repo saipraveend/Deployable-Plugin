@@ -350,7 +350,7 @@ export function zephyrInstallLimit(problem: string): Unsupported | undefined {
   const why = m[1]!.replace(/\.$/, "").slice(0, 300) || "the installer stopped without saying why";
   const tool = /Missing: ([^.\n]+)/.exec(problem)?.[1]?.trim();
   return {
-    what: "the first simulated run on this computer", evidence: `it downloads Zephyr (about 500 MB from github.com, plus Python packages from pypi.org), and that did not work: ${why}`, limit: "yet", scope: "machine",
+    what: "the first simulated run on this computer", evidence: `it downloads Zephyr (from github.com, about 750 MB on the disk, and Python packages from pypi.org), and that did not work: ${why}`, limit: "yet", scope: "machine",
     instead: "Nothing was run, decided or recorded. Nothing in the program needs changing.",
     carryOn: tool
       ? `write the code as planned. Tell the person that ${tool} must be installed on this computer${installCommand(problem)}, and call verify again once it is`

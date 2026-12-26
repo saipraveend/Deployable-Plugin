@@ -1,6 +1,6 @@
 name: Something went wrong
 description: A request Deployable handled badly, a wrong result, or a tool that failed.
-labels: [beta]
+labels: [bug]
 body:
   - type: textarea
     id: asked

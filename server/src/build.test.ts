@@ -250,7 +250,7 @@ describe("the steps of a build", () => {
     expect(board("native_posix")).toBe("native_posix/native/64");
     expect(board("native_sim/native/64")).toBe("native_sim/native/64");
   });
-  it("start the build folder afresh once chip support its board needs was fetched after it was set up", () => {
+  it.skipIf(!hasTree)("start the build folder afresh once chip support its board needs was fetched after it was set up", () => {
     const dir = tmp("project");
     const ws = path.join(tmp("ws"), "ws");
     mkdirSync(ws, { recursive: true });
