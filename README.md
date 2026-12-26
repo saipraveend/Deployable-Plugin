@@ -14,12 +14,12 @@ Beta, version 0.6.1 · Linux, or Windows with WSL · free, [Apache-2.0](LICENSE)
 
 ## Start in one click, or one line
 
-**In your browser, nothing to install:** **[Try it in Claude Code on the web](https://claude.ai/code?repositories=saipraveend/deployable-plugin&prompt=Zephyr%2C%20no%20board%20yet.%20Blink%20the%20LED%20twice%20a%20second%20and%20print%20a%20counter%20once%20a%20second.)**. The first request is already typed. Read it and send it. This needs a Claude plan with Claude Code on the web, and GitHub connected to it.
+**In your browser, nothing to install:** **[Try it in Claude Code on the web](https://claude.ai/code?repositories=saipraveend/Deployable-Plugin&prompt=Use%20the%20Deployable%20plugin%20from%20github.com%2Fsaipraveend%2FDeployable-Plugin.%20Write%20firmware%20that%20blinks%20an%20LED%20twice%20a%20second%20and%20prints%20a%20counter%20once%20a%20second.%20I%20don%27t%20have%20a%20board%20yet%2C%20so%20run%20it%20on%20simulated%20pins.)**. The first request is already typed: read it and send it. If the page says "Start from scratch", choose `saipraveend/Deployable-Plugin` there before you send, or the plugin is not loaded. This needs a Claude plan with Claude Code on the web, and GitHub connected to it.
 
 **On your computer, one line.** Paste this into a terminal, not into Claude. It adds the plugin and starts Claude Code with the first request:
 
 ```bash
-claude plugin install deployable --marketplace saipraveend/deployable-plugin && claude "Zephyr, no board yet. Blink the LED twice a second and print a counter once a second."
+claude plugin install deployable --marketplace saipraveend/deployable-plugin && claude "Write firmware that blinks an LED twice a second and prints a counter once a second. I don't have a board yet, so run it on simulated pins."
 ```
 
 **You need** [Claude Code](https://code.claude.com/docs/en/setup) 2.1.292 or newer and [Node.js](https://nodejs.org) 20 or newer, plus `git`, `curl` and a C compiler (`gcc`). You do not need a board, Zephyr, Python or CMake.
@@ -72,7 +72,7 @@ We ran the terminal steps. The other rows follow [Claude Code's own guide](https
 Paste this into Claude Code. It needs no board:
 
 ```text
-Zephyr, no board yet. Blink the LED twice a second and print a counter once a second.
+Write firmware that blinks an LED twice a second and prints a counter once a second. I don't have a board yet, so run it on simulated pins.
 ```
 
 What you will see:
@@ -85,12 +85,12 @@ Then try one of these:
 
 | Try | Say to Claude |
 |---|---|
-| **A button** | Zephyr, no board yet. When I press the button the LED toggles. Ignore bounces shorter than 20 ms. |
-| **A sensor and a fan** | Zephyr, no board. Read the temperature sensor every 50 ms; when it goes above 30 °C turn the fan pin on within 100 ms, and off again below 30 °C. |
-| **Fading** | Zephyr, no board. Fade an LED in and out every 2 seconds with PWM. |
-| **A knob** | Zephyr, no board. Read the potentiometer on the ADC; when it is above half scale turn the LED on, otherwise off. Print the millivolts every 500 ms. |
-| **Typed commands** | Zephyr, no board. Typing "led on" on the console turns the LED on and prints OK; "led off" turns it off; anything else prints ERR. |
-| **Your own board** | Zephyr for my Raspberry Pi Pico 2. Blink the on-board LED 4 times a second, and give me the firmware file. |
+| **A button** | Write firmware that toggles an LED each time I press a button, and ignores switch bounce shorter than 20 ms. I don't have a board yet, so run it on simulated pins. |
+| **A sensor and a fan** | Write firmware that reads a temperature sensor every 50 ms, turns a fan on within 100 ms when it goes above 30 °C, and turns it off again when it drops below 30 °C. I don't have a board yet, so run it on simulated pins. |
+| **Fading** | Write firmware that fades an LED in and out every 2 seconds using PWM. I don't have a board yet, so run it on simulated pins. |
+| **A knob** | Write firmware that reads a potentiometer, keeps an LED on while it is above half scale, and prints the voltage in millivolts every 500 ms. I don't have a board yet, so run it on simulated pins. |
+| **Typed commands** | Write firmware with a serial console: "led on" turns an LED on and replies OK, "led off" turns it off and replies OK, and anything else replies ERR. I don't have a board yet, so run it on simulated pins. |
+| **Your own board** | Write firmware for my Raspberry Pi Pico 2 that blinks the on-board LED 4 times a second, and give me the file to load onto it. |
 
 ---
 
@@ -145,7 +145,7 @@ You don't need a board.
 
 1. In Claude Code, paste:  /plugin install deployable --marketplace saipraveend/deployable-plugin
 2. Then paste:             /reload-plugins
-3. Then ask:               Zephyr, no board yet. Blink the LED twice a second and print a counter once a second.
+3. Then ask:               Write firmware that blinks an LED twice a second and prints a counter once a second. I don't have a board yet, so run it on simulated pins.
 
 It needs Linux, or Windows with WSL, and Node.js 20 or newer.
 The first run downloads about 750 MB, once.
