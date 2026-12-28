@@ -5,7 +5,7 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, findZephyr, prepareZephyr, renodeOnPath, toolchainEnv, toolchainProblem, which, zephyrBoard, zephyrBoardNames, zephyrRoot, zephyrVersion } from "./build.js";
+import { boardFullName, BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, findZephyr, prepareZephyr, renodeOnPath, toolchainEnv, toolchainProblem, which, zephyrBoard, zephyrBoardNames, zephyrRoot, zephyrVersion } from "./build.js";
 import { Devices, type DeviceFacts } from "./device.js";
 import { findExamples, recordExamples, scoreExamples } from "./examples.js";
 import { STEP_NAME, stepName, addRequirement, canvasState, clearChecked, fingerprint, linkEvidence, readChecked, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeCanvasFile, removeRequirement, replaceRequirements, sameRequest, writeCanvasText, writeChecked, writeReport, writeRequest, type Link } from "./canvas.js";
@@ -16,9 +16,12 @@ import { editorFiles, openSteps, writeEditorFiles, zipProject } from "./editor.j
 import { sketchOf } from "./sketch.js";
 import { compareRuns, differencesText, existingText, isProject, memoryOf, memoryText, projectsIn, readBaseline, readExisting, writeBaseline, type Difference } from "./existing.js";
 import { isEmulatedBoard, writeResultPage, writeSignals } from "./page.js";
+import { makeLive } from "./livepage.js";
+import type { LiveAsk } from "./live.js";
 import { RecordingRefused, channelName, readRecording, recordingSignals } from "./recording.js";
 import { declines, partsReadable, personsWords, unaskedKinds } from "./parts.js";
-import { boardAbout, buildSignature, firmwareFor, lessonOfBuild, noteBuildFailure, overlayFile, readTarget, traceText, writeTarget } from "./target.js";
+import { loadSteps, loaderPage } from "./loader.js";
+import { boardAbout, buildSignature, firmwareFor, type Firmware, lessonOfBuild, noteBuildFailure, overlayFile, readTarget, traceText, writeTarget } from "./target.js";
 import { Engine, safeArg, type ActionResult } from "./engine.js";
 import { BOARD_PACKS, otherStarterFiles, starterList, starterReply, unknownStarterReply } from "./packs.js";
 import { run } from "./exec.js";
@@ -45,7 +48,7 @@ import { NOT_SUPPORTED, PRETEND_SENSOR_NAMES, boardToName, contextAsks, hostLimi
 import { qemuMachines } from "./simulate.js";
 import { WorkspaceStore } from "./workspace.js";
 
-export const BRIDGE_VERSION = "0.7.1";
+export const BRIDGE_VERSION = "0.8.0";
 /**
  * The protocol this bench speaks. A studio states the number it needs and
  * does not start a run on a bench below it. Raise both together whenever the conductor comes to rely on
@@ -181,6 +184,8 @@ const FIRST_ZEPHYR = "The first Zephyr build on a computer downloads Zephyr (abo
  * folder. Module-wide, so a bench that builds a server per request (HTTP) still finds them.
  */
 const building = new Map<string, { job: Promise<ActionResult>; board: string; fingerprint: string; result?: ActionResult }>();
+/** The live board being made for each project's page, for one version of its code and one run. */
+const living = new Map<string, { job: Promise<string>; key: string; stop: AbortController }>();
 const tracing = new Map<string, { job: Promise<string>; image: string }>();
 const pageOpened = new Set<string>();
 const pageShown = new Set<string>();
@@ -612,10 +617,38 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
    */
   const asChecks = (given: GivenCheck[] | undefined): SignalCheck[] | undefined =>
     given?.map((c) => ({ ...c, expect: c.measure === "as_before" ? 0 : c.expect ?? (c.min !== undefined && c.max !== undefined ? (c.min + c.max) / 2 : c.min ?? c.max ?? Number.NaN) }) as SignalCheck);
+  /**
+   * The words that hand the board's firmware to the person. For a board loaded over USB DFU there is a page with the
+   * firmware in it, which loads the board from Chrome or Edge with nothing installed: that is the first thing they get.
+   */
+  const handOver = async (dir: string, board: string, fw: Firmware): Promise<{ files: string; how: string }> => {
+    const name = path.basename(dir);
+    const page = await writeCanvasText(dir, [`load-${name.replace(/[^\w.-]+/g, "-")}.html`], loaderPage({ name, board: boardFullName(board) ?? board, file: `${name.replace(/[^\w.-]+/g, "-")}${path.extname(fw.file)}`, image: await readFile(fw.file), way: fw.way, ...(fw.command ? { command: fw.command.replace(/zephyr\.bin$/, `${name.replace(/[^\w.-]+/g, "-")}.bin`) } : {}) })).catch(() => undefined);
+    if (!page) return { files: fw.file, how: fw.how };
+    const direct = fw.way.kind === "usb" || fw.way.kind === "esp";
+    return { files: `${page}\n(the page that loads the board: the firmware is in it)\nand ${fw.file}\n(the plain file)`, how: `Download ${path.basename(page)} and open it ${direct ? "in Chrome or Edge " : ""}on the computer the board is plugged into. It shows the steps for this board: ${loadSteps(fw.way).map((s) => s.title.toLowerCase()).join(", ")}.${fw.way.kind === "usb" ? " On Windows it needs the board maker's driver once; the page says how." : ""}${direct ? " If it stops, ask the person to press \"Copy the details for Claude\" on it and paste them here." : ""} By hand: ${fw.how}` };
+  };
   const SKETCH_HINT = `\n\nFor the code (Arduino): one folder with a .ino file of the folder's own name, setup() and loop(). verify compiles the sketch itself for this computer and runs it on pretend pins. Name pins by constants (const int ledPin = 13;): checks and inputs take the pin (D13, A0) or that name. Buttons with INPUT_PULLUP: input { name: "D2", active: true } presses it. analogRead: input { name: "A0", millivolts, atMs }. analogWrite, tone and Servo: checks with pwm: "D9" (duty_percent, pwm_period_us, pulse_us). Serial is the console: line checks, and typed input. Screens: Adafruit_SSD1306, LiquidCrystal and LiquidCrystal_I2C; LED strips: Adafruit_NeoPixel, FastLED; DHT reads ambient_temp0 and humidity0; pulseIn gives the echo of distance0 (metres). Other libraries: put them in the project's lib folder. Not run here: Wi-Fi, Bluetooth, other I2C and SPI devices. Keep time with millis(), not long delays, where a button must be answered.`;
   type SignalArgs = { seconds?: number; inputs?: Stimulus[]; checks?: GivenCheck[]; screen?: RunAsk["screen"]; board?: string };
   type SignalsOutcome = { ok: boolean; message: string; results: CheckResult[]; evidence?: string; setup?: boolean; stage?: "build" | "run" | "inputs"; notSupported?: boolean; pictures?: Picture[]; /** Requirements whose times passed and whose picture is still to be looked at. */ toLook?: string[]; run?: SignalRun; board?: BoardPins; differences?: Difference[] };
   /** A simulated run with its checks decided, recorded as evidence and attached to the requirements the checks name. */
+  /** Makes the page's live board beside whatever else runs; the one of older code gives way to it. */
+  const startLive = (dir: string, ask: LiveAsk, run: SignalRun, checks: CheckResult[], sources: string): void => {
+    const key = JSON.stringify([sources, ask.played, ask.seconds, checks.map((c) => c.check)]);
+    const was = living.get(dir);
+    if (was?.key === key) return;
+    was?.stop.abort();
+    const stop = new AbortController();
+    const job = (async () => { await was?.job; return stop.signal.aborted ? "" : makeLive(dir, ask, run, checks, sources, stop.signal); })().catch((e: unknown) => `NO LIVE BOARD on the page: ${e instanceof Error ? e.message : String(e)}`);
+    living.set(dir, { job, key, stop });
+  };
+  /** The live board's line for a reply, waited for up to `ms`. */
+  const liveAccount = async (dir: string, ms: number): Promise<string> => {
+    const entry = living.get(dir);
+    if (!entry) return "";
+    const done = await Promise.race([entry.job, new Promise<undefined>((r) => setTimeout(() => r(undefined), ms).unref())]);
+    return done === undefined ? "\n\nLIVE BOARD: still being made for the page (seconds, or a few minutes the first time, while its compiler is fetched: about 150 MB). Call result_page once now: it waits for it. Then show the page again." : done && `\n\n${done}`;
+  };
   const signalsRun = async (dir: string, { seconds, inputs, checks: given, screen, board }: SignalArgs, extra: Extra & { signal?: AbortSignal }): Promise<SignalsOutcome> => {
         const toLook: string[] = [];
         const checks = asChecks(given);
@@ -736,6 +769,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         }) : [];
         const unheldNote = unheld.length ? `\n\nNOT FROM THE PLAN'S VALUES: ${unheld.map((c) => `${c.requirement}'s ${c.measure} expects ${c.expect}`).join("; ")}, a figure no value of the plan gives (${planned.slice(0, 6).map((v) => `${v.name} = ${v.value}${v.unit ? ` ${v.unit}` : ""}`).join(", ")}). A check holds the code to the person's figure: unless it is worked out from theirs, use theirs.` : "";
         await writeSignals(dir, { evidence: ev.id, run: r.run, board: r.board, checks: results });
+        if (opts.connector && r.live && results.every((c) => c.pass) && process.env.DEPLOYABLE_LIVE !== "off") startLive(dir, r.live, r.run, results, sources);
         // The caller gets the figures and the checks first, then the start of the printed lines and events.
         const cut = r.report.indexOf("\nPRINTED");
         const head = cut < 0 ? r.report : r.report.slice(0, cut).trimEnd();
@@ -975,7 +1009,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         if (!r.ok && opts.connector && !r.report.startsWith(NOT_SUPPORTED)) {
           const board = (await readTarget(dir)).board;
           const fw = board ? await firmwareFor(dir, board).catch(() => undefined) : undefined;
-          return text(`${r.report}\n\nNothing was flashed. If no board is connected to this machine, the person does this step: ${fw ? `send them ${fw.file} as an attachment, and tell them: ${fw.how}` : "build for their board first (plan with board, then verify), then send them the firmware file"} Record what they then see with requirement_witness.`, true);
+          const way = fw && board ? await handOver(dir, board, fw) : undefined;
+          return text(`${r.report}\n\nNothing was flashed. If no board is connected to this machine, the person does this step: ${way ? `send them ${way.files} as an attachment, and tell them: ${way.how}` : "build for their board first (plan with board, then verify), then send them the firmware file"} Record what they then see with requirement_witness.`, true);
         }
         return fromAction(r);
       }),
@@ -1664,6 +1699,9 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           : t.board && t.framework === "arduino" && !existsSync(path.join(dir, "platformio.ini")) && !which("arduino-cli") ? `To put it on your ${t.board.replace(/_/g, " ")}, open the sketch in the Arduino IDE and press Upload (arduino-cli is not on this computer).` : undefined;
         const r = await writeResultPage(dir, path.basename(dir), !opts.connector || (await isChecked(dir)), blocked ? { boardBuildBlocked: blocked } : {});
         const head = `${r.summary}\nWORKBENCH PAGE: ${r.path}`;
+        // The live board's program and processor are a file of their own, so that the page stays short to read.
+        const liveFiles = r.live ? ` Publish its live board with it, in the same call: this file as index.html and ${r.live.script} as live.js (the project's program compiled, and the processor that runs it, both written by Deployable just now).` : "";
+        const liveSend = r.live ? ` Send ${r.live.one} for that: the same page with its live board inside, in one file.` : "";
         if (!opts.connector) return `${head}\nIt is a complete page: publish it as it is where you can publish pages, or give the person its path.`;
         if (open !== false && !pageOpened.has(dir)) {
           const opener = openerFor(process.platform, r.path);
@@ -1673,9 +1711,9 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           }
         }
         if (pageOpened.has(dir)) return `${head}\nUpdated; it is open in the person's browser and shows this when they reload it.`;
-        if (pageShown.has(dir)) return `${head}\nSHOW IT AGAIN: publish this updated file, as it is, to the same artifact as before (pass its id and latest version), so the page the person has open updates in place. Where you sent the file instead, send it again.`;
+        if (pageShown.has(dir)) return `${head}\nSHOW IT AGAIN: publish this updated file, as it is, to the same artifact as before (pass its id and latest version), so the page the person has open updates in place.${liveFiles} Where you sent ${r.live ? "a file" : "the file"} instead, send it again.${liveSend}`;
         pageShown.add(dir);
-        return `${head}\nSHOW IT TO THE PERSON NOW, beside the chat. It is a complete HTML page (${Math.round(r.bytes / 1024)} KB) written by Deployable from its record:\n- With a tool that publishes a page from a file (an artifact), publish this file as it is, titled "${r.title}".\n- Otherwise, with a tool that sends a file for the person to view, send this file to be shown (displayed, not as a download).\n- Otherwise give the person the path.\nDo not rewrite, restyle or summarise it. After each later run, publish the updated file to that same artifact (not a new one each time).`;
+        return `${head}\nSHOW IT TO THE PERSON NOW, beside the chat. It is a complete HTML page (${Math.round(r.bytes / 1024)} KB) written by Deployable from its record:\n- With a tool that publishes a page from a file (an artifact), publish this file as it is, titled "${r.title}".${liveFiles}\n- Otherwise, with a tool that sends a file for the person to view, send this file to be shown (displayed, not as a download).${liveSend}\n- Otherwise give the person the path.\nDo not rewrite, restyle or summarise it. After each later run, publish the updated file to that same artifact (not a new one each time).`;
   };
 
   server.registerTool(
@@ -1774,8 +1812,9 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           const tree = findZephyr();
           const forBoard = settledBoard && tree && zephyrBoard(tree, settledBoard) ? await buildAsItWas(dir, safeArg("board", settledBoard)!, started, progressOf(extra as Extra))
             : sketch && named && (existsSync(path.join(dir, "platformio.ini")) ? which("pio") : which("arduino-cli")) ? await buildAsItWas(dir, named, started, progressOf(extra as Extra), existsSync(path.join(dir, "platformio.ini")) ? "platformio" : "arduino-cli") : "";
+          const lively = await liveAccount(dir, Math.max(1000, 45_000 - (Date.now() - started)));
           const page = await resultPage(name, open);
-          return text(`${opened}${about}${forBoard ? `\n${forBoard}` : ""}\n\nTHE CODE AS IT IS (${sim.evidence}, kept as the starting point):\n${sim.message}${review}\n\n${next}${page ? `\n\n${page}` : ""}`, false, sim.pictures);
+          return text(`${opened}${about}${forBoard ? `\n${forBoard}` : ""}\n\nTHE CODE AS IT IS (${sim.evidence}, kept as the starting point):\n${sim.message}${review}${lively}\n\n${next}${page ? `\n\n${page}` : ""}`, false, sim.pictures);
         });
       }),
   );
@@ -2100,6 +2139,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
             }
           }
         }
+        // The live board takes a few seconds after the run: waited for within this call's time, else result_page waits.
+        const lively = sim.ok && allPass ? await liveAccount(dir, Math.max(1000, 45_000 - (Date.now() - started))) : "";
         // The page is written whenever something was recorded, a failed build included, so it never lags behind the reply.
         const page = sim.ok ? await resultPage(name, open) : sim.evidence || built ? await resultPage(name, false) : "";
         const kind = built && !built.ok ? sketch ? (/^NOT SUPPORTED|^There is|no tool|Could not start/m.test(built.report) ? "toolchain" : "code") : buildFailureKind(unmarked(built.report)) : undefined;
@@ -2121,7 +2162,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // Where this computer cannot make a simulated run at all, the person's board is the only place the code runs:
         // the file goes to them, with it said that nothing was checked first.
         const fw = built?.ok && (allPass || !linux) && board && !emulated ? await firmwareFor(dir, board) : undefined;
-        const hand = fw ? `\n\nFIRMWARE FOR THE PERSON: ${fw.file}\n${linux ? "" : "No simulated run was made on this computer, so nothing about this image has been checked: say that when you send it.\n"}Send this file to the person as an attachment in your reply now, with your tool for sending files: a path on this machine is no use to them, and on a cloud machine the file is lost when the session ends. If you have no way to send a file, say so plainly. Tell them how to put it on the board: ${fw.how} Then ask what they see, and record it with requirement_witness.` : built?.ok && emulated ? `\n\n${board} is an emulated board: its image is built, and there is no board to copy it to. Do not ask the person to load it or what they see. Where Deployable has a starter for this board (starter without a board lists them), simulate runs the image in the emulator and returns what it prints.` : built?.ok && sim.notSupported ? "\n\nThe image for the board is built, and no simulated run decided anything about it (above)."
+        const way = fw && board ? await handOver(dir, board, fw) : undefined;
+        const hand = way ? `\n\nFIRMWARE FOR THE PERSON: ${way.files}\n${linux ? "" : "No simulated run was made on this computer, so nothing about this image has been checked: say that when you send it.\n"}Send the person the page (the first file; the plain file too if they ask for it) as an attachment in your reply now, with your tool for sending files: a path on this machine is no use to them, and on a cloud machine the file is lost when the session ends. If you have no way to send a file, say so plainly. Tell them how to put it on the board: ${way.how} Then ask what they see, and record it with requirement_witness.` : built?.ok && emulated ? `\n\n${board} is an emulated board: its image is built, and there is no board to copy it to. Do not ask the person to load it or what they see. Where Deployable has a starter for this board (starter without a board lists them), simulate runs the image in the emulator and returns what it prints.` : built?.ok && sim.notSupported ? "\n\nThe image for the board is built, and no simulated run decided anything about it (above)."
           : built?.ok && !allPass ? `\n\nThe image for the board is built, but not every check passed: ${failedHere ? "fix the code" : "fix the checks that were not judged"} and verify again before the person puts it on their board.` : "";
         const late = boardResult.late ? `\n\nBUILD for ${board}: ${boardResult.late}` : "";
         // The result comes first, in one line a reader cannot miss; the detail follows.
@@ -2153,7 +2195,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // Deployable's own account, whose reason comes first: that is cut at its end, never at its start.
         const shortLog = simLog.length <= 4000 ? simLog : sim.stage === "build" || sim.stage === undefined ? `…\n${endOf(simLog, 4000)}` : `${simLog.slice(0, simLog.lastIndexOf("\n", 4000))}\n… (the rest is in the evidence record)`;
         const body = sim.ok ? `${sim.message}${findings}${undecided}${handCheck}` : `${shortLog}${sim.evidence ? `\n\n[Recorded as evidence ${sim.evidence}: a simulated run that decided nothing]` : ""}`;
-        return text(`${headline}\n\n${body}${forBoard}${noBoardBuild}${late}${learned}${hand}${traced}${page ? `\n\n${page}${traced ? "\nThe trace's account is added to the page when result_page is called." : ""}` : ""}`, !sim.ok && !sim.notSupported, sim.pictures);
+        return text(`${headline}\n\n${body}${forBoard}${noBoardBuild}${late}${learned}${hand}${traced}${lively}${page ? `\n\n${page}${traced ? "\nThe trace's account is added to the page when result_page is called." : ""}` : ""}`, !sim.ok && !sim.notSupported, sim.pictures);
       })),
   );
 
@@ -2248,7 +2290,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       inputSchema: { project, open: z.boolean().optional().describe("Open the page in the person's browser when this machine has one. Default true") },
       annotations: ACT,
     },
-    ({ project, open }) => guard(async () => { const account = await traceAccount(await dirOf(resolve(project))); return text(`${await resultPage(resolve(project), open)}${account}`); }),
+    ({ project, open }) => guard(async () => { const dir = await dirOf(resolve(project)); const [account, live] = await Promise.all([traceAccount(dir), liveAccount(dir, TRACE_WAIT_MS)]); return text(`${await resultPage(resolve(project), open)}${account}${live}`); }),
   );
 
   server.registerTool(

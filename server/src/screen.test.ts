@@ -1,6 +1,6 @@
 import { inflateRawSync, inflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { contactSheet, parseScreen, partsDrawnOn, shieldInTheWay, shieldsNamed, lvglInColour, SCREEN_LVGL, screenLines, screenOverlay, screenRun, type Drawn } from "./screen.js";
+import { contactSheet, parseScreen, partsDrawnOn, shieldInTheWay, shieldsNamed, lvglInColour, SCREEN_LIMIT_BYTES, SCREEN_LVGL, screenLines, screenOverlay, screenRun, type Drawn } from "./screen.js";
 import { benchData } from "./page.js";
 import { checkSignals, type SignalRun } from "./signals.js";
 
@@ -96,5 +96,11 @@ describe("checks of the screen", () => {
   it("go into the page with the pictures the run kept", () => {
     const d = benchData({ evidence: "E1", run, checks: [] }, "");
     expect(d.v).toMatchObject([{ n: "screen", w: 4, h: 2, at: [0, 1000, 2000, 3000], p: "ff00000000ff" }]);
+  });
+});
+
+describe("what the recorder keeps", () => {
+  it("holds three seconds of a full 480x800 screen redrawn 60 times a second", () => {
+    expect(SCREEN_LIMIT_BYTES).toBeGreaterThanOrEqual(3 * 60 * 480 * 800 * 3);
   });
 });

@@ -18,9 +18,11 @@ import { cleanDeep, cleanOutput, hasHidden, revealHidden } from "./clean.js";
 import { parseStated, refsOf, type Stated } from "./rules.js";
 import { canvasPath, canvasPathForRead, readRegular, writeWhole } from "./safefs.js";
 import { hideSecretValues } from "./experience.js";
-import { readTarget } from "./target.js";
+import { firmwareFor, readTarget } from "./target.js";
+import { loadSteps } from "./loader.js";
 import type { BoardPins, CheckResult, SignalRun } from "./signals.js";
 import { SENSOR_CHANNELS, lineText } from "./signals.js";
+import { LIVE_CSS, LIVE_PAGE_JS, isLiveRecord, liveView, type LiveParts, type LiveRecord } from "./livepage.js";
 
 /**
  * Text as it goes into the page. Much of it comes from outside (what a program printed, a build log, names in a
@@ -449,7 +451,7 @@ async function hasFirmware(dir: string): Promise<boolean> {
 /** The last lines of a step's output, as a console on the page shows them. */
 const lastLines = (text: string, n: number): string => text.trim().split("\n").filter((l) => l.trim() && l.length < 300).slice(-n).join("\n");
 
-export async function writeResultPage(dir: string, projectName: string, checked: boolean, facts: PageFacts = {}): Promise<{ path: string; summary: string; title: string; bytes: number }> {
+export async function writeResultPage(dir: string, projectName: string, checked: boolean, facts: PageFacts = {}): Promise<{ path: string; summary: string; title: string; bytes: number; /** The live board: its script beside the page, and the page with it inside, in one file. */ live?: { script: string; one: string } }> {
   const [state, request, savedFile, target, code] = await Promise.all([canvasState(dir), readRequest(dir), readSignals(dir), readTarget(dir), sources(dir)]);
   const files = code.files;
   const tidy = pathTidier(dir, os.homedir());
@@ -580,6 +582,12 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     : "";
   const summary = `${passed} of ${total} requirements passed${total ? `; ${onHardware} shown on real hardware` : ""}.`;
 
+  // ── Putting it on the board ──
+  // Once the image is built from this code and nothing failed: how it gets onto their board, step by step.
+  const fw = firmware && boardName && !failed && !stale && ran ? await firmwareFor(dir, boardName).catch(() => undefined) : undefined;
+  const steps = !fw ? [] : [{ title: "Open the page Claude gives you", text: `Its name starts with “load-”. Open it ${fw.way.kind === "usb" || fw.way.kind === "esp" ? "in Chrome or Edge " : ""}on the computer your board is plugged into. The firmware is inside it.` }, ...loadSteps(fw.way)];
+  const loadView = steps.length ? `<section class="load"><h2>Put it on your board</h2><ol>${steps.map((s, i) => `<li><b>${i + 1}</b><p><strong>${show(s.title)}.</strong> ${show(s.text)}</p></li>`).join("")}</ol><p class="quiet">Then tell Claude what you see. Only that shows it works on the real board.</p></section>` : "";
+
   // ── The requirements view ──
   // What Claude said you saw at the board, where Deployable could not ask you yourself: shown as that, and not counted.
   const toldLine = (r: RequirementView): string => {
@@ -693,6 +701,16 @@ ${data ? `<div class="scope"><div class="controls"><button type="button" id="pla
 </div></section>`;
   }
 
+  // ── The live board ──
+  // The same program running in the page, kept only for the very code it was built from.
+  const live = saved && !framework && !stopped ? await readLive(dir, state.fingerprint) : undefined;
+  if (live?.parts && data) {
+    const colours = new Map(data.x.flatMap((x) => (x.c ? [[x.n, x.c] as [string, string]] : [])));
+    const view = liveView({ ...cleanDeep(live), parts: live.parts as LiveParts }, { chip: sketch ? (boardName ?? "your sketch").replace(/_/g, " ") : boardName ?? "your program", ...(boardName && !emulatedBoard ? { board: boardName } : {}), ...(target.part && boardName && !emulatedBoard ? { own: target.part } : {}), colours, ring: () => false }, esc);
+    bench = bench.replace('<div class="bench">', () => `${view}<p class="wrap quiet" id="lwhy" hidden></p><div class="bench" id="replay">`);
+  } else if (live?.why && data) bench = bench.replace(/<\/section>$/, () => `<p class="wrap quiet">No live board on this page: ${esc(live.why!)}.</p></section>`);
+  const playable = Boolean(live?.parts && data);
+
   // ── The code and the log ──
   const marked = files.filter((f) => f.marked);
   const hiddenValues = files.reduce((n, f) => n + f.hidden, 0);
@@ -718,7 +736,7 @@ ${data ? `<div class="scope"><div class="controls"><button type="button" id="pla
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
 <style>
-:root{color-scheme:light dark;--bg:light-dark(#fff,#0d1113);--ink:light-dark(#0f1416,#e7ecee);--mute:light-dark(#55626a,#9aa7ae);--line:light-dark(#e1e6e8,#232c31);--soft:light-dark(#f3f6f6,#151b1e);--ok:light-dark(#137a43,#5fd394);--okb:light-dark(#e2f4e9,#11301f);--bad:light-dark(#c62f26,#ff8075);--badb:light-dark(#fce5e2,#3a1613);--todo:light-dark(#935c00,#f3b754);--todob:light-dark(#fbefd6,#33260c);--acc:light-dark(#0b5d3e,#47c98d);--pcb:#0b4a36;--copper:#b98a2f;--silk:#e8f2ed;--mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:Inter,system-ui,-apple-system,"Segoe UI",sans-serif}
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0d1113);--ink:light-dark(#0f1416,#e7ecee);--mute:light-dark(#55626a,#9aa7ae);--line:light-dark(#e1e6e8,#232c31);--soft:light-dark(#f3f6f6,#151b1e);--ok:light-dark(#137a43,#5fd394);--okb:light-dark(#e2f4e9,#11301f);--bad:light-dark(#c62f26,#ff8075);--badb:light-dark(#fce5e2,#3a1613);--todo:light-dark(#935c00,#f3b754);--todob:light-dark(#fbefd6,#33260c);--acc:light-dark(#1d4ed8,#7aa5ff);--desk:light-dark(#e3ecff,#111a30);--deskink:light-dark(#14203a,#e6edff);--silk:#eef3ff;--mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:Inter,system-ui,-apple-system,"Segoe UI",sans-serif}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}[hidden]{display:none!important}
 html{-webkit-text-size-adjust:100%}
@@ -746,17 +764,17 @@ p{margin:0}
 .rail .now b::after{content:"";display:inline-block;width:8px;height:8px;margin-left:7px;border-radius:50%;background:var(--acc);animation:pulse 1.4s ease-in-out infinite}
 @keyframes pulse{50%{opacity:.2}}
 .next{background:var(--soft);border-radius:10px;padding:10px 14px;font-size:15px}.next b{color:var(--acc)}
-.pcbband{background:linear-gradient(170deg,#0f5a43,#0a3a2b 70%);color:var(--silk)}
+.pcbband{background:var(--desk);color:var(--silk)}.pcbband>.quiet{color:var(--deskink)}
 .bench{max-width:1180px;margin:0 auto;padding-inline:max(16px,4vw);display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:clamp(14px,2.4vw,28px);align-items:start}
 .bench.idle{grid-template-columns:minmax(0,1fr);max-width:760px}
-.board{position:relative;border-radius:14px;padding:30px 16px 16px;background:radial-gradient(circle at 14px 14px,#06261c 0 4px,#c9a24a 4px 6.5px,transparent 7px),radial-gradient(circle at calc(100% - 14px) 14px,#06261c 0 4px,#c9a24a 4px 6.5px,transparent 7px),radial-gradient(circle at 14px calc(100% - 14px),#06261c 0 4px,#c9a24a 4px 6.5px,transparent 7px),radial-gradient(circle at calc(100% - 14px) calc(100% - 14px),#06261c 0 4px,#c9a24a 4px 6.5px,transparent 7px),linear-gradient(160deg,#137053,#0c4c38);box-shadow:inset 0 0 0 1px #ffffff1f,0 10px 30px #0006;display:grid;gap:14px}
+.board{position:relative;border-radius:14px;padding:30px 16px 16px;background:radial-gradient(circle at 14px 14px,var(--desk) 0 4px,#ffc83d 4px 6.5px,transparent 7px),radial-gradient(circle at calc(100% - 14px) 14px,var(--desk) 0 4px,#ffc83d 4px 6.5px,transparent 7px),radial-gradient(circle at 14px calc(100% - 14px),var(--desk) 0 4px,#ffc83d 4px 6.5px,transparent 7px),radial-gradient(circle at calc(100% - 14px) calc(100% - 14px),var(--desk) 0 4px,#ffc83d 4px 6.5px,transparent 7px),#2350b8;display:grid;gap:14px}
 .silk{position:absolute;top:9px;left:30px;font:600 11px var(--mono);opacity:.75}
 .silk-note{font:13px/1.4 var(--mono);opacity:.8;padding:8px}
 .pcb{position:relative;z-index:0;display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;min-height:150px}
 .pcb.noin{grid-template-columns:auto minmax(0,1fr)}
 .col{display:grid;gap:10px;align-content:center}
 .lane{display:flex;align-items:center;min-height:66px}
-.tr{flex:1;min-width:14px;height:4px;border-radius:2px;background:#8a6420;position:relative}
+.tr{flex:1;min-width:14px;height:4px;border-radius:2px;background:#7f9fe8;position:relative}
 .tr::after{content:"";position:absolute;inset:-1px 0;border-radius:3px;background:#ffd27a;box-shadow:0 0 10px #ffbf47;opacity:var(--on,0)}
 .mcu{padding:12px 4px}
 .chip{position:relative;width:clamp(86px,11vw,118px);aspect-ratio:1;border-radius:7px;background:radial-gradient(circle at 13px 13px,#3a4044 0 3.5px,transparent 4px),#16191b;box-shadow:inset 0 0 0 1px #ffffff14,0 4px 10px #0007;display:grid;place-content:center;text-align:center;padding:8px;color:#d6dfdb}
@@ -776,24 +794,25 @@ p{margin:0}
 .ain i::after{content:"";position:absolute;left:50%;top:3px;width:3px;height:12px;margin-left:-1.5px;border-radius:2px;background:var(--silk);transform-origin:50% 12px;transform:rotate(calc(-135deg + var(--on,0)*270deg))}
 .ba{margin:0 0 28px}.ba table{width:100%;border-collapse:collapse;font-size:15px}.ba th,.ba td{text-align:left;vertical-align:top;padding:9px 12px 9px 0;border-top:1px solid var(--line)}.ba thead th{font-size:13px;color:var(--mute);border:0}.ba tbody th{font:600 13px/1.6 var(--mono);white-space:nowrap}.ba .diff td:last-child{color:var(--acc);font-weight:600}.ba .kept td{color:var(--mute)}
 .lcd,.strip,.ring{margin:0;display:grid;justify-items:center;gap:6px}.lcd canvas{max-width:100%;border:10px solid #0b0d0e;border-radius:10px;background:#000;box-shadow:0 6px 16px #0008;image-rendering:pixelated}.strip canvas{width:100%;border-radius:8px;background:#0b0d0e}
-.ring canvas{width:200px;height:200px;border-radius:50%;background:radial-gradient(circle closest-side,#0f5a3f 0 61%,#0b0d0e 62%)}.lcd figcaption,.strip figcaption,.ring figcaption{font:12px var(--mono);opacity:.8}
-.term{background:#07100c;border-radius:8px;box-shadow:inset 0 0 0 1px #ffffff14;overflow:hidden}
-.termhead{display:flex;justify-content:space-between;gap:10px;padding:6px 10px;font:12px var(--mono);color:#93b8a6;background:#0c1a14}
-.con{margin:0;padding:8px 10px;min-height:7em;font:13px/1.6 var(--mono);color:#b9f6d2;white-space:pre;overflow-x:auto}
-.con i{font-style:normal;color:#5f8b75}
-.scope{background:#071009;border-radius:14px;padding:12px 14px 14px;box-shadow:inset 0 0 0 1px #ffffff1a,0 10px 30px #0006;display:grid;gap:10px}
+.ring canvas{width:200px;height:200px;border-radius:50%;background:radial-gradient(circle closest-side,#2350b8 0 61%,#0b0d0e 62%)}.lcd figcaption,.strip figcaption,.ring figcaption{font:12px var(--mono);opacity:.8}
+.term{background:#101a36;border-radius:8px;box-shadow:inset 0 0 0 1px #ffffff14;overflow:hidden}
+.termhead{display:flex;justify-content:space-between;gap:10px;padding:6px 10px;font:12px var(--mono);color:#a9bbe6;background:#17244a}
+.con{margin:0;padding:8px 10px;min-height:7em;font:13px/1.6 var(--mono);color:#e6edff;white-space:pre;overflow-x:auto}
+.con i{font-style:normal;color:#8fa3cc}
+.scope{background:#101a36;border-radius:14px;padding:12px 14px 14px;display:grid;gap:10px}
 .controls{display:flex;align-items:center;gap:12px}
-#play{flex:none;width:44px;height:44px;border-radius:50%;border:0;background:#47c98d;color:#04140c;font:700 14px var(--sans);cursor:pointer}
+#play{flex:none;width:44px;height:44px;border-radius:50%;border:0;background:#ffc83d;color:#14203a;font:700 14px var(--sans);cursor:pointer}
 #play:focus-visible,#seek:focus-visible,[role=tab]:focus-visible,.file:focus-visible{outline:2px solid #ffd27a;outline-offset:2px}
-#seek{flex:1;accent-color:#47c98d;height:28px}
-#clock{font:12px var(--mono);color:#93b8a6;white-space:nowrap}
+#seek{flex:1;accent-color:#ffc83d;height:28px}
+#clock{font:12px var(--mono);color:#a9bbe6;white-space:nowrap}
 #tl{display:block;width:100%;touch-action:none;cursor:ew-resize}
-#tl text{font:12px var(--mono);fill:#93b8a6}#tl .nm{font-weight:600}
-.note{font-size:13px;color:#93b8a6}
+#tl text{font:12px var(--mono);fill:#a9bbe6}#tl .nm{font-weight:600}
+.note{font-size:13px;color:#a9bbe6}
 .checks{list-style:none;margin:0;padding:0;display:grid;gap:4px;font:13px/1.45 var(--mono)}
 .checks li{padding-left:1.4em;text-indent:-1.4em}.checks li::before{content:"·";display:inline-block;width:1.4em;text-indent:0;font-weight:700}
 .checks .ok::before{content:"✓";color:var(--ok)}.checks .bad{color:var(--bad)}.checks .bad::before{content:"✗"}
-.measured .ok::before{color:#5fd394}.measured .bad{color:#ff8a80}.measured{color:#d6efe2}
+.measured .ok::before{color:#5fd394}.measured .bad{color:#ff8a80}.measured{color:#dce6ff}
+.load ol{list-style:none;margin:0 0 10px;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:12px}.load li{background:var(--soft);border-radius:12px;padding:14px 16px;display:flex;gap:12px}.load li b{flex:none;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;background:var(--acc);color:var(--bg);font-size:14px}.load p+p{margin-top:4px}.load code{font:13px var(--mono);overflow-wrap:anywhere}
 .tabs{display:flex;gap:2px;border-bottom:1px solid var(--line);margin-top:26px;overflow-x:auto}
 [role=tab]{font:600 15px var(--sans);color:var(--mute);background:none;border:0;border-bottom:3px solid transparent;padding:10px 14px;min-height:46px;cursor:pointer;white-space:nowrap}
 [role=tab][aria-selected=true]{color:var(--ink);border-color:var(--acc)}
@@ -828,7 +847,7 @@ footer{color:var(--mute);font-size:13px;padding-block:0 32px}
 @media (max-width:900px){.bench{grid-template-columns:minmax(0,1fr)}.rail.six{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media (max-width:540px){.rail{grid-template-columns:repeat(2,minmax(0,1fr))}.pcb,.pcb.noin{grid-template-columns:minmax(0,1fr)}.col{grid-auto-flow:column;justify-content:center;grid-auto-columns:68px}.tr{display:none}.lane{min-height:0}.mcu{justify-self:center}.log li{grid-template-columns:3.2em minmax(0,1fr)}.log li>span,.log time{grid-column:2}}
 @media (prefers-reduced-motion:reduce){.rail .now b::after{animation:none}}
-</style>
+${LIVE_CSS}</style>
 </head>
 <body>
 <header class="wrap top">
@@ -840,7 +859,7 @@ ${next ? `<p class="next"><b>Next</b> · ${show(next)}</p>` : ""}
 </header>
 ${bench}${boardSent}
 <main class="wrap">
-${beforeAfter}
+${beforeAfter}${loadView}
 <div class="tabs" role="tablist">${tab("reqs", "Requirements", total + notChecked.length, true)}${tab("code", "Code", files.length, false)}${tab("log", "Log", state.evidence.length, false)}</div>
 <section class="view" id="v-reqs" role="tabpanel" aria-labelledby="t-reqs">${reqView}</section>
 <section class="view" id="v-code" role="tabpanel" aria-labelledby="t-code" hidden>${codeView}</section>
@@ -848,15 +867,28 @@ ${beforeAfter}
 </main>
 <footer class="wrap">Written by Deployable from its record of builds and runs at <time datetime="${writtenAt}">${writtenAt.slice(0, 16).replace("T", " ")} UTC</time>. “Passed” means the named run showed it, not that the firmware is proved correct.</footer>
 ${data ? `<script type="application/json" id="run">${jsonForPage(data)}</script>` : ""}
-<script>${PAGE_SCRIPT}</script>
+${playable ? LIVE_TAG : ""}<script>${PAGE_SCRIPT.replace(/\}$/, () => (playable ? `${LIVE_PAGE_JS}}` : "}"))}</script>
 </body>
 </html>
 `;
   // Written whole beside its name and moved into place: a link left at result.html is replaced, never written through.
   const out = await canvasPath(dir, "result.html");
   await writeWhole(out, html);
-  return { path: out, summary, title: `${name} workbench`, bytes: Buffer.byteLength(html) };
+  const beside = playable ? await canvasPathForRead(dir, "live.js") : undefined;
+  const script = beside ? await readRegular(beside, 32 * 1024 * 1024).catch(() => undefined) : undefined;
+  let one: string | undefined;
+  if (script !== undefined) await writeWhole((one = await canvasPath(dir, "live.html")), html.replace(LIVE_TAG, () => `<script>${script}</script>`));
+  return { path: out, summary, title: `${name} workbench`, bytes: Buffer.byteLength(html), ...(beside && one ? { live: { script: beside, one } } : {}) };
 }
+
+const LIVE_TAG = `<script src="live.js"></script>`;
+const readLive = async (dir: string, fingerprint: string): Promise<LiveRecord | undefined> => {
+  try {
+    const at = await canvasPathForRead(dir, "live.json");
+    const value: unknown = JSON.parse((at ? await readRegular(at, 1024 * 1024) : undefined) ?? "null");
+    return isLiveRecord(value) && value.fingerprint === fingerprint ? value : undefined;
+  } catch { return undefined; }
+};
 
 /**
  * The run as the page's script reads it, inside a <script> block: no "<", ">" or "&" is left as itself, so no text of
@@ -898,7 +930,7 @@ const con=$('#con'),clock=$('#clock'),seek=$('#seek'),btn=$('#play'),svg=$('#tl'
 const fmt=ms=>ms>=1000?(+(ms/1000).toFixed(ms%1000?2:0))+' s':Math.round(ms)+' ms';
 function draw(){const W=Math.max(280,svg.clientWidth||600),L=LM,R=10,rh=34,rows=S.length+D.v.length+(D.l.length?1:0)+(D.y.length?1:0),H=rows*rh+30;X=ms=>L+(W-L-R)*Math.min(Math.max(N(ms),0),T)/T;
 let g='';const ticks=axisTicks(T,W);
-ticks.forEach((ms,i)=>{g+='<line x1="'+X(ms)+'" x2="'+X(ms)+'" y1="0" y2="'+(H-22)+'" stroke="#1d3328"/><text x="'+X(ms)+'" y="'+(H-6)+'" text-anchor="'+(i===0?'start':i===ticks.length-1?'end':'middle')+'">'+fmt(ms)+'</text>'});
+ticks.forEach((ms,i)=>{g+='<line x1="'+X(ms)+'" x2="'+X(ms)+'" y1="0" y2="'+(H-22)+'" stroke="#22315a"/><text x="'+X(ms)+'" y="'+(H-6)+'" text-anchor="'+(i===0?'start':i===ticks.length-1?'end':'middle')+'">'+fmt(ms)+'</text>'});
 S.forEach((x,i)=>{const y0=i*rh+4,hi=y0+5,lo=y0+rh-9,col=E(x.c||'#c9d6cf');let d='';
 if(x.t){let l=N(x.v0);d='M'+X(0)+' '+(l?hi:lo);for(const ms of x.t){l=1-l;d+=' H'+X(ms)+' V'+(l?hi:lo)}d+=' H'+X(T);g+='<path d="'+d+'" fill="none" stroke="'+col+'" stroke-width="2"/>'}
 else if(x.k==='sen'){const mn=N(x.lo),mx=N(x.hi),Y=v=>lo-(lo-hi)*(mx>mn?(N(v)-mn)/(mx-mn):.5);const pts=x.p||[];
@@ -909,7 +941,7 @@ d='M'+X(0)+' '+lo;for(const [ms,v] of pts)d+=' H'+X(ms)+' V'+Y(v);d+=' H'+X(T)+'
 g+='<text class="nm" x="0" y="'+(lo-2)+'" fill="'+col+'">'+E(x.n)+'</text>'+(x.b?'<text x="'+(W-R)+'" y="'+(hi+9)+'" text-anchor="end">fast: average level</text>':'')});
 D.v.forEach((v,i)=>{const y=(S.length+i)*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">'+E(v.n)+'</text>';for(const ms of v.m||[])g+='<rect x="'+X(ms)+'" y="'+y+'" width="2" height="18" rx="1" fill="#7cc4ff"><title>'+E(fmt(N(ms))+'  a new picture')+'</title></rect>'});
 if(D.y.length){const y=(S.length+D.v.length)*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">typed</text>';for(const l of D.y)g+='<rect x="'+X(l[0])+'" y="'+y+'" width="3" height="18" rx="1" fill="#ffd60a"><title>'+E(fmt(N(l[0]))+'  typed: '+l[1])+'</title></rect>'}
-if(D.l.length){const y=(S.length+D.v.length+(D.y.length?1:0))*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">printed</text>';for(const l of D.l)g+='<rect x="'+X(l[0])+'" y="'+y+'" width="3" height="18" rx="1" fill="#63e6be"><title>'+E(fmt(N(l[0]))+'  '+l[1])+'</title></rect>'}
+if(D.l.length){const y=(S.length+D.v.length+(D.y.length?1:0))*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">printed</text>';for(const l of D.l)g+='<rect x="'+X(l[0])+'" y="'+y+'" width="3" height="18" rx="1" fill="#8fd6ff"><title>'+E(fmt(N(l[0]))+'  '+l[1])+'</title></rect>'}
 g+='<line id="ph" y1="0" y2="'+(H-22)+'" stroke="#fff" stroke-width="1.5" opacity=".85"/>';svg.setAttribute('viewBox','0 0 '+W+' '+H);svg.setAttribute('height',H);svg.innerHTML=g;ph=$('#ph',svg);show()}
 // A screen: each picture is kept as what differs from the one before, and put together as the run plays; going back starts from the first.
 const LM=Math.max(66,...[...D.x,...D.v].map(x=>7.3*Math.min(15,String(x.n).length)+8));

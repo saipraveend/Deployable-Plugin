@@ -277,8 +277,17 @@ static void play(struct k_work *w)
 	}
 }
 
+#ifdef DEPLOYABLE_LIVE
+/* What the person does to a pin of the live board, from its interrupt; and the ports' names, in the order it counts them. */
+void deployable_live_pin(int port, int pin, int level) { if (port < ARRAY_SIZE(ports) && pin < 32) { want[port][pin] = level; apply(port, pin); } }
+static void live_ports(void) { for (int i = 0; i < ARRAY_SIZE(ports); i++) event("@port %d %s\\n", i, ports[i]->name); }
+#else
+static void live_ports(void) {}
+#endif
+
 static int probe_init(void)
 {
+	live_ports();
 	memset(want, -1, sizeof(want));
 	for (int i = 0; i < ARRAY_SIZE(ports); i++) {
 		gpio_init_callback(&cbs[i], changed, 0xffffffff);
@@ -506,6 +515,11 @@ ${names}
 	}
 }
 
+#ifdef DEPLOYABLE_LIVE
+/* On the live board the person sets the readings: the page is asked. */
+extern int64_t deployable_live_sensor(const char *dev, const char *channel);
+#define value_at(dev, chan, t) deployable_live_sensor((dev)->name, chan_name(chan))
+#else
 /* The channel's value at a moment: its last scripted value, or the point reached along a ramp to it. */
 static int64_t value_at(const struct device *dev, int chan, uint64_t t)
 {
@@ -520,6 +534,7 @@ static int64_t value_at(const struct device *dev, int chan, uint64_t t)
 	}
 	return cur;
 }
+#endif
 
 static void read_one(const struct device *dev, int chan, struct sensor_value *val)
 {
@@ -671,7 +686,7 @@ static void dpl_rx_enable(const struct device *dev) { rx_on = true; if (rx_head 
 static void dpl_rx_disable(const struct device *dev) { rx_on = false; }
 static int dpl_rx_ready(const struct device *dev) { return rx_on && rx_head != rx_tail; }
 static int dpl_is_pending(const struct device *dev) { return (rx_on && rx_head != rx_tail) || tx_on; }
-static int dpl_update(const struct device *dev) { return 1; }
+static void dpl_update(const struct device *dev) {}
 static void dpl_callback_set(const struct device *dev, uart_irq_callback_user_data_t cb, void *data) { irq_cb = cb; irq_cb_data = data; }
 #endif
 
@@ -685,6 +700,18 @@ static DEVICE_API(uart, dpl_uart_api) = {
 	.irq_is_pending = dpl_is_pending, .irq_update = dpl_update, .irq_callback_set = dpl_callback_set,
 #endif
 };
+
+#ifdef DEPLOYABLE_LIVE
+/* A character the person types on the live board, from its interrupt. */
+void deployable_live_typed(char c)
+{
+	unsigned int next = (rx_head + 1) % sizeof(rx);
+	if (next == rx_tail) return;
+	rx[rx_head] = c;
+	rx_head = next;
+	serve(NULL);
+}
+#endif
 
 static int dpl_uart_init(const struct device *dev) { self = dev; return 0; }
 DEVICE_DT_INST_DEFINE(0, dpl_uart_init, NULL, NULL, NULL, PRE_KERNEL_1, CONFIG_SERIAL_INIT_PRIORITY, &dpl_uart_api);
@@ -1676,6 +1703,8 @@ export interface SignalsResult {
   stage?: "build" | "run" | "inputs";
   /** What was drawn on the pretend screen and strip, pixel by pixel, for a picture of it. */
   drawn?: Drawn[];
+  /** What the live board (live.ts) is built and checked with: the same program, parts and inputs. */
+  live?: { app: string; overlay?: string; board: BoardPins; played: Played; seconds: number; /** An Arduino sketch: how its pins are named. */ made?: MadeSketch };
 }
 
 /** Zephyr's build splits the lists it is given (extra modules, conf files, overlays) at spaces and semicolons. */
@@ -1899,7 +1928,8 @@ async function runIn(dir: string, probeDir: string, command: string, p: RunAsk):
   // through a deferred log it would be printed, and timed, later.
   await put(["sim.conf"], "CONFIG_GPIO=y\nCONFIG_GPIO_EMUL=y\nCONFIG_ADC=y\nCONFIG_ADC_EMUL=y\nCONFIG_PWM=y\nCONFIG_SYS_CLOCK_TICKS_PER_SEC=10000\nCONFIG_LOG_PRINTK=n\nCONFIG_SDL_DISPLAY=n\nCONFIG_INPUT_SDL_TOUCH=n\n");
   const drawnOn = await screenAsked(dir, p.screen);
-  await put(["sim.overlay"], `${simOverlay(!p.made)}${p.made?.overlay ?? ""}${screenOverlay(drawnOn.screen, drawnOn.screenLabels, drawnOn.leds, drawnOn.stripLabels)}`);
+  const overlay = `${simOverlay(!p.made)}${p.made?.overlay ?? ""}${screenOverlay(drawnOn.screen, drawnOn.screenLabels, drawnOn.leds, drawnOn.stripLabels)}`;
+  await put(["sim.overlay"], overlay);
   await put(["sim-parts.conf"], SIM_PARTS_CONF);
   // Builds run code and scripts an AI model wrote: they get the environment without its secrets.
   const env = toolEnv({ ...process.env, ZEPHYR_TOOLCHAIN_VARIANT: "host" });
@@ -2095,7 +2125,7 @@ async function runIn(dir: string, probeDir: string, command: string, p: RunAsk):
     const other = tail(r.output.trim(), 1500);
     return { ok: false, command, board, run: sim, stage: "run", report: `The simulated program ended before the run's ${p.seconds} s, at about ${fmt(lastMs)} ms: ${how}. A run that ended early is not judged.${said ? `\n\nIts last printed lines (${DATA_NOTE}):\n${shownData(said)}` : ""}${other ? `\n\nThe simulator's own output (${DATA_NOTE}):\n${shownData(other)}` : ""}\n\n${words}` };
   }
-  return { ok: true, command, board, run: sim, report: words, ...(screens.length ? { drawn } : {}) };
+  return { ok: true, command, board, run: sim, report: words, ...(screens.length ? { drawn } : {}), live: { app: dir, ...(withPins ? { overlay } : {}), board, played, seconds: p.seconds, ...(p.made ? { made: p.made } : {}) } };
 }
 
 /**

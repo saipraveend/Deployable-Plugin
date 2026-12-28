@@ -115,8 +115,8 @@ One call: folder, the person's words exactly, their answers, the statements, the
 
 Every reply from plan, verify, requirement_witness and result_page that writes the page gives `WORKBENCH PAGE:
 <path>` and says how to show it. The page is the person's view of the work: the request, each requirement with its
-source in their words and its result, the board drawn with its LEDs and buttons replaying the run, the timeline,
-the code and the log. Show it as soon as plan passes, before writing code, so the person can confirm the list.
+source in their words and its result, the board running their program live (they press its buttons, move its sensors
+and type to it), the checked run to play back, the code and the log. Show it as soon as plan passes, before writing code, so the person can confirm the list.
 
 - **With an artifact tool that publishes from files** (`publish_files`): read the file, then publish it as it is,
   `files: [{ "as": "index.html", "path": "<the path>" }]`, with the title the reply gives (`<project> workbench`) and
@@ -127,6 +127,12 @@ the code and the log. Show it as soon as plan passes, before writing code, so th
 - Without one: with a tool that sends a file for the person to view, send the file to be shown (rendered, not as
   a download). Otherwise give the path. If the reply says the page was opened in their browser, there is nothing to
   do: it updates when they reload it.
+- **The live board** comes with a run whose checks pass, in a file beside the page. Publish both in the same call:
+  `files: [{ "as": "index.html", "path": "<the page>" }, { "as": "live.js", "path": "<live.js>" }]`. Where you send a
+  file, send `live.html`, which has both in one. If the reply says it is still being made, call `result_page` once and
+  show the page again. Tell the person they can play with it now: it is the best way for them to see whether the
+  program does what they meant. It runs their code on a stand-in processor in the page, not on their board's chip, and
+  it decides no requirement.
 - Do not rewrite, restyle, summarise or excerpt the page. Say in one sentence what changed on it and give its link.
 
 ## 4. Write the code (Zephyr)
@@ -294,10 +300,14 @@ Read the reply:
 
 ## 6. The person's board
 
-When the board build succeeded and every check passed, the reply gives **FIRMWARE FOR THE PERSON**: send that file
-as an attachment with your tool for sending files, and tell them how to put it on the board in the reply's own
-words (a drive to copy it onto, or the board's bootloader). Where the board is plugged into this machine, `flash`
-programs it instead; the person is asked to allow that every time. Then ask what they see, requirement by
+When the board build succeeded and every check passed, the reply gives **FIRMWARE FOR THE PERSON**: a page named
+`load-<project>.html` with the firmware in it. Send that page as an attachment with your tool for sending files, and
+tell them its steps in the reply's own words. For an ESP32, and for an STM32 or Arduino board loaded over USB, the page
+loads the board itself from Chrome or Edge, with nothing to install (on Windows some boards need their maker's driver
+once; the page offers it). For a board that shows up as a USB drive it saves the file to copy there. If loading stops,
+ask them to press "Copy the details for Claude" on the page and paste them, and go by those: they say how far it came.
+Where the board is plugged into this machine, `flash` programs it instead; the person is asked to allow that every
+time. Then ask what they see, requirement by
 requirement, and record each answer with `requirement_witness` (`verdict` as they said it, `note` in their words);
 the person is asked to confirm each one. If they do not confirm, nothing is recorded: ask them again what they
 saw. Where the client cannot ask them, the reply says `SAID BY THE AGENT, NOT CONFIRMED BY THE PERSON`: it is kept

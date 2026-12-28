@@ -452,6 +452,11 @@ export function zephyrBoardNames(base: string): string[] {
   return [...boardIndex(base).keys()];
 }
 
+/** The board's name as its maker writes it ("Arduino Giga R1"), where the tree has it. */
+export function boardFullName(board: string, base = findZephyr()): string | undefined {
+  return base ? boardIndex(base).get(board.split(/[/@]/)[0]!)?.full : undefined;
+}
+
 /** A board of the tree: Zephyr's name and its maker's, its versions, and the names a build can be made as. */
 export interface BoardRow { name: string; full: string; maker: string; revisions: string[]; targets: string[] }
 
@@ -786,6 +791,22 @@ export async function ensureToolchain(board: string, onOutput?: (chunk: string) 
   if ("waiting" in r) return stillInstalling(`The compiler for ${board} (${b.toolchain})`, r.waiting);
   const left = toolchainProblem(board);
   return left ? `${left}\n\nInstalling it now did not work: ${installFailure(r.output, "github.com (the Zephyr SDK's releases)")}.${notRetried(r)}` : undefined;
+}
+
+/** The live board's processor is RISC-V; its compiler is the SDK's, or the part of it that one processor needs. */
+const LIVE_COMPILER = "riscv64-zephyr-elf";
+/** The environment the live board's program is built with, installing its compiler first where it can be. A string is why there is none. */
+export async function liveToolchain(onOutput?: (chunk: string) => void, signal?: AbortSignal): Promise<Record<string, string> | string> {
+  const root = zephyrRoot();
+  const own = () => list(root).filter((d) => /^zephyr-sdk-[\d.]+$/.test(d)).map((d) => path.join(root, d)).find((d) => existsSync(path.join(d, `.live-${LIVE_COMPILER}`)));
+  const have = () => { const sdk = sdkWith(LIVE_COMPILER) ?? own(); return sdk ? { ZEPHYR_TOOLCHAIN_VARIANT: "zephyr", ZEPHYR_SDK_INSTALL_DIR: sdk } : undefined; };
+  const there = have();
+  if (there) return there;
+  const script = installer(), base = findZephyr();
+  if (!script || !base || path.resolve(base) !== path.join(root, "ws", "zephyr")) return `the compiler for its processor (${LIVE_COMPILER} of the Zephyr SDK) is not on this computer`;
+  const r = await installOnce(script, ["--live"], 30 * 60_000, onOutput, signal);
+  if ("waiting" in r) return "the compiler for its processor is still being installed";
+  return have() ?? `the compiler for its processor could not be installed: ${installFailure(r.output, "github.com (the Zephyr SDK's releases)")}`;
 }
 
 /* ───── Zephyr itself, and the modules a board needs ───── */

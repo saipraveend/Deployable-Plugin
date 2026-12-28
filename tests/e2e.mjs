@@ -1,6 +1,6 @@
 // Runs the plugin's server the way Claude Code does, on real toolchains. Usage: node tests/e2e.mjs [plugin folder]
 // Correct firmware must pass, faulty firmware must fail, and a bare-metal program must keep time in both emulators.
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -69,7 +69,8 @@ int main(void)
   if (!board) return;
   check(`${name}: it builds for ${board.board}`, v.text.includes(`BUILD for ${board.board}: succeeded`), v.text);
   let page = await call("result_page", { open: false });
-  for (let i = 0; i < 4 && /still running/.test(page.text); i++) page = await call("result_page", { open: false });
+  for (let i = 0; i < 4 && /still (?:running|being made)/.test(page.text); i++) page = await call("result_page", { open: false });
+  check(`${name}: the page has the live board, and the checks pass there too`, /LIVE BOARD: the page now runs/.test(v.text + page.text) && !/came out differently/.test(v.text + page.text) && existsSync(path.join(dir, ".deployable", "live.html")), v.text + page.text);
   check(`${name}: Renode traces the chip's registers`, /The image wrote registers of: .*GPIO/.test(page.text), page.text);
 });
 

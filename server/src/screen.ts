@@ -39,7 +39,7 @@ The simulated run then gives the program a pretend screen of the shield's size, 
 }
 
 /** Pixels in all of a run's changes the recorder keeps, at 3 bytes each; what comes later is not recorded, and that is said. */
-export const SCREEN_LIMIT_BYTES = 48 * 1024 * 1024;
+export const SCREEN_LIMIT_BYTES = 256 * 1024 * 1024;
 
 // ── What the project says about its screen ──────────────────────────────────────────────────────────────────────
 
@@ -151,6 +151,10 @@ extern void deployable_screen_start(int part, int w, int h);
 extern void deployable_screen_px(int part, int x, int y, uint8_t r, uint8_t g, uint8_t b);
 extern void deployable_screen_on(int part, int on);
 
+#ifdef DEPLOYABLE_LIVE
+extern void deployable_live_block(int x, int y, int w, int h, int pitch, int format, const void *pixels);
+#endif
+
 struct dpl_screen_cfg { uint16_t w, h; bool mono, lit; };
 struct dpl_screen { enum display_pixel_format pf; enum display_orientation turn; };
 
@@ -172,6 +176,12 @@ static int dpl_write(const struct device *dev, const uint16_t x, const uint16_t 
 
 	/* What a real controller cannot take is refused here too, rather than drawn past the edge. */
 	if (buf == NULL || d->pitch < d->width || x + d->width > cfg->w || y + d->height > cfg->h) return -EINVAL;
+#ifdef DEPLOYABLE_LIVE
+	/* The live board takes a block whole: pixel by pixel its processor would spend its time on this alone. */
+	if (cfg->mono ? ((y % 8) != 0 || (d->height % 8) != 0 || d->pitch != d->width) : false) return -EINVAL;
+	deployable_live_block(x, y, d->width, d->height, d->pitch, s->pf, buf);
+	return 0;
+#endif
 	if (cfg->mono) {
 		if ((y % 8) != 0 || (d->height % 8) != 0 || d->pitch != d->width || d->buf_size < (uint32_t)d->width * d->height / 8) return -EINVAL;
 		for (int j = 0; j < d->height; j++) {

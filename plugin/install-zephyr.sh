@@ -5,6 +5,8 @@
 #   install-zephyr.sh --sdk arm     Also the compiler real boards with that kind of processor are built with: the
 #                                   Zephyr SDK with only that toolchain (about 100 to 200 MB). Takes arm, arm64,
 #                                   riscv, x86, arc, or a Zephyr SDK toolchain name such as arm-zephyr-eabi.
+#   install-zephyr.sh --live        Also the part of the RISC-V compiler the workbench page's live board is built with
+#                                   (150 MB to download, about 370 MB on the disk).
 # What it needs from the computer: git, a C compiler, and curl or wget. A Python or CMake new enough for this Zephyr,
 # and Ninja, are taken from the computer where it has them and fetched into the same folder where it does not.
 # Safe to run again: what is already there is left alone, and an install that was cut short is finished. The last
@@ -31,11 +33,12 @@ IMGTOOL_VERSION="2.5.2"
 UV_VERSION="0.14.0"
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 DONE="$ROOT/.installed-$VERSION"
-sdk=""; blobs=""; only=""; modules=()
+sdk=""; live=""; blobs=""; only=""; modules=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --sdk) sdk="${2:-}"; shift 2 || { echo "--sdk needs a processor kind, such as --sdk arm"; exit 2; } ;;
     --sdk=*) sdk="${1#--sdk=}"; shift ;;
+    --live) sdk=riscv; live=1; shift ;;
     --maker-files) blobs="${2:-}"; [[ "$blobs" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "--maker-files needs a module's name, such as --maker-files hal_espressif"; exit 2; }; shift 2 ;;
     --only) only="${2:-}"; [[ "$only" =~ ^[A-Za-z0-9_./-]+$ ]] || { echo "Not the name of a file: $only"; exit 2; }; shift 2 ;;
     -*) echo "Unknown option: $1"; exit 2 ;;
@@ -233,10 +236,10 @@ if [ -n "$sdk" ]; then
   dir="$ROOT/zephyr-sdk-$sdk_version"
   # From release 1.0 the GNU compilers are in a folder of their own, and their files are named for it.
   case "$sdk_version" in 0.*) gnu="" ;; *) gnu="gnu" ;; esac
-  if [ -f "$dir/.installed-$sdk" ]; then
+  if [ -f "$dir/.installed-$sdk" ] || { [ -n "$live" ] && [ -f "$dir/.live-$sdk" ]; }; then
     echo "The $sdk compiler is already installed."
   else
-    echo "Installing the compiler for real boards: $sdk from the Zephyr SDK $sdk_version (first time only, about 100 to 200 MB)…"
+    echo "Installing the compiler for $([ -n "$live" ] && echo "the live board" || echo "real boards"): $sdk from the Zephyr SDK $sdk_version (first time only, about 100 to 200 MB)…"
     from="https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v$sdk_version"
     rm -rf "$ROOT/sdk.tmp"; mkdir -p "$ROOT/sdk.tmp/new"
     fetch "$from/sha256.sum" "$ROOT/sdk.tmp/sha256.sum"
@@ -258,11 +261,18 @@ if [ -n "$sdk" ]; then
       mv "$ROOT/sdk.tmp/new/zephyr-sdk-$sdk_version" "$dir"
     fi
     get "toolchain_${gnu:+gnu_}${host}_$sdk.tar.xz"
+    # The live board has one kind of processor: the libraries for every other (nine tenths of a gigabyte) are left out,
+    # and the compiler is marked as the live board's, so that a real board of this architecture still gets the whole.
+    if [ -n "$live" ]; then
+      find "$ROOT/sdk.tmp/new/$sdk" -depth -type d -name 'rv*' -not -path '*/rv32imafc_zicsr_zifencei*' -exec rm -rf {} +
+      rm -f "$ROOT/sdk.tmp/new/$sdk"/bin/*-gdb* "$ROOT/sdk.tmp/new/$sdk"/bin/*-lto-dump
+    fi
+    rm -f "$dir/.live-$sdk"
     rm -rf "$ROOT/zephyr-sdk-$sdk_version/${gnu:-.}/$sdk"
     mkdir -p "$dir/${gnu:-.}"
     mv "$ROOT/sdk.tmp/new/$sdk" "$dir/${gnu:-.}/$sdk"
     rm -rf "$ROOT/sdk.tmp"
-    touch "$dir/.installed-$sdk"
+    touch "$dir/.$([ -n "$live" ] && echo live || echo installed)-$sdk"
   fi
 fi
 echo "Zephyr $VERSION is ready in $ROOT."
