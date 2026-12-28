@@ -82,7 +82,7 @@ describe("results an agent may record", () => {
     for (const name of ["verify", "build", "simulate"]) expect(tools.find((t) => t.name === name)?.annotations?.readOnlyHint, name).toBe(false);
     expect(tools.find((t) => t.name === "share")).toBeUndefined();
     // The flow's own tools come first.
-    expect(tools.slice(0, 2).map((t) => t.name)).toEqual(["plan", "verify"]);
+    expect(tools.slice(0, 3).map((t) => t.name)).toEqual(["plan", "existing_code", "verify"]);
     // Programming a board is asked of the person every time.
     expect(tools.find((t) => t.name === "flash")?._meta).toEqual({ "anthropic/requiresUserInteraction": true });
   });
@@ -205,7 +205,7 @@ describe("the tools lean mode offers", () => {
     const withSource = await names({ knowledge });
     expect(withSource).toEqual(expect.arrayContaining(["device_errata", "knowledge_search"]));
     // The flow's own tools still come first: a model reads the list in order.
-    expect(withSource.slice(0, 3)).toEqual(["plan", "verify", "result_page"]);
+    expect(withSource.slice(0, 4)).toEqual(["plan", "existing_code", "verify", "result_page"]);
     expect(withSource).not.toContain("knowledge_sources");
     await knowledge.close();
   });
@@ -709,33 +709,33 @@ describe("a request Deployable cannot simulate", () => {
     expect(of(REQUEST)).toBeUndefined();
   });
 
-  it("plans an Arduino request, says once what it does not do, and gives no Zephyr instructions", async () => {
+  it("plans an ESP-IDF request, says once what it does not do, and gives no Zephyr instructions", async () => {
     const { dir, call } = await bench();
-    const request = "On my Arduino Uno, blink the LED twice a second and print the count on the serial port every 500 ms.";
-    const stated = ['S1 | "On my Arduino Uno" | context', 'S2 | "blink the LED twice a second" | 2 Hz', 'S3 | "print the count on the serial port every 500 ms" | 500 ms'];
+    const request = "With ESP-IDF on my ESP32, blink the LED twice a second and print the count on the serial port every 500 ms.";
+    const stated = ['S1 | "With ESP-IDF on my ESP32" | context', 'S2 | "blink the LED twice a second" | 2 Hz', 'S3 | "print the count on the serial port every 500 ms" | 500 ms'];
     const reqs = [{ ...REQS[0]!, from: "S2" }, { ...REQS[1]!, from: "S3" }];
     const values = [{ ...VALUES[0]!, from: "S2" }, { ...VALUES[1]!, from: "S2" }, { ...VALUES[2]!, from: "S3" }];
-    const sim = await call("plan", { request, stated, requirements: reqs, values, board: "Arduino Uno" });
-    expect(sim.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: a simulated run of Arduino code \(the request says "Arduino"\)/);
+    const sim = await call("plan", { request, stated, requirements: reqs, values, board: "ESP32 DevKit" });
+    expect(sim.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: a simulated run of ESP-IDF code \(the request says "ESP-IDF"\)/);
     expect(sim.text.match(/NOT SUPPORTED BY DEPLOYABLE/g)).toHaveLength(1);
     expect(sim.text).toContain("WHAT DEPLOYABLE STILL DOES HERE:");
-    expect(sim.text).toContain("CARRY ON: write the code in Arduino");
+    expect(sim.text).toContain("CARRY ON: write the code in ESP-IDF");
     // One finding names the methods that can decide them.
     expect(sim.isError).toBe(true);
     expect(sim.text).toContain("1 finding");
-    expect(sim.text).toContain("R1, R2 have the method simulate, and Deployable does not simulate Arduino code");
-    const ok = await call("plan", { request, stated, requirements: [{ ...reqs[0]!, method: "manual" }, { ...reqs[1]!, method: "serial" }], values, board: "Arduino Uno" });
+    expect(sim.text).toContain("R1, R2 have the method simulate, and Deployable does not simulate ESP-IDF code");
+    const ok = await call("plan", { request, stated, requirements: [{ ...reqs[0]!, method: "manual" }, { ...reqs[1]!, method: "serial" }], values, board: "ESP32 DevKit" });
     expect(ok.isError, ok.text).toBe(false);
     // The board is echoed as the person wrote it, not with its spaces made into underscores.
-    expect(ok.text).toContain("Framework: Arduino. Board: Arduino Uno.");
-    expect(ok.text).not.toContain("Arduino_Uno");
+    expect(ok.text).toContain("Framework: ESP-IDF. Board: ESP32 DevKit.");
+    expect(ok.text).not.toContain("ESP32_DevKit");
     expect(ok.text).not.toMatch(/prj\.conf|DT_ALIAS|printk|call verify\./);
-    expect(JSON.parse(await readFile(path.join(dir, ".deployable", "target.json"), "utf8"))).toEqual({ board: "Arduino_Uno", framework: "arduino" });
+    expect(JSON.parse(await readFile(path.join(dir, ".deployable", "target.json"), "utf8"))).toEqual({ board: "ESP32_DevKit", framework: "espidf" });
     // verify there does not ask for Zephyr files: it names the way on, and that is no error of the caller's.
-    await writeFile(path.join(dir, "blink.ino"), "void setup() {}\nvoid loop() {}\n");
+    await writeFile(path.join(dir, "main.c"), "void app_main(void) {}\n");
     const v = await call("verify", {});
     expect(v.isError).toBe(false);
-    expect(v.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: a simulated run of Arduino code/);
+    expect(v.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: a simulated run of ESP-IDF code/);
     expect(v.text).toMatch(/CARRY ON:.*flash.*serial_capture.*recording.*requirement_witness/s);
     expect(v.text).not.toContain("Write CMakeLists.txt");
     expect(await readEvidence(dir)).toEqual([]);
@@ -888,14 +888,14 @@ describe("a project whose files are another framework's", () => {
 
   it("leaves a framework the person named as they named it", async () => {
     const { dir, call } = await bench();
-    const request = "On my Arduino Uno, blink the LED twice a second and print the count on the serial port every 500 ms.";
-    const stated = ['S1 | "On my Arduino Uno" | context', 'S2 | "blink the LED twice a second" | 2 Hz', 'S3 | "print the count on the serial port every 500 ms" | 500 ms'];
+    const request = "With ESP-IDF on my ESP32, blink the LED twice a second and print the count on the serial port every 500 ms.";
+    const stated = ['S1 | "With ESP-IDF on my ESP32" | context', 'S2 | "blink the LED twice a second" | 2 Hz', 'S3 | "print the count on the serial port every 500 ms" | 500 ms'];
     const values = [{ ...VALUES[0]!, from: "S2" }, { ...VALUES[1]!, from: "S2" }, { ...VALUES[2]!, from: "S3" }];
     expect((await call("plan", { request, stated, requirements: [{ ...REQS[0]!, from: "S2", method: "manual" }, { ...REQS[1]!, from: "S3", method: "serial" }], values })).isError).toBe(false);
-    await writeFile(path.join(dir, "platformio.ini"), "[env:uno]\nplatform = atmelavr\nboard = uno\nframework = arduino\n");
+    await writeFile(path.join(dir, "Cargo.toml"), "[package]\nname = \"fw\"\n");
     const v = await call("verify", {});
-    expect(v.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: a simulated run of PlatformIO code \(this folder holds platformio\.ini\)/);
+    expect(v.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: a simulated run of Rust code \(this folder holds Cargo\.toml\)/);
     expect(v.text).not.toContain("it is now recorded as");
-    expect(JSON.parse(await readFile(path.join(dir, ".deployable", "target.json"), "utf8"))).toEqual({ framework: "arduino" });
+    expect(JSON.parse(await readFile(path.join(dir, ".deployable", "target.json"), "utf8"))).toEqual({ framework: "espidf" });
   });
 });

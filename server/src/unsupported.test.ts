@@ -125,9 +125,9 @@ describe("a requirement about a part the simulated run does not model", () => {
 
   it("is not a method for another framework's project, where nothing is simulated at all", async () => {
     const { call } = await bench();
-    const p = await call("plan", { request: "Arduino Uno: blink pin 13 every second and show the count on the OLED display.", stated: ['S1 | "Arduino Uno: blink pin 13 every second" | 1 s', 'S2 | "show the count on the OLED display." | -'], values: [{ name: "BLINK_S", value: "1", unit: "s", from: "S1" }], requirements: [{ title: "Blink", statement: "Pin 13 changes level every BLINK_S.", from: "S1", method: "manual" }, { title: "Count", statement: "The count is shown on the OLED display.", from: "S2", method: "unsupported", why: "a display" }] });
+    const p = await call("plan", { request: "ESP-IDF on my esp32: blink pin 13 every second and show the count on the OLED display.", stated: ['S1 | "ESP-IDF on my esp32: blink pin 13 every second" | 1 s', 'S2 | "show the count on the OLED display." | -'], values: [{ name: "BLINK_S", value: "1", unit: "s", from: "S1" }], requirements: [{ title: "Blink", statement: "Pin 13 changes level every BLINK_S.", from: "S1", method: "manual" }, { title: "Count", statement: "The count is shown on the OLED display.", from: "S2", method: "unsupported", why: "a display" }] });
     expect(p.isError).toBe(true);
-    expect(p.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: a simulated run of Arduino code/);
+    expect(p.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: a simulated run of ESP-IDF code/);
     expect(p.text).toContain("R2 has the method unsupported, which is for parts a simulated run of Zephyr code does not model.");
   });
 });

@@ -517,7 +517,7 @@ function pack(d: Drawn, picked: Set<number>): { at: number[]; palette?: string; 
 
 const CRC = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
 /** node:zlib has its own only from Node 20.15 on. */
-const crc32 = (b: Buffer): number => { let c = 0xffffffff; for (const v of b) c = CRC[(c ^ v) & 255]! ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+export const crc32 = (b: Buffer): number => { let c = 0xffffffff; for (const v of b) c = CRC[(c ^ v) & 255]! ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
 
 /** A PNG of red, green and blue pixels. */
 export function png(width: number, height: number, rgb: Buffer): Buffer {

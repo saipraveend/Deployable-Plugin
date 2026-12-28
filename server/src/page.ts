@@ -639,6 +639,13 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     const text = lastLines(tidy((await readEvidenceOutput(dir, ev.id)) ?? ""), n);
     return `<div class="term"><div class="termhead"><span>${title}</span><span>${esc(ev.id)}${ev.fingerprint !== state.fingerprint ? ", older code" : ""}</span></div><pre class="con">${text ? esc(text) : "<i>nothing was printed</i>"}</pre></div>`;
   };
+  // Beside a simulated run, what the board itself sent has its own place, so that the two are never taken for each other.
+  const heard = framework ? undefined : here.findLast((e) => e.kind === "serial");
+  const boardSent = heard ? `<section class="band pcbband" aria-label="Your board"><div class="bench idle">
+<div class="board"><span class="silk">${esc(`your board${boardName ? ` · ${boardName}` : ""} · not simulated`)}</span>
+${await termOf(heard, "Serial output read from the board", 14)}
+<p class="silk-note">This is what the board itself sent. Where a check times these lines, the times are when each line reached this computer (host arrival times, with the USB link's own jitter), not the board's own clock.</p>
+</div></div></section>` : "";
   let bench: string;
   if (emuRun) {
     // A run of the program on an emulated chip: what it printed, and nothing drawn that was not seen.
@@ -829,7 +836,7 @@ ${tally.length ? `<div><div class="tally" role="img" aria-label="${esc(tally.map
 <ol class="rail${stages.length > 4 ? " six" : ""}" style="--n:${stages.length}">${stages.map((s) => `<li class="${s.state}"><b>${s.name}</b><small>${show(s.note)}</small></li>`).join("")}</ol>
 ${next ? `<p class="next"><b>Next</b> · ${show(next)}</p>` : ""}
 </header>
-${bench}
+${bench}${boardSent}
 <main class="wrap">
 ${beforeAfter}
 <div class="tabs" role="tablist">${tab("reqs", "Requirements", total + notChecked.length, true)}${tab("code", "Code", files.length, false)}${tab("log", "Log", state.evidence.length, false)}</div>

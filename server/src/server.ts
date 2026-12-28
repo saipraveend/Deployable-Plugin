@@ -5,13 +5,14 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, findZephyr, prepareZephyr, renodeOnPath, toolchainProblem, which, zephyrBoard, zephyrBoardNames, zephyrRoot, zephyrVersion } from "./build.js";
+import { BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, findZephyr, prepareZephyr, renodeOnPath, toolchainEnv, toolchainProblem, which, zephyrBoard, zephyrBoardNames, zephyrRoot, zephyrVersion } from "./build.js";
 import { Devices, type DeviceFacts } from "./device.js";
 import { findExamples, recordExamples, scoreExamples } from "./examples.js";
 import { STEP_NAME, addRequirement, canvasState, clearChecked, fingerprint, linkEvidence, readChecked, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeCanvasFile, removeRequirement, replaceRequirements, sameRequest, writeCanvasText, writeChecked, writeReport, writeRequest, type Link } from "./canvas.js";
 import { asked, carries, checkRequirements, figureNotes, FIGURE_LANGUAGES, figureOfValue, parseStated, readSource, sourceRefs, withQuotes } from "./rules.js";
 import { RECORD_LIMIT_BYTES, checkSignals, lineText, missingSignals, pinsOfDts, pinsText, runPinNames, runSignals, signalLines, timelineText, type CheckResult, type BoardPins, type RunAsk, type SignalCheck, type SignalRun, type Stimulus } from "./signals.js";
 import { contactSheet } from "./screen.js";
+import { editorFiles, openSteps, writeEditorFiles, zipProject } from "./editor.js";
 import { sketchOf } from "./sketch.js";
 import { compareRuns, differencesText, existingText, isProject, memoryOf, memoryText, projectsIn, readBaseline, readExisting, writeBaseline, type Difference } from "./existing.js";
 import { isEmulatedBoard, writeResultPage, writeSignals } from "./page.js";
@@ -320,7 +321,7 @@ function reopenProject(opts: BridgeOptions, store: WorkspaceStore): void {
   opts.defaultProject = name;
 }
 
-const LEAN_ORDER = ["plan", "existing_code", "verify", "result_page", "requirement_witness", "recording", "requirement_link", "part_driver", "device_facts", "device_registers", "device_settings_check", "device_errata", "knowledge_search", "trace", "starter", "build", "simulate", "flash", "serial_capture"];
+const LEAN_ORDER = ["plan", "existing_code", "verify", "result_page", "open_in_editor", "requirement_witness", "recording", "requirement_link", "part_driver", "device_facts", "device_registers", "device_settings_check", "device_errata", "knowledge_search", "trace", "starter", "build", "simulate", "flash", "serial_capture"];
 const LEAN_TOOLS = new Set(LEAN_ORDER);
 /** Offered in lean mode only where the bench has a chip maker's knowledge source: without one it could only say so. */
 const KNOWLEDGE_TOOLS = new Set(["device_errata"]);
@@ -1657,7 +1658,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // Why a build for the planned board cannot be made on this computer, where that is so: the page says it
         // and does not leave the stage waiting for a build that will not come.
         const t = await readTarget(dir);
-        const blocked = t.board && (!t.framework || t.framework === "zephyr") && findZephyr() ? toolchainProblem(t.board) : undefined;
+        const blocked = t.board && (!t.framework || t.framework === "zephyr") && findZephyr() ? toolchainProblem(t.board)
+          : t.board && t.framework === "arduino" && !existsSync(path.join(dir, "platformio.ini")) && !which("arduino-cli") ? "It needs arduino-cli, which is not on this computer; the Arduino IDE builds the same sketch." : undefined;
         const r = await writeResultPage(dir, path.basename(dir), !opts.connector || (await isChecked(dir)), blocked ? { boardBuildBlocked: blocked } : {});
         const head = `${r.summary}\nWORKBENCH PAGE: ${r.path}`;
         if (!opts.connector) return `${head}\nIt is a complete page: publish it as it is where you can publish pages, or give the person its path.`;
@@ -1774,6 +1776,31 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           return text(`${opened}${about}${forBoard ? `\n${forBoard}` : ""}\n\nTHE CODE AS IT IS (${sim.evidence}, kept as the starting point):\n${sim.message}${review}\n\n${next}${page ? `\n\n${page}` : ""}`, false, sim.pictures);
         });
       }),
+  );
+
+  if (opts.connector) server.registerTool(
+    "open_in_editor",
+    {
+      description: "Hands the project over to the person's own editor or IDE, ready to go on in: writes the files with which VS Code builds, flashes and debugs it (only ones that are not there yet), makes one zip of the project's own files for sending where the project is not on the person's computer, and returns the steps to open it. Use it when the person wants to continue in VS Code, the Arduino IDE, CLion or another editor, or asks for the code or the files.",
+      inputSchema: { project },
+      annotations: ACT,
+    },
+    ({ project }) =>
+      guard(() => exclusive(project, async () => {
+        const dir = await dirOf(resolve(project));
+        const name = path.basename(dir);
+        const target = await readTarget(dir);
+        const zephyr = Boolean(await insideProject(dir, "prj.conf"));
+        const sketch = zephyr ? undefined : await sketchOf(dir);
+        const kind = zephyr ? "zephyr" as const : existsSync(path.join(dir, "platformio.ini")) ? "platformio" as const : sketch ? "arduino" as const : "other" as const;
+        const tree = findZephyr();
+        const sdk = zephyr ? toolchainEnv(target.board ?? "").ZEPHYR_SDK_INSTALL_DIR : undefined;
+        const ask = { kind, ...(target.board ?? sketch?.board ? { board: target.board ?? sketch?.board } : {}), ownZephyr: !tree || path.resolve(tree) === path.join(zephyrRoot(), "ws", "zephyr"), ...(sdk && path.dirname(sdk) === zephyrRoot() ? { sdk: path.basename(sdk) } : {}), simulated: existsSync(path.join(dir, ".deployable", "sim-build", "zephyr", "zephyr.exe")) };
+        const { written, kept } = await writeEditorFiles(dir, editorFiles(ask));
+        const zip = await zipProject(dir, name);
+        const tools = kind === "zephyr" ? `\nThe tasks use Zephyr ${ask.ownZephyr ? "where Deployable installs it (.deployable/zephyr in the home folder). On a computer where Deployable has not run yet, ask Claude there to verify the project once: that installs it" : "through the ZEPHYR_BASE of the person's shell"}.` : kind === "arduino" ? "\nThe VS Code tasks use arduino-cli; the Arduino IDE needs nothing more." : "";
+        return text(`READY FOR THE EDITOR: ${dir}\n${written.length ? `Written: ${written.join(", ")}.` : "No file was written."}${kept.length ? ` Left as they are, being the person's: ${kept.join(", ")}.` : ""}${zip ? `\nZIP: ${zip.file} (${zip.count} files; no build output)` : ""}\n\nTELL THE PERSON:\n${openSteps(ask, name)}${tools}\n\nWhere this session does not run on the person's own computer, send them the zip as a file now (or, if the folder is a git repository with a remote and they ask for it, push it to a branch), and tell them to unpack it first.`);
+      })),
   );
 
   if (opts.connector) server.registerTool(

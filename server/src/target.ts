@@ -372,7 +372,7 @@ const BOOTLOADER: Record<string, { ext: string[]; how: string }> = {
 };
 
 /** The runners a build of the board can use, the default one, and the name of its UF2 drive: from the build's runners.yaml, else the board's board.cmake. */
-async function runnersOf(dir: string, board: string): Promise<{ runners: string[]; flash?: string; drive?: string }> {
+export async function runnersOf(dir: string, board: string): Promise<{ runners: string[]; flash?: string; drive?: string }> {
   const yaml = await readFile(path.join(dir, "build", "zephyr", "runners.yaml"), "utf8").catch(() => "");
   if (yaml) {
     const y = parseYaml(yaml) as Record<string, Yaml>;
