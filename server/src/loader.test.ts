@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ESPTOOL_JS, ESP_JS } from "./espjs.js";
-import { dfuTarget, driverScript, espChip, espTarget, loadSteps, loaderPage, LOADER_JS, WINDOWS_DRIVERS, type LoadWay } from "./loader.js";
+import { dfuTarget, espChip, espTarget, loadSteps, loaderPage, LOADER_JS, WINDOWS_STEPS, type LoadWay } from "./loader.js";
 import { readFileSync } from "node:fs";
 import { inflateSync } from "node:zlib";
 
@@ -152,7 +152,7 @@ describe("one page for every board", () => {
     expect(espTarget(undefined, image(9))).toBeUndefined();
   });
   const ways: [string, LoadWay, RegExp, RegExp][] = [
-    ["an Arduino STM32 board", { kind: "usb", vendor: 0x2341, product: 0x0366, start: 0x08040000 }, /Double-tap RST/, /Get the driver/],
+    ["an Arduino STM32 board", { kind: "usb", vendor: 0x2341, product: 0x0366, start: 0x08040000 }, /Double-tap RST/, /Arduino Mbed OS Giga Boards/],
     ["an STM32's own bootloader", { kind: "usb", vendor: 0x0483, product: 0xdf11, start: 0x08000000 }, /Hold BOOT0, press reset/, /STM32CubeProgrammer/],
     ["an ESP32", { kind: "esp", chip: "ESP32-S3", at: 0, baud: 460800, mode: "dio", freq: "80m", size: "8MB" }, /serial ports/, /loadEsp/],
     ["a board with a UF2 drive", { kind: "drive", name: "RP2350" }, /named RP2350/, /Save the firmware file/],
@@ -168,16 +168,12 @@ describe("one page for every board", () => {
     expect(scripts.length).toBe(way.kind === "esp" ? 3 : 1);
     for (const js of scripts) expect(() => new Function(js)).not.toThrow();
   });
-  it("fetches the Windows driver from Arduino alone, and installs nothing it does not know", () => {
-    for (const [id, d] of Object.entries(WINDOWS_DRIVERS)) {
-      const cmd = driverScript(Number(id))!;
-      expect([...cmd.matchAll(/https?:\/\/\S+/g)].map((m) => m[0]).every((u) => /^https:\/\/raw\.githubusercontent\.com\/arduino\/ArduinoCore-mbed\/4\.4\.1\/drivers\/\w+\.(?:inf|cat)$/.test(u))).toBe(true);
-      for (const h of [d.inf, d.cat]) { expect(h).toMatch(/^[0-9a-f]{64}$/); expect(cmd.indexOf(h)).toBeLessThan(cmd.indexOf("pnputil")); }
-      // Every place the script jumps to is in it, and it ends its lines as Windows does.
-      for (const m of cmd.matchAll(/goto (\w+)/g)) expect(cmd).toContain(`\r\n:${m[1]}\r\n`);
-      expect(cmd.replace(/\r\n/g, "")).not.toContain("\n");
-    }
-    expect(driverScript(1)).toBeUndefined();
+  it("sends Windows to its own driver, and hands out nothing to run", () => {
+    const html = loaderPage({ name: "n", board: "b", file: "n.bin", image: Buffer.from("abc"), way: ways[0]![1] });
+    // The entry named WinUsb Device gives the board no interface id, and Chrome then never finds it.
+    expect(WINDOWS_STEPS.at(-1)).toContain("then ADB Device");
+    for (const step of WINDOWS_STEPS) expect(html).toContain(step.replace(/'/g, "&#39;"));
+    expect(html).not.toMatch(/\.cmd|pnputil|powershell/i);
   });
   it("carries the esptool-js of package.json", () => {
     const at = (p: string) => readFileSync(new URL(p, import.meta.url), "utf8");

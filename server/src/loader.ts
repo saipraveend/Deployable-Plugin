@@ -177,35 +177,30 @@ async function loadBoard(dev, image, start, say, log = () => {}, waiting = () =>
 }
 `;
 
-/** Arduino's own drivers for its boards' loading mode: files of the release of their core named here, by their SHA-256. All they do is let Windows' own WinUSB driver take the board. */
-const ARDUINO_DRIVERS = "https://raw.githubusercontent.com/arduino/ArduinoCore-mbed/4.4.1/drivers";
-export const WINDOWS_DRIVERS: Record<number, { file: string; inf: string; cat: string; pack: string }> = {
-  0x0366: { file: "giga", inf: "eb218f0a2902b802efef88c597613db631de0e0549e6c1376dec746c5cbff69e", cat: "980052e34d097ee80a1b1bdecfaafc4f50e265929b39990b32985bfc19ca605b", pack: "Arduino Mbed OS Giga Boards" },
-  0x035b: { file: "portentah7", inf: "7dc5b3e2a4f003eea1c09a32fe11fca4c96d522f5acbb197568841358450b79f", cat: "38783ddc720a3db28ff8afb18a43614f74b65778702ac097be891f3e036b0c78", pack: "Arduino Mbed OS Portenta Boards" },
-  0x035f: { file: "niclavision", inf: "76f78c292e4af3f5c82ddc0c5f97ddaebd9413f5e2e5948daf1a654986e4c50f", cat: "c958ed855b96fb5b532bd7ffd4a1301f1280a54a2d4f8975eca55be259244972", pack: "Arduino Mbed OS Nicla Boards" },
-};
+/** Arduino's packages that bring a driver for a board's loading mode, by USB product. */
+const ARDUINO_PACKS: Record<number, string> = { 0x0366: "Arduino Mbed OS Giga Boards", 0x035b: "Arduino Mbed OS Portenta Boards", 0x035f: "Arduino Mbed OS Nicla Boards" };
 
-/** The small Windows script that installs one of them: it fetches Arduino's two files, checks that they are those files, and hands them to Windows. */
-export function driverScript(product: number): string | undefined {
-  const d = WINDOWS_DRIVERS[product];
-  if (!d) return undefined;
-  const get = (ext: "inf" | "cat") => [`curl.exe -fsSL --retry 6 --retry-delay 2 -o "%D%\\${d.file}.${ext}" ${ARDUINO_DRIVERS}/${d.file}.${ext} || goto offline`, `certutil -hashfile "%D%\\${d.file}.${ext}" SHA256 | findstr /i ${d[ext]} >nul || goto changed`];
-  return ["@echo off", "rem Installs Arduino's own signed driver for this board's loading mode, from Arduino's files on GitHub. Written by Deployable.", "title Driver for your board",
-    "net session >nul 2>&1", "if errorlevel 1 (", `  powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"`, "  exit /b", ")",
-    `set "D=%TEMP%\\deployable-driver-%RANDOM%%RANDOM%"`, `mkdir "%D%" || goto failed`, "echo Fetching Arduino's driver...", ...get("inf"), ...get("cat"),
-    "echo Installing it. If Windows asks about Arduino, choose Install.", `pnputil.exe /add-driver "%D%\\${d.file}.inf" /install`, "if %errorlevel% equ 0 goto done", "if %errorlevel% equ 259 goto done", "if %errorlevel% equ 3010 goto done", "goto failed",
-    ":done", "echo.", "echo Done. Go back to the page: it carries on by itself.", "goto end", ":offline", "echo The driver could not be downloaded. Check the internet connection, then run this again.", "set F=1", "goto end", ":changed", "echo The downloaded file is not the one expected. Nothing was installed.", "set F=1", "goto end", ":failed", "echo Windows did not install it. The message above says why.", "set F=1",
-    ":end", `if not "%1"=="/quiet" pause`, "if defined F exit /b 1", "exit /b 0", ""].join("\r\n");
+/**
+ * The driver that is part of Windows, chosen by hand: nothing to download or run. "ADB Device" and "WinUsb Device" are
+ * one driver under two names (winusb.inf), but only the first gives the board the interface id by which Chrome finds
+ * one part of a device that has several, as Arduino's bootloaders do. scripts/windows-driver.ps1 checks this.
+ */
+export const WINDOWS_STEPS = [
+  "Right-click the Start button and open Device Manager.",
+  "Under Other devices, right-click the entry with a yellow mark that is your board, and choose Update driver. Its name can be the board's, or start with @Internal Flash.",
+  "Choose Browse my computer for drivers, then Let me pick from a list of available drivers on my computer.",
+  "Choose Universal Serial Bus devices (not controllers), then Next. Not in the list? Choose Show All Devices.",
+  "Choose WinUsb Device on the left if you are asked for a maker, then ADB Device. Press Next, and Yes.",
+];
+
+/** The other way: the board maker's own program, which brings its driver with it. */
+function makersDriver(t: DfuTarget): string {
+  if (t.vendor === 0x2341) return `Have the Arduino IDE? In Boards Manager, install ${ARDUINO_PACKS[t.product] ? `“${ARDUINO_PACKS[t.product]}”` : "your board's package"} and say yes to its driver. That does the same.`;
+  if (t.vendor === 0x0483) return "Have STM32CubeProgrammer? ST's driver comes with it, and does the same.";
+  return "";
 }
 
-/** Where Windows gets the driver a board's loading mode needs, for a person to do by hand. */
-function windowsDriver(t: DfuTarget): string[] {
-  const d = t.vendor === 0x2341 ? WINDOWS_DRIVERS[t.product] : undefined;
-  if (d) return ["Press Get the driver and open the file it saves (board-driver.cmd). Windows asks whether you allow it: say yes. If it asks about Arduino, choose Install.", "Leave this page open and the board plugged in. Loading goes on by itself."];
-  if (t.vendor === 0x2341) return ["In the Arduino IDE, install your board's package in Boards Manager, and say yes to its driver.", "Leave this page open and the board plugged in. Loading goes on by itself."];
-  if (t.vendor === 0x0483) return ["Install STM32CubeProgrammer from st.com: ST's driver comes with it.", "Leave this page open and the board plugged in. Loading goes on by itself."];
-  return ["Open Zadig (zadig.akeo.ie), choose the board in its list, choose WinUSB, and press Install Driver.", "Leave this page open and the board plugged in. Loading goes on by itself."];
-}
+const PICK = `<svg class="pick" viewBox="0 0 360 132" role="img" aria-label="In the list of models, ADB Device is chosen, not WinUsb Device"><rect x="1" y="1" width="358" height="130" rx="8" fill="#fff" stroke="#17262b" stroke-width="2"/><path d="M1 28h358" stroke="#17262b" stroke-width="2"/><g font-family="Segoe UI,system-ui,sans-serif" font-size="14" fill="#17262b"><text x="14" y="20" font-weight="700">Model</text><rect x="8" y="36" width="344" height="28" rx="4" fill="#1d4ed8"/><text x="18" y="55" fill="#fff">ADB Device</text><path d="M326 50l6 6 10-12" fill="none" stroke="#fff" stroke-width="3"/><text x="18" y="86">Billboard Device</text><text x="18" y="114">WinUsb Device</text></g></svg>`;
 
 const PICTURES = {
   plug: `<rect x="96" y="22" width="126" height="76" rx="8" fill="#0f6f78"/><rect x="84" y="46" width="30" height="26" rx="4" fill="#c9d3d4"/><path d="M8 59h52" stroke="#17262b" stroke-width="7" stroke-linecap="round"/><rect x="52" y="48" width="26" height="22" rx="4" fill="#17262b"/><rect x="146" y="42" width="34" height="34" rx="3" fill="#17262b"/>`,
@@ -235,8 +230,7 @@ export function loadSteps(way: LoadWay): { picture: keyof typeof PICTURES; title
 /** The page: one file with the firmware in it. `command`: what does the same by hand. */
 export function loaderPage(p: { name: string; board: string; file: string; image: Buffer; way: LoadWay; command?: string }): string {
   const kb = Math.max(1, Math.round(p.image.length / 1024)), { way } = p, direct = way.kind === "usb" || way.kind === "esp";
-  const script = way.kind === "usb" && way.vendor === 0x2341 ? driverScript(way.product) : undefined;
-  const data = { way, ...(script ? { script } : {}), n: p.image.length, file: p.file, fw: deflateSync(p.image, { level: 9 }).toString("base64") };
+  const data = { way, n: p.image.length, file: p.file, fw: deflateSync(p.image, { level: 9 }).toString("base64") };
   const list = (steps: string[]) => `<ol class="plain">${steps.map((s) => `<li>${escHtml(s)}</li>`).join("")}</ol>`;
   return `<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Load ${escHtml(p.name)}</title>
@@ -254,7 +248,7 @@ button.low{background:none;color:var(--ink);border:2px solid var(--mute);font-si
 .bar{height:12px;border-radius:6px;background:var(--a);overflow:hidden;margin:18px 0 8px;max-width:560px}.bar i{display:block;height:100%;width:0;background:var(--go)}
 #say{min-height:3em;margin-top:12px;max-width:62ch;font-weight:600}.bad{color:var(--bad)}.ok{color:var(--ok)}
 .quiet{color:var(--mute);font-size:15px;margin-top:10px}
-#driver{background:var(--b);border-radius:18px;padding:20px 24px;margin:0 0 24px}
+.pick{display:block;width:min(100%,360px);margin-top:14px}#driver{background:var(--b);border-radius:18px;padding:20px 24px;margin:0 0 24px}
 details{margin-top:24px;color:var(--mute);font-size:15px}summary{cursor:pointer;color:var(--ink)}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.5 ui-monospace,Menlo,Consolas,monospace}
 @media(prefers-reduced-motion:no-preference){.fade{animation:f 1.6s ease-in-out infinite}@keyframes f{50%{opacity:.15}}}
 </style></head><body><main>
@@ -263,7 +257,7 @@ details{margin-top:24px;color:var(--mute);font-size:15px}summary{cursor:pointer;
 <ol class="steps">${loadSteps(way).map((s) => `
 <li><svg viewBox="0 0 240 120" aria-hidden="true">${PICTURES[s.picture]}</svg><h2>${escHtml(s.title)}</h2><p>${escHtml(s.text)}</p></li>`).join("")}
 </ol>
-${way.kind === "usb" ? `<section id="driver" hidden><h2>Windows needs one small thing, once</h2><p>It sees the board, but has no driver yet to talk to it. The board and the firmware are fine.</p>${list(windowsDriver(way))}${script ? `<button class="low" id="get" type="button">Get the driver</button><p class="quiet">Arduino's own signed driver, from Arduino. If you have the Arduino IDE, installing “${escHtml(WINDOWS_DRIVERS[way.product]!.pack)}” in Boards Manager does the same.</p>` : ""}</section>` : ""}
+${way.kind === "usb" ? `<section id="driver" hidden><h2>One setting in Windows, once</h2><p>Windows sees the board, but has not given it a driver to talk to it. It has one built in: nothing to download. Leave this page open and the board plugged in, its light fading.</p>${list(WINDOWS_STEPS)}${PICK}<p class="quiet">The name is odd, but it is Microsoft's own USB driver. Loading then goes on by itself. Windows asks for an administrator: on a work computer, ask whoever looks after it.${makersDriver(way) ? ` ${escHtml(makersDriver(way))}` : ""} A Mac needs none of this.</p></section>` : ""}
 <button id="go" type="button">${direct ? "Load the board" : "Save the firmware file"}</button>
 ${direct ? `<div class="bar" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100"><i></i></div>` : ""}
 <p id="say" role="status"></p>
@@ -287,8 +281,7 @@ $("save").addEventListener("click",save);
 $("copy").addEventListener("click",async()=>{const t="Loading "+D.file+" ("+D.n+" bytes) by "+D.way.kind+"\\n"+navigator.userAgent+"\\n"+say.textContent+"\\n"+record.join("\\n");try{await navigator.clipboard.writeText(t);$("copy").textContent="Copied"}catch{const r=document.createRange();r.selectNodeContents($("log"));getSelection().removeAllRanges();getSelection().addRange(r)}});
 const usb=D.way.kind==="usb",reach=usb?navigator.usb:navigator.serial;
 if(!reach){go.disabled=true;tell("This browser cannot reach the board. Open this file in Chrome or Edge on a computer.","bad")}
-if($("get"))$("get").addEventListener("click",()=>hand(D.script,"board-driver.cmd"));
-const waiting=()=>{if(windows){$("driver").hidden=false;$("driver").scrollIntoView({block:"nearest",behavior:"smooth"});tell("Waiting for Windows to open the board. Do the two steps in the box above; nothing here needs pressing again.")}else tell("The board has not answered yet. If this stays, unplug it, plug it in, and do step 2 again.")};
+const waiting=()=>{if(windows){$("driver").hidden=false;$("driver").scrollIntoView({block:"nearest",behavior:"smooth"});tell("Waiting for Windows to open the board. Do the steps in the box above; nothing here needs pressing again.")}else tell("The board has not answered yet. If this stays, unplug it, plug it in, and do step 2 again.")};
 go.addEventListener("click",async()=>{
  let dev;try{dev=usb?await reach.requestDevice({filters:[{vendorId:D.way.vendor,productId:D.way.product}]}):await reach.requestPort()}catch(e){tell(e.name==="NotFoundError"?(usb?"No board was chosen. If the list was empty, do step 2 again and look for the light.":"No port was chosen. If the list was empty, try another USB cable."):"The browser did not allow it: "+e.message,"bad");return}
  go.disabled=true;tell("Looking for the board…");bar.firstElementChild.style.width="0";record.length=0;
@@ -298,7 +291,7 @@ go.addEventListener("click",async()=>{
   tell("Done. The program is on your board"+(r.checked?", checked against what was sent":"")+". If it does not start by itself, press reset once.","ok");
  }catch(e){
   log("stopped: "+(e.stack||e));
-  if(e.driver&&windows){waiting();tell("Windows has no driver for this board's loading mode yet. The board and the firmware are fine. Do the first step in the box above, then press Load.","bad")}
+  if(e.driver&&windows){waiting();tell("Windows has no driver for this board's loading mode yet. The board and the firmware are fine. Do the steps in the box above, then press Load.","bad")}
   else tell(e.plain||e instanceof LoadError?e.message+(e.driver?" Unplug it, plug it in, do step 2 again, and close any other program that uses the board.":""):"The connection to the board was lost ("+e.message+"). "+(usb?"Do step 2 again, then press Load.":"Plug it in again, then press Load."),"bad");
   $("more").open=true}
  go.disabled=false;

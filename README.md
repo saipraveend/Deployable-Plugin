@@ -6,7 +6,7 @@
 
 <sub>A real run, replayed: an Arduino sketch with Adafruit's own display library, on simulated pins. Request: "A room temperature lamp for my Arduino Uno. Show the temperature on a small OLED and as a colour on a ring of 12 LEDs, blue when cold and red when hot. A button switches between Celsius and Fahrenheit."</sub>
 
-Beta 0.8.0 · Linux, or Windows with WSL · free and open source, [Apache-2.0](LICENSE)
+Beta 0.8.1 · Linux, or Windows with WSL · free and open source, [Apache-2.0](LICENSE)
 
 ## Start
 
@@ -85,7 +85,7 @@ Before it edits a project of yours, Claude runs it and keeps that run. After eac
 | **Zephyr** | ✅ With displays, LED strips and sensors | ✅ 1,191 boards from 61 chip makers, compiler included |
 | **ESP-IDF, STM32Cube, PlatformIO, MicroPython, Rust and others** | Not yet. Claude writes the code, and you check it on the board | With the tools you have installed |
 
-Name your board the way you would say it: "Pico 2", "ESP32-S3 DevKitC", "Nucleo G431RB". With the file you get one web page that loads it, with the steps for your board: straight from Chrome or Edge for ESP32 boards and Arduino's GIGA, Portenta H7 and Nicla Vision, by saving it onto the board's USB drive for a Pico, a Nucleo and most boards with a built-in debugger, or with the command for the rest. On Windows, the three Arduino boards need Arduino's driver once, and the page has a button for it.
+Name your board the way you would say it: "Pico 2", "ESP32-S3 DevKitC", "Nucleo G431RB". With the file you get one web page that loads it, with the steps for your board: straight from Chrome or Edge for ESP32 boards and Arduino's GIGA, Portenta H7 and Nicla Vision, by saving it onto the board's USB drive for a Pico, a Nucleo and most boards with a built-in debugger, or with the command for the rest. On Windows, the three Arduino boards need one setting in Device Manager, once: the page shows it, and there is nothing to download.
 
 **Not simulated:** Wi-Fi, Bluetooth, USB, CAN, motors under load, and anything electrical. The code for them is still written, and Claude says it was not checked.
 

@@ -7,14 +7,17 @@ Write-Host ((Get-CimInstance Win32_OperatingSystem).Caption)
 Write-Host '--- winusb.inf, without its comments'
 $inf | Where-Object { $_ -match '\S' -and $_ -notmatch '^\s*;' } | ForEach-Object { Write-Host $_ }
 $text = $inf -join "`n"
-$class = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{88bae032-5a81-49f0-bc3d-a4ff138216d6}')
-Write-Host '--- its class'; $class | Format-List | Out-String | Write-Host
-$sig = Get-AuthenticodeSignature "$env:SystemRoot\System32\drivers\winusb.sys"
-Write-Host "winusb.sys: $($sig.Status), $($sig.SignerCertificate.Subject)"
+function Section($name) { if ($text -match "(?ims)^\[$([regex]::Escape($name))\]\s*$(.*?)(?=^\[|\z)") { $Matches[1] } else { '' } }
+Add-Type -Namespace Win -Name Text -MemberDefinition '[DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] public static extern int SHLoadIndirectString(string source, System.Text.StringBuilder text, int size, System.IntPtr reserved);'
+$words = New-Object System.Text.StringBuilder 260
+[void][Win.Text]::SHLoadIndirectString((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{88bae032-5a81-49f0-bc3d-a4ff138216d6}').ClassDesc, $words, 260)
+Write-Host "--- its class: $words"
 $want = [ordered]@{
-  'the class Universal Serial Bus devices' = ($class.'(default)' -eq 'Universal Serial Bus devices') -or ("$($class.ClassDesc)" -match 'Universal Serial Bus devices|usb\.inf|winusb\.inf')
-  'the entry WinUsb Device' = $text -match '(?i)"WinUsb Device"'
-  'an interface id' = $text -match '(?im)^\s*HKR\s*,\s*,\s*"?DeviceInterfaceGUIDs"?\s*,'
+  'the class is Universal Serial Bus devices' = "$words" -eq 'Universal Serial Bus devices'
+  'its maker is WinUsb Device' = $text -match '(?m)^Generic\.Mfg\s*=\s*"WinUsb Device"'
+  'it has an entry ADB Device' = $text -match '(?m)^USB\\MS_COMP_ADB\.DeviceDesc\s*=\s*"ADB Device"'
+  'ADB Device runs on the WinUSB service' = (Section 'ADB.NT.Services') -match 'WINUSB\.NT\.Services'
+  'ADB Device gives an interface id' = (Section 'ADB.NT.HW') -match 'ADB\.HW\.AddReg' -and (Section 'ADB.HW.AddReg') -match 'DeviceInterfaceGUIDs'
 }
 $bad = 0
 foreach ($k in $want.Keys) { Write-Host "$k`: $($want[$k])"; if (-not $want[$k]) { $bad++ } }
