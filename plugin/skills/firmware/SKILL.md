@@ -1,16 +1,16 @@
 ---
 name: firmware
-description: Write, build, run and check embedded firmware held to the person's own words, with a live workbench page beside the chat. Use for any request to make a microcontroller or board do something (blink or fade LEDs, read buttons, debounce, PWM, ADC, sensors, timers, serial or console output, typed commands, state machines), for Zephyr projects, for a named board such as nucleo_g431rb, nrf52840dk or rpi_pico, for "no board yet" requests that should run on simulated pins, and for firmware in another framework (Arduino, ESP-IDF, PlatformIO, STM32Cube, FreeRTOS, Rust, MicroPython, bare metal), which Deployable plans and checks on the real board but does not simulate. Plans requirements from the person's words with Deployable's plan tool, writes the code, runs it on pretend pins where each timing and count is decided by arithmetic (verify), builds the image for the real board, shows the workbench page as an artifact, and records what the person sees on their board.
+description: Write, change, run and check embedded firmware held to the person's own words, with a live workbench page. Use for any request to make a microcontroller or board do something (LEDs, buttons, PWM, servos, sensors, OLED screens, LED strips, timers, serial output, commands), and for existing firmware to understand, fix, improve, extend or move to another board. Zephyr projects and Arduino sketches run on simulated pins, with no board needed, and also build for a named board (Pico 2, ESP32, Arduino Uno, nucleo_g431rb, nrf52840dk). ESP-IDF, PlatformIO, STM32Cube, FreeRTOS, Rust, MicroPython and bare metal are planned and checked on the real board, not simulated. Records how existing code behaves (existing_code), plans requirements from the person's words (plan), measures every timing and count (verify), shows what screens and LED strips draw, gives the file for the board, and hands over to the person's editor (open_in_editor).
 ---
 
 # Firmware with Deployable
 
-Deployable's tools (`plan`, `verify`, `requirement_witness` and a few more) hold the work to what the person
+Deployable's tools (`plan`, `existing_code`, `verify`, `open_in_editor` and a few more) hold the work to what the person
 asked, run it, and decide what passed. Your part: ask what is open, write good code, give each requirement a check,
 and keep the person looking at the workbench page as it fills in.
 
-If your tools are loaded on demand, load the ones the flow uses together before starting: `plan`, `verify`,
-`result_page` and `requirement_witness` (as `mcp__plugin_deployable_deployable__plan` and so on).
+If your tools are loaded on demand, load the ones the flow uses together before starting: `plan`,
+`existing_code` (where there is code already), `verify`, `result_page`, `open_in_editor` and `requirement_witness` (as `mcp__plugin_deployable_deployable__plan` and so on).
 
 The rules that never bend:
 
@@ -28,6 +28,27 @@ The rules that never bend:
   `CARRY ON:` line says, record no result for that part, and tell the person Deployable did not check it. Everything
   else in the reply still stands.
 
+## 0. Code that is already there
+
+When the person has a project, a sketch or a repository and wants it explained, fixed, improved, extended or moved to
+another board, call `existing_code` with its folder **before editing anything in it**. It reads the project
+(framework, board, pins, devices, git state) and runs the code as it is, with the `inputs` you give: press its
+buttons, give its sensors values, type its commands, for long enough to see everything it does. That run is kept as
+"the code as it was".
+
+- Tell the person in a few words what their code does now, from what the run showed, and show the page.
+- Then plan with their request, and add one requirement for what must not change where they said so ("keep the rest
+  as it is"). Its check is `{ "requirement": "R2", "pin": "D13", "measure": "as_before" }` (also with `pwm`,
+  `screen` or `line`; with none of them, everything the program does).
+- Edit their files in their style, no more than the request needs. No rewrite, no renaming, no other framework,
+  unless they ask.
+- Every verify then runs the changed code with the same inputs and lists what is **different** and what stayed the
+  same, and the size of both builds. Read each difference: one the person did not ask for is a mistake to fix.
+- "Improve it" is open: say what you would change and why (from what the run and the code show), and ask which.
+- Where the code cannot run on pretend pins, the reply says what stands in the way. Go on by reading it, and say
+  that how it behaved before is not known from a run.
+- `again: true` takes the code as it now is as the new starting point: only once the person has accepted it.
+
 ## 1. Before plan: ask what is open, once
 
 Read the request. Where it leaves open **what the device does** (how fast "blink" is, what a button press
@@ -38,25 +59,21 @@ If they name a board, pass the name as they said it ("Pico 2 W", "ESP32-S3 DevKi
 (`nucleo_g431rb`): the reply says which board it was taken as, or which ones to ask about. Give, where you know it, the chip's part number (`STM32G431RB`). With "no board
 yet", name none.
 
-**Another framework.** Deployable simulates Zephyr applications only. When the person asks for Arduino, ESP-IDF,
-PlatformIO, STM32Cube HAL, FreeRTOS, Mbed, Rust, MicroPython or CircuitPython, the Pico SDK, bare metal, or Linux on
-a single-board computer, still call `plan` with their words. It records the requirements, and its reply starts with
-one `NOT SUPPORTED BY DEPLOYABLE` block that says what it still does: it holds the requirements to their words,
-builds where its build tool knows the project's build system (`build`), programs a board plugged into this computer
-(`flash`), reads the board's serial port (`serial_capture`), judges a logic-analyser capture (`recording`) and
-records what the person sees (`requirement_witness`). Write the code in the framework they asked for; do not
-convert it to Zephyr unless they ask. Give each requirement the method `serial`, `measure` or `manual`, claim no
-simulated result, and say plainly that nothing is decided until the code has run on their board.
+**An Arduino sketch** runs on the pretend pins like a Zephyr program: `method: "simulate"`, checks and `verify`. Put
+it in a folder with a `.ino` file of the folder's own name (`blink/blink.ino`), and name the board in the person's
+words (`"board": "Arduino Uno"`, `esp32`, `pico w`) or as arduino-cli names it (`arduino:avr:uno`). The build for the
+real board needs arduino-cli (or `pio`, for a PlatformIO project) and the board's core. Where one is missing, the
+reply lists the commands that install it: show them to the person, do not run them unasked, and say that the Arduino
+IDE builds and uploads the same sketch.
 
-**An Arduino sketch** is built with `build` (system `arduino-cli`, found by itself from the `.ino` file) and
-uploaded with `flash` (give `port`). Put the sketch in a folder with a `.ino` file of the folder's own name
-(`blink/blink.ino`), and name the board to plan in the person's words (`"board": "Arduino Uno"`, `esp32`,
-`nano 33 ble`, `pico w`) or as arduino-cli names it (`arduino:avr:uno`). When arduino-cli or the board's core is
-not on this computer, the reply says `NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET` and lists the exact
-commands that install it: do not run them unasked; show them to the person, carry on with the sketch, and build
-again once they are installed (or the person builds in their own Arduino IDE). A PlatformIO project is built with
-`pio run` and uploaded with `pio run -t upload` the same way (system `platformio`). A build that passes is a build,
-never a run: the sketch's requirements are decided on the board.
+**Another framework** (ESP-IDF, STM32Cube HAL, FreeRTOS, Mbed, Rust, MicroPython or CircuitPython, the Pico SDK, bare
+metal, Linux on a single-board computer, PlatformIO with one of these): still call `plan` with their words. Its reply
+starts with one `NOT SUPPORTED BY DEPLOYABLE` block that says what it still does: it holds the requirements to their
+words, builds where its build tool knows the project's build system (`build`), programs a board plugged into this
+computer (`flash`), reads its serial port (`serial_capture`), judges a logic-analyser capture (`recording`) and
+records what the person sees (`requirement_witness`). Write the code in the framework they asked for; do not
+convert it unless they ask. Give each requirement the method `serial`, `measure` or `manual`, claim no simulated
+result, and say plainly that nothing is decided until the code has run on their board.
 
 ## 2. plan
 
@@ -86,7 +103,7 @@ One call: folder, the person's words exactly, their answers, the statements, the
 - `stated` covers the whole request, each line quoting it word for word: a figure with its unit, `-` for words that
   ask for something without a figure, `context` for words that ask for nothing to be built.
 - Each requirement says one testable thing, names its source (`S2`, `A1`), and uses named values for figures.
-  `method`: `simulate` when a simulated run can decide it (Zephyr), `manual` for what only a person at the board can
+  `method`: `simulate` when a simulated run can decide it (Zephyr, Arduino), `manual` for what only a person at the board can
   see (brightness, colour, a sound); `unsupported`, with a `why`, for a part the simulated run does not model when
   nobody will check it at a board (see "When Deployable does not support something"); in another framework `serial`
   (what the board prints), `measure` (a capture) or `manual`. Nothing is a requirement that every project gets
@@ -133,6 +150,13 @@ In the project folder: `CMakeLists.txt`, `prj.conf`, `src/main.c`.
   writing anything. It gives Zephyr's driver for it, the overlay with the board's own bus and pins, the `prj.conf`
   lines, and says where Zephyr has none. Give the person its wiring. Values it marks as open come from the part's
   data sheet or the person, never from memory.
+- A screen: draw through Zephyr's display API on `DEVICE_DT_GET(DT_CHOSEN(zephyr_display))` (`CONFIG_DISPLAY=y`), with
+  the character framebuffer (`CONFIG_CHARACTER_FRAMEBUFFER=y`: `cfb_framebuffer_init`, `cfb_print`,
+  `cfb_framebuffer_finalize`) for text on a small OLED, or LVGL (`CONFIG_LVGL=y`) for anything richer. Call
+  `display_blanking_off`. The pretend one is a 128x64 one-colour OLED unless verify's `screen` gives another size or
+  colour. An addressable LED strip (WS2812, SK6812, APA102): `DEVICE_DT_GET(DT_ALIAS(led_strip))` with
+  `led_strip_update_rgb` (`CONFIG_LED_STRIP=y`). On the person's board the project's overlay names the real part
+  (`part_driver` gives it).
 - Typed commands: read the console, `DEVICE_DT_GET(DT_CHOSEN(zephyr_console))`, with the interrupt-driven calls
   (`uart_irq_callback_user_data_set`, `uart_irq_rx_enable`, `uart_fifo_read`; `CONFIG_SERIAL=y`,
   `CONFIG_UART_INTERRUPT_DRIVEN=y`) or by polling `uart_poll_in`, or use Zephyr's shell (`CONFIG_SHELL=y`). Take a
@@ -149,6 +173,12 @@ In the project folder: `CMakeLists.txt`, `prj.conf`, `src/main.c`.
   `<zephyr/posix/…>` with `CONFIG_POSIX_API=y`, network event handlers take `uint64_t`. A failed build quotes Zephyr's
   own guide for a name that changed, names the header of one that moved, and the setting that builds what the linker
   did not find: follow that before guessing. Libraries (LVGL, Mbed TLS) are fetched when a build needs them.
+
+Arduino: one `.ino` with `setup()` and `loop()`. Name each pin by a constant (`const int ledPin = 13;`): checks and
+inputs take the pin (`D13`, `A0`) or that name. Screens: Adafruit_SSD1306, LiquidCrystal,
+LiquidCrystal_I2C. LED strips: Adafruit_NeoPixel, FastLED. Also Servo, EEPROM and DHT (it reads `ambient_temp0` and
+`humidity0`); `pulseIn` on an ultrasonic sensor gives the echo of `distance0`, in metres. Another library goes in the
+sketch's `lib` folder. Time with `millis()`, not long `delay()`s, where a button must be answered.
 
 Bare-metal (no Zephyr): call `starter` to list the starter code Deployable has checked, then `starter` with its id.
 Write the application where it says; do not edit its files. Build it with `build` and run it with `simulate`, not
@@ -190,6 +220,14 @@ analysis and writes the page. Give **every `simulate` requirement at least one c
   the person's words allow slack: an exact figure (`=`) gets 2 % by default, a limit gets none unless you give it
   (only the simulation's own 0.1 ms step). For a range the person gave, use `min` and `max` in place of `expect`
   (either one alone is a limit); no tolerance is added to a range.
+- A screen or strip (`"screen": "display"` or `"strip"`): `changes`, `first_ms`, `interval_ms`, `delay_ms` (after an
+  input) decide **when** the picture changed. **What** it shows no rule decides: verify returns a picture of it. Look
+  at it. Cut-off or overlapping text, a wrong value or an empty screen is a fault to fix. Only when it shows what the
+  requirement asks, record that with `requirement_link` on that run's evidence, saying what you saw; it is kept as
+  your judgement, not as a measurement. The page plays the whole animation: point the person to it.
+- An Arduino sketch: pins are `D13`, `A0` or the sketch's own names; `analogWrite`, `tone` and `Servo` are checked
+  with `pwm` (`duty_percent`, `pwm_period_us`, `pulse_us`); a button on `INPUT_PULLUP` is pressed by `active: true`.
+- `as_before`, after `existing_code`: this pin, `pwm`, `screen` or `line` does what it did before. Needs no `expect`.
 - **A part of the run**: any check takes `fromMs` and `toMs` and then judges only what happens from `fromMs` up to
   `toMs`. `first_high_ms`, `first_low_ms` and `first_ms` are then counted from `fromMs`. The reply and the page show
   the part beside the check. Use it when the words are about a moment or a stretch, not the whole run:
@@ -288,7 +326,15 @@ tens). So give timing checks a tolerance that allows for it (5 % of a second is 
 `first_ms` as time since the board started, and tell the person the timing was measured at this computer's serial
 port, not by the board's clock. A serial port shows no pin: pin and PWM checks belong to verify or `recording`.
 
-## 7. Registers (when the chip is known)
+## 7. Their editor
+
+When the person wants to go on in VS Code, the Arduino IDE, CLion or another editor, or asks for the code, call
+`open_in_editor`. It writes the editor's build, flash and debug tasks (never over a file of theirs), makes one zip of
+the project's own files, and returns the steps to tell them. Where this session is not on their own computer, send the
+zip. Offer it once, in a sentence, when everything passed. They can come back at any time: `existing_code` picks up
+whatever they changed.
+
+## 8. Registers (when the chip is known)
 
 With `part` given to plan, verify also traces the board's image on a bare processor core: what it really writes to
 the chip's registers. It takes about a minute: call `result_page` for its account, and again if it says the trace is
@@ -301,12 +347,12 @@ problems where such a source is set up: check them before choosing a peripheral'
 
 ## When Deployable does not support something
 
-Deployable runs and checks Zephyr applications on Linux. On pretend pins it models LEDs and other outputs (led0 to
+Deployable runs and checks Zephyr applications and Arduino sketches on Linux. On pretend pins it models LEDs and other outputs (led0 to
 led3), buttons (sw0, sw1), analogue inputs (ain0, ain1), PWM outputs (pwm_led0 to pwm_led3), sensors read through
-Zephyr's sensor API (ambient_temp0, accel0 and the others of section 4, with the readings a run gives them), a
+Zephyr's sensor API (ambient_temp0, accel0 and the others of section 4, with the readings a run gives them), a screen and an addressable LED strip, a
 console that prints and can be typed into, and printed lines. A pretend sensor shows what the program does with a
-reading; the sensor chip, its driver and its bus are not modelled, so say that the wiring and the chip are checked
-only on the board. It builds for any board Zephyr knows. Whatever it cannot do, a reply says in a line that starts with
+reading, and a pretend screen what it draws; the chip, its driver and its bus are not modelled, so say that the
+wiring and the chip are checked only on the board. It builds for any board Zephyr knows. Whatever it cannot do, a reply says in a line that starts with
 `NOT SUPPORTED BY DEPLOYABLE` (with `ON THIS MACHINE` when it is this computer that lacks something, and `YET` when
 a named step would fix that). Such a reply is not an error and nothing in your call needs fixing. Then:
 
@@ -317,20 +363,18 @@ a named step would fix that). Such a reply is not an error and nothing in your c
 - Keep using Deployable for the rest. plan still holds every requirement to the person's words, and verify still
   decides what it models.
 
-**Another framework** (Arduino, ESP-IDF, PlatformIO, STM32Cube HAL, FreeRTOS, Mbed, Rust, MicroPython,
-CircuitPython, the Pico SDK, bare metal, Linux on a single-board computer): plan accepts the request and says once
-that it runs no simulation of it, and what it still does (section 1). Write the code in that framework. verify
-runs nothing there; build, flash, serial_capture, recording and requirement_witness are the way on. Where the
-person named no framework and the folder already holds another framework's project (a platformio.ini, a sketch, an
-ESP-IDF or Pico SDK CMakeLists.txt, a .ioc file, a Cargo.toml, Deployable's bare-metal starter), plan, build and
-verify see that from the files and say the same.
+**Another framework**: see section 1. verify runs nothing there; build, flash, serial_capture, recording and
+requirement_witness are the way on. Where the person named no framework and the folder already holds another
+framework's project (an ESP-IDF or Pico SDK CMakeLists.txt, a .ioc file, a Cargo.toml, Deployable's bare-metal
+starter), plan, build and verify see that from the files and say the same.
 
-**A board Zephyr does not have** (a custom board, an AVR Arduino): plan says so and
+**A board Zephyr does not have** (a custom board): plan says so and
 suggests near names. Ask the person if theirs is one of those. If not, the simulated run still decides the
 requirements, no image is built, and the image for their board is theirs to build with their own board files.
 
 **A board whose only LED is an addressable RGB LED** (a WS2812, as on Espressif's DevKitC boards): plan says so.
-A plain `led0` on that pin does not light it, and the simulated run does not model it. Ask the person which light
+A plain `led0` on that pin does not light it: drive it as a strip of one LED (`led_strip`), which the simulated run
+shows. Ask the person which light
 they mean before writing an overlay.
 
 **A project with its own overlay for the simulated board** (`app.overlay`, or
@@ -340,10 +384,10 @@ console either: an input for one gets a `NOT SUPPORTED BY DEPLOYABLE (simulated 
 person's board in `boards/<board>.overlay`, which leaves the simulated board as Deployable makes it.
 
 **A part the pretend board does not have**: an I2C or SPI device that is not a sensor read through the sensor API
-(an EEPROM, a port expander, raw bus transfers), a display, a second serial port, CAN, USB, Bluetooth, Wi-Fi or a
-network, a motor's movement, memory kept across resets, sleep modes, a watchdog, an LED strip, an encoder. Its
+(an EEPROM, a port expander, raw bus transfers), a second serial port, CAN, USB, Bluetooth, Wi-Fi or a
+network, a motor's movement, memory kept across resets, sleep modes, a watchdog, an encoder. Its
 requirement gets `method: "manual"` when the person will check it at their board.
-Otherwise it gets `method: "unsupported"` with `why` naming the part (`"why": "SSD1306 display over I2C"`). plan gives that
+Otherwise it gets `method: "unsupported"` with `why` naming the part (`"why": "a CAN bus"`). plan gives that
 method by rule to a `simulate` requirement that speaks only of such parts, and refuses it on a requirement that
 speaks only of parts the run does model. Words of the request that ask for something are never `context`, even when
 Deployable cannot check them. Write the code for the part all the same. Where it reaches the part by a devicetree

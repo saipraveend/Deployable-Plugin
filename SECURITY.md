@@ -25,7 +25,8 @@ is sandboxed.
 - **Tool arguments are not trusted.** They come from the model, and a model can be steered by what it reads. The
   project folder must be inside the folder Claude Code was started in, with every symbolic link followed first: a
   link that leads outside is refused. Deployable's own files go only into the project's `.deployable/` folder and
-  into `~/.deployable/`, never through a link planted at their names. Programs are started with an
+  into `~/.deployable/`, never through a link planted at their names; when you ask to open a project in your editor,
+  also into its `.vscode/` folder, where a file that is already there is never changed. Programs are started with an
   argument list, and nothing an argument says is run as a command; on Windows the workbench page is opened without
   `cmd`.
   Folder names with control characters or `& | < > ^ % "` are refused.
@@ -63,6 +64,8 @@ is sandboxed.
   Zephyr's build scripts and the chip makers' modules ask for, which Deployable does not pin). Where this computer's Python is too
   old, one is fetched with uv, also from pypi.org and github.com. A board's compiler comes from the Zephyr SDK
   releases on github.com, each file held to a SHA-256 this plugin pins.
+- **Adafruit's GFX, SSD1306 and BusIO libraries**, where an Arduino sketch includes them and this computer has no
+  copy, come from Adafruit's repositories on github.com at fixed versions.
 - **Libraries and makers' files** a build needs are fetched from where Zephyr's own list says, mostly github.com.
   Files a maker gives only compiled are held to the checksum in that list; under a licence of the maker's own they are
   fetched only after you have said yes. That yes reaches Deployable through the model (`maker_files`).

@@ -1,54 +1,41 @@
 # Deployable for Claude Code
 
-**Tell Claude what your device should do. Claude writes the firmware, and Deployable measures whether it really does it.**
+**Tell Claude what your device should do, or give it the code you already have. Watch it run, screen and lights included, before you touch a board.**
 
-![The Deployable workbench replaying a run: an LED blinks on a drawn board, and both requirements are measured and passed](docs/images/workbench.gif)
+![A temperature lamp running on the Deployable workbench: an OLED shows the temperature rising, a ring of 12 LEDs turns from blue to red, a button switches Celsius to Fahrenheit, and every requirement is ticked](docs/images/lamp.gif)
 
-<sub>A real run, replayed. Request: "Blink the LED twice a second and print a counter once a second. My board is a Raspberry Pi Pico 2."</sub>
+<sub>A real run, replayed: an Arduino sketch with Adafruit's own display library, on simulated pins. Request: "A room temperature lamp for my Arduino Uno. Show the temperature on a small OLED and as a colour on a ring of 12 LEDs, blue when cold and red when hot. A button switches between Celsius and Fahrenheit."</sub>
 
-Beta, version 0.6.1 · Linux, or Windows with WSL · free, [Apache-2.0](LICENSE)
+Beta 0.7.0 · Linux, or Windows with WSL · free and open source, [Apache-2.0](LICENSE)
 
-**[Start](#start-in-one-click-or-one-line) · [Install](#install-in-3-steps) · [First request](#your-first-request) · [How it works](#how-it-works) · [Put it on your board](#put-it-on-your-board) · [Share it](#share-it) · [Something wrong?](#something-wrong)**
+## Start
 
----
-
-## Start in one click, or one line
-
-**In your browser, nothing to install:** **[Try it in Claude Code on the web](https://claude.ai/code?repositories=saipraveend/Deployable-Plugin&prompt=Use%20the%20Deployable%20plugin%20from%20github.com%2Fsaipraveend%2FDeployable-Plugin.%20Write%20firmware%20that%20blinks%20an%20LED%20twice%20a%20second%20and%20prints%20a%20counter%20once%20a%20second.%20I%20don%27t%20have%20a%20board%20yet%2C%20so%20run%20it%20on%20simulated%20pins.)**. The first request is already typed: read it and send it. If the page says "Start from scratch", choose `saipraveend/Deployable-Plugin` there before you send, or the plugin is not loaded. This needs a Claude plan with Claude Code on the web, and GitHub connected to it.
-
-**On your computer, one line.** Paste this into a terminal, not into Claude. It adds the plugin and starts Claude Code with the first request:
+**On your computer.** Paste this into a terminal, in the folder where you keep your projects:
 
 ```bash
 claude plugin install deployable --marketplace saipraveend/deployable-plugin && claude "Write firmware that blinks an LED twice a second and prints a counter once a second. I don't have a board yet, so run it on simulated pins."
 ```
 
-**You need** [Claude Code](https://code.claude.com/docs/en/setup) 2.1.292 or newer and [Node.js](https://nodejs.org) 20 or newer, plus `git`, `curl` and a C compiler (`gcc`). You do not need a board, Zephyr, Python or CMake.
+**In your browser, with nothing to install.** [Open it in Claude Code on the web](https://claude.ai/code?repositories=saipraveend/Deployable-Plugin&prompt=Use%20the%20Deployable%20plugin%20from%20github.com%2Fsaipraveend%2FDeployable-Plugin.%20Write%20firmware%20that%20blinks%20an%20LED%20twice%20a%20second%20and%20prints%20a%20counter%20once%20a%20second.%20I%20don%27t%20have%20a%20board%20yet%2C%20so%20run%20it%20on%20simulated%20pins.). The first request is already typed. If the page says "Start from scratch", choose `saipraveend/Deployable-Plugin` there first, or the plugin is not loaded.
 
-## Install in 3 steps
+You need [Claude Code](https://code.claude.com/docs/en/setup) 2.1.292 or newer, [Node.js](https://nodejs.org) 20 or newer, `git`, `curl` and a C compiler (`gcc`). No board, no Zephyr, no Arduino IDE. The first run downloads about 750 MB, once.
 
-For when Claude Code is already open.
+<details>
+<summary><b>Install from inside Claude Code</b></summary>
 
-### 1. Add the plugin
-
-Open Claude Code in any folder and paste this:
+Paste these one at a time:
 
 ```
 /plugin install deployable --marketplace saipraveend/deployable-plugin
 ```
 
-### 2. Load it
-
 ```
 /reload-plugins
 ```
 
-### 3. Check it is there
+`/mcp` then lists `deployable` as connected.
 
-```
-/mcp
-```
-
-`deployable` is in the list and connected. That is all.
+</details>
 
 <details>
 <summary><b>Using VS Code, the desktop app, the web, or an older Claude Code?</b></summary>
@@ -65,57 +52,53 @@ We ran the terminal steps. The other rows follow [Claude Code's own guide](https
 
 </details>
 
----
+## What you can ask for
 
-## Your first request
-
-Paste this into Claude Code. It needs no board:
-
-```text
-Write firmware that blinks an LED twice a second and prints a counter once a second. I don't have a board yet, so run it on simulated pins.
-```
-
-What you will see:
-
-1. **A short list of requirements**, each with the words of yours it came from. Say yes, or change it.
-2. **Permission questions** the first time Claude uses each tool. The first run also downloads Zephyr: about 750 MB, once, a few minutes.
-3. **The workbench page**, with your board drawn, the run replayed and every requirement marked passed or failed.
-
-Then try one of these:
-
-| Try | Say to Claude |
+| You want | Say something like |
 |---|---|
-| **A button** | Write firmware that toggles an LED each time I press a button, and ignores switch bounce shorter than 20 ms. I don't have a board yet, so run it on simulated pins. |
-| **A sensor and a fan** | Write firmware that reads a temperature sensor every 50 ms, turns a fan on within 100 ms when it goes above 30 °C, and turns it off again when it drops below 30 °C. I don't have a board yet, so run it on simulated pins. |
-| **Fading** | Write firmware that fades an LED in and out every 2 seconds using PWM. I don't have a board yet, so run it on simulated pins. |
-| **A knob** | Write firmware that reads a potentiometer, keeps an LED on while it is above half scale, and prints the voltage in millivolts every 500 ms. I don't have a board yet, so run it on simulated pins. |
-| **Typed commands** | Write firmware with a serial console: "led on" turns an LED on and replies OK, "led off" turns it off and replies OK, and anything else replies ERR. I don't have a board yet, so run it on simulated pins. |
-| **Your own board** | Write firmware for my Raspberry Pi Pico 2 that blinks the on-board LED 4 times a second, and give me the file to load onto it. |
+| **New firmware** | Write firmware that toggles an LED each time I press a button, and ignores switch bounce shorter than 20 ms. I don't have a board yet, so run it on simulated pins. |
+| **A change to your own code** | Look at the sketch in `greenhouse/`. Tell me what it does, then make the fan start at 28 °C instead of 30, and keep everything else as it is. |
+| **A bug found** | My pump sometimes runs twice when I press the button once. The code is in `pump/`. Find out why and fix it. |
+| **A screen or lights** | Write an Arduino sketch that shows a countdown from 10 on a 128x64 OLED and lights a ring of 12 LEDs one by one as it runs. |
+| **A file for your board** | Write firmware for my Raspberry Pi Pico 2 that blinks the on-board LED 4 times a second, and give me the file to load onto it. |
+| **Your own editor** | Open this in VS Code so I can carry on there. |
 
----
+## What happens
 
-## How it works
+1. **You agree on a short list.** Claude turns your words into requirements and shows which words each one came from.
+2. **It writes or changes the code**, and runs it on simulated pins with the buttons pressed, the sensors warmed and the commands typed.
+3. **You watch the run** on a page beside the chat: the board, the screen, the LEDs and the timing.
+4. **Every timing is measured.** Arithmetic on the run decides what passed, not Claude's opinion of its own code. A wrong one is fixed and run again.
+5. **You take it from there.** You get the file for your board with the steps to load it, or the project set up for your editor.
 
-![Five steps: you ask, you agree the requirements, Claude writes the code, Deployable measures it, you try it on your board](docs/images/how-it-works.png)
+### It shows what a change did to your code
 
-The verdict is arithmetic on a recorded run, not Claude's opinion of its own code:
+Before it edits a project of yours, Claude runs it and keeps that run. After each change you see what is different, and that the rest is not:
 
-![A planted bug: the LED blinks once a second where the request said twice, and the requirement is marked failed](docs/images/caught-bug.png)
+![A table of four signals. D13 was on 503 ms and off 503 ms and is now on 262 ms and off 262 ms. D6, D9 and the printed lines are the same.](docs/images/before-after.png)
 
----
+## What works with what
 
-## Put it on your board
+| | Runs on simulated pins | File for your board |
+|---|---|---|
+| **Arduino sketches** | ✅ With OLED and character displays, NeoPixel and FastLED strips, servos, DHT and ultrasonic sensors | With `arduino-cli`, or press Upload in the Arduino IDE |
+| **Zephyr** | ✅ With displays, LED strips and sensors | ✅ 1,191 boards from 61 chip makers, compiler included |
+| **ESP-IDF, STM32Cube, PlatformIO, MicroPython, Rust and others** | Not yet. Claude writes the code, and you check it on the board | With the tools you have installed |
 
-Name your board the way you would say it: "Pico 2", "ESP32-S3 DevKitC", "Nucleo G431RB". Deployable knows **1,191 boards from 61 chip makers**, fetches the right compiler, and hands you the firmware file with the steps for your board. For a Pico 2 those are:
+Name your board the way you would say it: "Pico 2", "ESP32-S3 DevKitC", "Nucleo G431RB". A board with a USB drive, such as a Pico, gets the file copied onto it. Others are programmed with their own tool, and you are asked first.
 
-1. Unplug it, then plug it back in while holding **BOOTSEL**. A USB drive named `RP2350` appears.
-2. Copy the `.uf2` file onto that drive. The board restarts with your firmware.
-3. Tell Claude what you see. It is recorded as your word, next to the measured results.
+**Not simulated:** Wi-Fi, Bluetooth, USB, CAN, motors under load, and anything electrical. The code for them is still written, and Claude says it was not checked.
 
-Adding a sensor, display or radio? Name the part, and Claude looks up its driver and wiring for your board among 1,188 that Zephyr describes.
+**Not tried by us yet:** a physical board, macOS, and Windows without WSL. macOS has no simulated run. A pass in simulation is not a pass on hardware, so do not rely on it alone for a device that can hurt someone. [How far each part was tested](docs/DETAILS.md#what-is-supported).
+
+## Good to know
+
+- **Cost:** about 350 tokens are added to each session, and about 14,500 more when you make a firmware request, before the code itself.
+- **Safety:** Deployable runs your project's build scripts and program on your computer with your rights, so use it on projects you trust. Programming a board and using its serial port ask you first, every time. More in [SECURITY.md](SECURITY.md).
+- **Privacy:** no telemetry. [What leaves your computer](SECURITY.md#what-leaves-your-machine).
 
 <details>
-<summary><b>Let Claude ask your chip's maker (optional)</b></summary>
+<summary><b>Let Claude ask your chip's maker</b></summary>
 
 These makers run documentation servers that Claude can question. Add the one for your chip. What you ask then goes to that company.
 
@@ -133,11 +116,10 @@ Then `/reload-plugins`, and `/mcp` to sign in where an account is wanted. ST and
 
 </details>
 
----
+<details>
+<summary><b>Share it with a friend or a team</b></summary>
 
-## Share it
-
-**With a friend or tester**, copy and send this:
+**With a friend**, copy and send this:
 
 ```text
 Try Deployable, a Claude Code plugin that writes firmware and measures whether it does what you asked.
@@ -172,30 +154,13 @@ claude plugin marketplace add saipraveend/deployable-plugin
 claude plugin install deployable@deployable --scope project
 ```
 
----
-
-## What to expect
-
-| How far it goes | For what |
-|---|---|
-| ✅ **Measured for you** | LEDs and other outputs, buttons, PWM, analogue inputs, sensor readings, printed lines, typed commands, and the timing between them |
-| 🔨 **Built, for you to check at the board** | Displays, Wi-Fi, Bluetooth, USB, CAN, motors, low power |
-| 📝 **Planned and recorded only** | Arduino, ESP-IDF, PlatformIO, STM32Cube, MicroPython and other frameworks: Claude writes the code, but nothing is simulated |
-| ⚠️ **Not tried by us yet** | A physical board, macOS, Windows. macOS has no simulated run |
-
-A pass in simulation is not a pass on hardware: nothing electrical is modelled. Do not rely on this alone for a device that can hurt someone.
-
-**Tokens:** about 345 are added to each session, and about 12,000 more when you make a firmware request, before the code itself.
-
-**Safety:** Deployable runs your project's build scripts and program on your computer with your rights, so use it on projects you trust. Flashing a board and using its serial port ask you first, every time. More in [SECURITY.md](SECURITY.md).
-
----
+</details>
 
 ## Something wrong?
 
 | You see | Do this |
 |---|---|
-| `/plugin` or `--marketplace` is not understood | Update Claude Code with `claude update`, or use the two shell commands under [Install](#install-in-3-steps). |
+| `/plugin` or `--marketplace` is not understood | Update Claude Code with `claude update`. |
 | `deployable` is not in `/mcp`, or failed | Run `node --version` in the shell you start Claude Code from. It must say 20 or higher. Then restart Claude Code. |
 | It asks for a compiler or another tool | Run the one command Claude shows, then say "carry on". |
 | The first run is slow or was cut short | Ask again: the download carries on where it stopped. |
@@ -205,14 +170,7 @@ A pass in simulation is not a pass on hardware: nothing electrical is modelled. 
 **Update:** `claude plugin marketplace update deployable`, then `claude plugin update deployable@deployable`.
 **Remove:** `claude plugin uninstall deployable@deployable`, and delete `~/.deployable` to free the disk space.
 
----
-
-## More
-
-- [Deployable in detail](docs/DETAILS.md): everything supported and how far it was tested, limits, what is stored where
-- [The chip makers' servers](makers/README.md)
-- [Security and privacy](SECURITY.md)
-- [Working on the plugin](CONTRIBUTING.md)
+**More:** [everything in detail](docs/DETAILS.md) · [the chip makers' servers](makers/README.md) · [security and privacy](SECURITY.md) · [working on the plugin](CONTRIBUTING.md)
 
 ---
 

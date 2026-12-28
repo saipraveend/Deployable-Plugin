@@ -5,7 +5,7 @@ import { readRegular } from "./safefs.js";
 
 /**
  * Which framework a request is written for, read from the person's own words by a fixed word table (no model).
- * Deployable simulates Zephyr applications only. A request in another framework is still planned and held to the
+ * Deployable simulates Zephyr applications and Arduino sketches only. A request in another framework is still planned and held to the
  * person's words; what Deployable cannot do for it (the simulated run) is said once, with what it still does.
  */
 export interface Framework {

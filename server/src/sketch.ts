@@ -390,7 +390,7 @@ ${all.length ? `	deployable_pins {\n\t\tcompatible = "gpio-leds";\n${all.map(nod
   const notes = [
     `This is the sketch itself, compiled for this computer with Deployable's Arduino core, with the pin numbers of ${variant.name}${(board ?? found.board) ? "" : " (no board was named)"}.`,
     ...(eightBit(variant) ? ["On such a board int holds up to 32767 and long up to 2147483647; here both hold more, so a number that overflows there does not show here."] : []),
-    ...libs.libraries.filter((l) => l.fetched).map((l) => `The library ${l.name} was not on this computer; Deployable fetched its maker's own copy.`),
+    ...libs.libraries.filter((l) => l.fetched).map((l) => `The library ${l.name} is its maker's own copy, which Deployable fetched and keeps in ~/.deployable/arduino.`),
   ];
   return { app: path.dirname(await file("prj.conf")), overlay, ...drawn, notes, variant, channels: adcOrder.map((p) => ({ name: adcName(p), ...(pins.find((x) => x.pin === p)?.called ? { called: pins.find((x) => x.pin === p)!.called! } : {}) })) };
 }

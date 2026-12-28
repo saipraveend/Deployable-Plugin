@@ -101,7 +101,7 @@ export function overlayFile(board: string): string {
 const ADDRESSABLE_ONLY = /^(?:esp32s3_devkitc|esp32s3_devkitm|esp32c3_devkitm|esp32c3_devkitc|esp32c6_devkitc|esp32h2_devkitm|esp32s2_devkitc|esp32s2_saola)(?:[/@]|$)/;
 
 /** Said of a board whose LED cannot be driven as a plain pin, where the request may be counting on one. */
-const ADDRESSABLE_NOTE = (board: string) => `The LED on ${board} is an addressable RGB LED (a WS2812 or one like it): it is driven by a timed data signal (Zephyr's led_strip driver), not by setting a pin, so a gpio-leds led0 on its pin does not light it. The simulated run does not model an addressable LED either. Before writing an overlay, ask the person which light they mean: that RGB LED (written with led_strip, and not checked by a simulated run), or a plain LED they will wire to a pin they name.`;
+const ADDRESSABLE_NOTE = (board: string) => `The LED on ${board} is an addressable RGB LED (a WS2812 or one like it): it is driven by a timed data signal (Zephyr's led_strip driver), not by setting a pin, so a gpio-leds led0 on its pin does not light it. Before writing an overlay, ask the person which light they mean: that RGB LED (a strip of one LED, drawn with led_strip_update_rgb on DT_ALIAS(led_strip), which the simulated run shows), or a plain LED they will wire to a pin they name.`;
 
 export function boardAbout(zephyrBase: string | undefined, board: string): string {
   if (!zephyrBase) {

@@ -530,7 +530,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     stages.push({ name: "On your board", state: onHardware ? "done" : fresh || programmed || read ? "now" : "wait", note: recorded ? `${recorded} shown by what the board did` : seen ? `${seen} seen by you` : read ? "its serial output was read" : programmed ? "programmed: say what you see" : fresh ? "put the build on it, then say what you see" : "after the build" });
   } else if (boardName) {
     stages.push(blocked
-      ? { name: "Board build", state: "na", note: `${boardName}: not possible on this computer yet` }
+      ? { name: "Board build", state: "na", note: `${sketch ? boardName.replace(/_/g, " ") : boardName}: not possible on this computer yet` }
       : { name: "Board build", state: !boardBuild ? "wait" : !boardBuild.ok ? "bad" : buildFresh ? "done" : "now", note: !boardBuild ? `${boardName}, after the run` : !boardBuild.ok ? `${boardName}: failed` : !buildFresh ? `${boardName}, out of date` : emulatedBoard ? `${boardName}, an emulated board` : firmware ? `${boardName}, file ready` : `${boardName}, built` });
     // An emulated board is a program on this computer: there is no board to carry a file to.
     if (!emulatedBoard) stages.push({ name: "On your board", state: onHardware ? "done" : buildFresh ? "now" : "wait", note: recorded ? `${recorded} shown by a recording` : seen ? `${seen} seen by you` : firmware ? "copy the file on, then say what you see" : buildFresh ? "program it, then say what you see" : blocked ? "after a build on a computer that can make it" : "after the build" });
@@ -671,7 +671,9 @@ ${read ? await termOf(read, "Serial output read from the board", 14) : ""}
     const ins = shown.filter((x) => x.k === "btn" || x.k === "ain" || x.k === "sen").map((x) => `<div class="lane">${part(x)}<span class="tr" data-n="${esc(x.n)}"></span></div>`).join("");
     const outs = shown.filter((x) => x.k === "led" || x.k === "pwm").map((x) => `<div class="lane"><span class="tr" data-n="${esc(x.n)}"></span>${part(x)}</div>`).join("");
     // The chip is the planned board's, whether or not it has been built for yet.
-    const chip = boardName ?? "your program";
+    const chip = sketch ? (boardName ?? "your sketch").replace(/_/g, " ") : boardName ?? "your program";
+    // Drawn as a ring where the person's words, or the sketch, call it one.
+    const ring = (n: number) => n >= 6 && n <= 60 && /\bring\b/i.test(words);
     const onBoard = run?.level === "hardware";
     const recording = run?.kind === "measure";
     // The run that plays is the last one that finished. Where a later attempt built or ran and decided nothing, the
@@ -684,8 +686,8 @@ ${read ? await termOf(read, "Serial output read from the board", 14) : ""}
     bench = `<section class="band pcbband" aria-label="The bench"><div class="bench${data ? "" : " idle"}">
 <div class="board"><span class="silk">${esc(older && run ? `older run (${run.id}) · the latest attempt (${older.id}) ${olderWhy}` : onBoard ? "recorded on the real board" : recording ? "a recording · not said to be from the board" : "native_sim · pretend pins")}</span>
 <div class="pcb${ins ? "" : " noin"}">${ins ? `<div class="col">${ins}</div>` : ""}<div class="mcu"><div class="chip"><b>${esc(chip)}</b><small>${data ? (older ? "an older run" : onBoard ? "recorded" : recording ? "from a recording" : "simulated") : "waiting for a run"}</small></div></div>${outs ? `<div class="col">${outs}</div>` : `<div class="col"><p class="silk-note">${data ? data.v ? "" : "This run changed no pin." : "The run plays here once the code is written and verified."}</p></div>`}</div>${data ? "" : `<p class="silk-note">The run plays here once the code is written and verified.</p>`}
-${(data?.v ?? []).map((e, i) => `<figure class="${e.h === 1 ? "strip" : "lcd"}"><canvas data-v="${i}" role="img" aria-label="${e.h === 1 ? `The LED strip of ${e.w}` : `The ${e.w} by ${e.h} screen`} as the program drew it"></canvas><figcaption>${e.h === 1 ? `LED strip · ${e.w} LEDs` : `screen · ${e.w}×${e.h}`} · ${plural(e.at.length + (e.skip ?? 0), "picture")}${e.skip ? `, ${e.at.length} played here` : ""}</figcaption></figure>`).join("")}
-${data ? `<div class="term"><div class="termhead"><span>Serial console</span><span>${plural(data.l.length + data.untimed, "line")}${data.untimed ? `, ${data.untimed} without a time` : ""}</span></div><pre id="con" class="con" aria-live="off"></pre></div>` : ""}
+${(data?.v ?? []).map((e, i) => `<figure class="${e.h !== 1 ? "lcd" : ring(e.w) ? "ring" : "strip"}"><canvas data-v="${i}"${e.h === 1 && ring(e.w) ? ` data-ring="1"` : ""} role="img" aria-label="${e.h === 1 ? `The LED ${ring(e.w) ? "ring" : "strip"} of ${e.w}` : `The ${e.w} by ${e.h} screen`} as the program drew it"></canvas><figcaption>${e.h === 1 ? `LED ${ring(e.w) ? "ring" : "strip"} · ${e.w} LEDs` : `screen · ${e.w}×${e.h}`} · ${plural(e.at.length + (e.skip ?? 0), "picture")}${e.skip ? `, ${e.at.length} played here` : ""}</figcaption></figure>`).join("")}
+${data && (data.l.length || data.untimed || data.y?.length || !data.v) ? `<div class="term"><div class="termhead"><span>Serial console</span><span>${plural(data.l.length + data.untimed, "line")}${data.untimed ? `, ${data.untimed} without a time` : ""}</span></div><pre id="con" class="con" aria-live="off"></pre></div>` : ""}
 </div>
 ${data ? `<div class="scope"><div class="controls"><button type="button" id="play" aria-label="Pause">❚❚</button><input type="range" id="seek" min="0" max="1000" value="0" aria-label="Moment in the run"><span id="clock"></span></div><svg id="tl" role="img" aria-label="Timeline of the pins and printed lines"></svg><p class="note">${runNote}</p>${results}</div>` : ""}
 </div></section>`;
@@ -773,8 +775,8 @@ p{margin:0}
 .ain i{width:36px;height:36px;border-radius:50%;background:#1d2326;border:3px solid #48525a}
 .ain i::after{content:"";position:absolute;left:50%;top:3px;width:3px;height:12px;margin-left:-1.5px;border-radius:2px;background:var(--silk);transform-origin:50% 12px;transform:rotate(calc(-135deg + var(--on,0)*270deg))}
 .ba{margin:0 0 28px}.ba table{width:100%;border-collapse:collapse;font-size:15px}.ba th,.ba td{text-align:left;vertical-align:top;padding:9px 12px 9px 0;border-top:1px solid var(--line)}.ba thead th{font-size:13px;color:var(--mute);border:0}.ba tbody th{font:600 13px/1.6 var(--mono);white-space:nowrap}.ba .diff td:last-child{color:var(--acc);font-weight:600}.ba .kept td{color:var(--mute)}
-.lcd,.strip{margin:0;display:grid;justify-items:center;gap:6px}.lcd canvas{max-width:100%;border:10px solid #0b0d0e;border-radius:10px;background:#000;box-shadow:0 6px 16px #0008;image-rendering:pixelated}.strip canvas{width:100%;border-radius:8px;background:#0b0d0e}
-.lcd figcaption,.strip figcaption{font:12px var(--mono);opacity:.8}
+.lcd,.strip,.ring{margin:0;display:grid;justify-items:center;gap:6px}.lcd canvas{max-width:100%;border:10px solid #0b0d0e;border-radius:10px;background:#000;box-shadow:0 6px 16px #0008;image-rendering:pixelated}.strip canvas{width:100%;border-radius:8px;background:#0b0d0e}
+.ring canvas{width:200px;height:200px;border-radius:50%;background:radial-gradient(circle closest-side,#0f5a3f 0 61%,#0b0d0e 62%)}.lcd figcaption,.strip figcaption,.ring figcaption{font:12px var(--mono);opacity:.8}
 .term{background:#07100c;border-radius:8px;box-shadow:inset 0 0 0 1px #ffffff14;overflow:hidden}
 .termhead{display:flex;justify-content:space-between;gap:10px;padding:6px 10px;font:12px var(--mono);color:#93b8a6;background:#0c1a14}
 .con{margin:0;padding:8px 10px;min-height:7em;font:13px/1.6 var(--mono);color:#b9f6d2;white-space:pre;overflow-x:auto}
@@ -894,7 +896,7 @@ const lv=(x,t)=>{if(x.b)return N(x.b[Math.min(x.b.length-1,Math.floor(t/x.w))]/1
 const parts=$$('.part[data-n]').map(el=>({el,x:S.find(s=>s.n===el.dataset.n),tr:$$('.tr').filter(t=>t.dataset.n===el.dataset.n),v:$('.v',el)}));
 const con=$('#con'),clock=$('#clock'),seek=$('#seek'),btn=$('#play'),svg=$('#tl');let t=0,playing=!matchMedia('(prefers-reduced-motion: reduce)').matches,prev=null,ph=null,X=()=>0;
 const fmt=ms=>ms>=1000?(+(ms/1000).toFixed(ms%1000?2:0))+' s':Math.round(ms)+' ms';
-function draw(){const W=Math.max(280,svg.clientWidth||600),L=66,R=10,rh=34,rows=S.length+D.v.length+(D.l.length?1:0)+(D.y.length?1:0),H=rows*rh+30;X=ms=>L+(W-L-R)*Math.min(Math.max(N(ms),0),T)/T;
+function draw(){const W=Math.max(280,svg.clientWidth||600),L=LM,R=10,rh=34,rows=S.length+D.v.length+(D.l.length?1:0)+(D.y.length?1:0),H=rows*rh+30;X=ms=>L+(W-L-R)*Math.min(Math.max(N(ms),0),T)/T;
 let g='';const ticks=axisTicks(T,W);
 ticks.forEach((ms,i)=>{g+='<line x1="'+X(ms)+'" x2="'+X(ms)+'" y1="0" y2="'+(H-22)+'" stroke="#1d3328"/><text x="'+X(ms)+'" y="'+(H-6)+'" text-anchor="'+(i===0?'start':i===ticks.length-1?'end':'middle')+'">'+fmt(ms)+'</text>'});
 S.forEach((x,i)=>{const y0=i*rh+4,hi=y0+5,lo=y0+rh-9,col=E(x.c||'#c9d6cf');let d='';
@@ -910,14 +912,15 @@ if(D.y.length){const y=(S.length+D.v.length)*rh+8;g+='<text class="nm" x="0" y="
 if(D.l.length){const y=(S.length+D.v.length+(D.y.length?1:0))*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">printed</text>';for(const l of D.l)g+='<rect x="'+X(l[0])+'" y="'+y+'" width="3" height="18" rx="1" fill="#63e6be"><title>'+E(fmt(N(l[0]))+'  '+l[1])+'</title></rect>'}
 g+='<line id="ph" y1="0" y2="'+(H-22)+'" stroke="#fff" stroke-width="1.5" opacity=".85"/>';svg.setAttribute('viewBox','0 0 '+W+' '+H);svg.setAttribute('height',H);svg.innerHTML=g;ph=$('#ph',svg);show()}
 // A screen: each picture is kept as what differs from the one before, and put together as the run plays; going back starts from the first.
+const LM=Math.max(66,...[...D.x,...D.v].map(x=>7.3*Math.min(15,String(x.n).length)+8));
 const scr=$$('canvas[data-v]').map(c=>{const v=D.v[+c.dataset.v];if(!v||!v.at)return null;const n=v.w*v.h,b=v.p===undefined?2:1,pal=[];for(let i=0;v.p&&i<v.p.length;i+=6)pal.push(parseInt(v.p.slice(i,i+6),16));
-const flat=v.h===1,z=flat?Math.max(8,Math.min(36,Math.floor(720/v.w))):1;c.width=v.w*z;c.height=v.h*z;if(!flat)c.style.width=v.w*Math.max(1,Math.min(3,Math.floor(384/v.w)))+'px';
-const o={c,v,n,b,pal,flat,z,raw:null,cur:new Uint8Array(n*b),i:-1,done:0,g:c.getContext('2d')};
+const flat=v.h===1,z=flat?Math.max(8,Math.min(36,Math.floor(720/v.w))):1;c.width=v.w*z;c.height=v.h*z;const ring=c.dataset.ring;if(ring)c.width=c.height=300;if(!flat)c.style.width=v.w*Math.max(1,Math.min(3,Math.floor(384/v.w)))+'px';
+const o={c,v,n,b,pal,flat,z,ring,raw:null,cur:new Uint8Array(n*b),i:-1,done:0,g:c.getContext('2d')};
 if(typeof DecompressionStream==='function')new Response(new Blob([Uint8Array.from(atob(v.d),x=>x.charCodeAt(0))]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer().then(a=>{if(a.byteLength>=v.at.length*n*b){o.raw=new Uint8Array(a);paint(o)}}).catch(()=>{});return o}).filter(Boolean);
 function paint(o){if(!o.raw)return;let lo=0,hi=o.v.at.length;while(lo<hi){const m=(lo+hi)>>1;if(o.v.at[m]<=t)lo=m+1;else hi=m}const want=lo-1,L=o.n*o.b;if(want===o.i&&o.done)return;if(want<o.i){o.cur.fill(0);o.i=-1}
 while(o.i<want){o.i++;for(let k=0,q=o.i*L;k<L;k++)o.cur[k]^=o.raw[q+k]}
 o.done=1;const rgb=k=>{if(o.i<0)return 0;if(o.b===1)return o.pal[o.cur[k]]||0;const w=o.cur[2*k]|o.cur[2*k+1]<<8,r=w>>11,g=w>>5&63,b=w&31;return(r<<3|r>>2)<<16|(g<<2|g>>4)<<8|(b<<3|b>>2)};
-if(o.flat){o.g.clearRect(0,0,o.c.width,o.c.height);for(let k=0;k<o.n;k++){o.g.fillStyle='#'+rgb(k).toString(16).padStart(6,'0');o.g.beginPath();o.g.arc((k+.5)*o.z,o.z/2,o.z*.38,0,7);o.g.fill();o.g.strokeStyle='#fff3';o.g.stroke()}return}
+if(o.flat){o.g.clearRect(0,0,o.c.width,o.c.height);for(let k=0;k<o.n;k++){o.g.fillStyle='#'+rgb(k).toString(16).padStart(6,'0');o.g.beginPath();if(o.ring){const a=6.2832*k/o.n-1.5708;o.g.arc(150+118*Math.cos(a),150+118*Math.sin(a),Math.min(20,300/o.n),0,7)}else o.g.arc((k+.5)*o.z,o.z/2,o.z*.38,0,7);o.g.fill();o.g.strokeStyle='#fff3';o.g.stroke()}return}
 const im=o.g.createImageData(o.v.w,o.v.h);for(let k=0;k<o.n;k++){const c=rgb(k);im.data[4*k]=c>>16;im.data[4*k+1]=c>>8&255;im.data[4*k+2]=c&255;im.data[4*k+3]=255}o.g.putImageData(im,0,0)}
 function show(){scr.forEach(paint);for(const p of parts){if(!p.x)continue;const r=lv(p.x,t),k=p.x.k,on=N(k==='pwm'?r/100:k==='ain'?r/3300:k==='sen'?(N(p.x.hi)>N(p.x.lo)?(r-N(p.x.lo))/(N(p.x.hi)-N(p.x.lo)):.5):r);p.el.style.setProperty('--on',on.toFixed(3));for(const w of p.tr)w.style.setProperty('--on',on.toFixed(3));p.el.classList.toggle('on',on>.5);
 p.v.textContent=k==='btn'?(on?'pressed':'released'):k==='ain'?Math.round(r)+' mV':k==='sen'?(Math.round(r*10)/10)+(p.x.u?' '+p.x.u:''):k==='pwm'||p.x.b?Math.round(on*100)+' %':on?'on':'off'}
@@ -928,7 +931,7 @@ function tick(now){if(playing){if(prev!==null)t=N((t+(now-prev)*speed)%T);prev=n
 function hold(f){t=Math.max(0,Math.min(.9999,N(f)))*T;setPlay(false);show()}
 function setPlay(p){playing=p;btn.textContent=p?'❚❚':'▶';btn.setAttribute('aria-label',p?'Pause':'Play')}
 seek.addEventListener('input',()=>hold(seek.value/1000));btn.addEventListener('click',()=>setPlay(!playing));
-const at=e=>{const b=svg.getBoundingClientRect(),W=b.width,L=66*W/(svg.viewBox.baseVal.width||W);hold((e.clientX-b.left-L)/(W-L-10*W/(svg.viewBox.baseVal.width||W)))};
+const at=e=>{const b=svg.getBoundingClientRect(),W=b.width,L=LM*W/(svg.viewBox.baseVal.width||W);hold((e.clientX-b.left-L)/(W-L-10*W/(svg.viewBox.baseVal.width||W)))};
 svg.addEventListener('pointerdown',e=>{svg.setPointerCapture(e.pointerId);at(e)});svg.addEventListener('pointermove',e=>{if(svg.hasPointerCapture(e.pointerId))at(e)});
 const ro=new ResizeObserver(draw);ro.observe(svg);setPlay(playing);draw();requestAnimationFrame(tick)}
 }`;

@@ -8,7 +8,7 @@ import { z } from "zod";
 import { BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, findZephyr, prepareZephyr, renodeOnPath, toolchainEnv, toolchainProblem, which, zephyrBoard, zephyrBoardNames, zephyrRoot, zephyrVersion } from "./build.js";
 import { Devices, type DeviceFacts } from "./device.js";
 import { findExamples, recordExamples, scoreExamples } from "./examples.js";
-import { STEP_NAME, addRequirement, canvasState, clearChecked, fingerprint, linkEvidence, readChecked, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeCanvasFile, removeRequirement, replaceRequirements, sameRequest, writeCanvasText, writeChecked, writeReport, writeRequest, type Link } from "./canvas.js";
+import { STEP_NAME, stepName, addRequirement, canvasState, clearChecked, fingerprint, linkEvidence, readChecked, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeCanvasFile, removeRequirement, replaceRequirements, sameRequest, writeCanvasText, writeChecked, writeReport, writeRequest, type Link } from "./canvas.js";
 import { asked, carries, checkRequirements, figureNotes, FIGURE_LANGUAGES, figureOfValue, parseStated, readSource, sourceRefs, withQuotes } from "./rules.js";
 import { RECORD_LIMIT_BYTES, checkSignals, lineText, missingSignals, pinsOfDts, pinsText, runPinNames, runSignals, signalLines, timelineText, type CheckResult, type BoardPins, type RunAsk, type SignalCheck, type SignalRun, type Stimulus } from "./signals.js";
 import { contactSheet } from "./screen.js";
@@ -45,7 +45,7 @@ import { NOT_SUPPORTED, PRETEND_SENSOR_NAMES, boardToName, contextAsks, hostLimi
 import { qemuMachines } from "./simulate.js";
 import { WorkspaceStore } from "./workspace.js";
 
-export const BRIDGE_VERSION = "0.6.1";
+export const BRIDGE_VERSION = "0.7.0";
 /**
  * The protocol this bench speaks. A studio states the number it needs and
  * does not start a run on a bench below it. Raise both together whenever the conductor comes to rely on
@@ -756,8 +756,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
   };
 
   /** What a person reads about one result: who decided it, and how. */
-  const linkWords = (id: string, evidence: { id: string; kind: keyof typeof STEP_NAME }, link: Link) =>
-    `${id} ← ${evidence.id} (${STEP_NAME[evidence.kind]}): ${link.verdict}, ${link.by === "check" ? "decided by an automatic check" : link.by === "user" ? "as the person said" : "your judgement (not a rule)"}${link.note ? `. ${link.note}` : ""}`;
+  const linkWords = (id: string, evidence: Parameters<typeof stepName>[0] & { id: string }, link: Link) =>
+    `${id} ← ${evidence.id} (${stepName(evidence)}): ${link.verdict}, ${link.by === "check" ? "decided by an automatic check" : link.by === "user" ? "as the person said" : "your judgement (not a rule)"}${link.note ? `. ${link.note}` : ""}`;
 
   /* ───── workspace ───── */
 
@@ -1487,7 +1487,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const apart = (await readRequirements(dir)).find((q) => q.id === requirement && q.method === "unsupported");
         if (apart) return text(noResultFor(apart.id, apart.title, apart.why));
         const r = await linkEvidence(dir, { requirement, evidence, verdict, note, actor: "agent", byCheck: !opts.connector && Boolean(computed && verdict) });
-        return text(linkWords(r.requirement.id, r.evidence, r.link));
+        return text(`${linkWords(r.requirement.id, r.evidence, r.link)}${opts.connector ? `\n\n${await resultPage(resolve(project), false)}` : ""}`);
       }),
   );
 
@@ -1659,7 +1659,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // and does not leave the stage waiting for a build that will not come.
         const t = await readTarget(dir);
         const blocked = t.board && (!t.framework || t.framework === "zephyr") && findZephyr() ? toolchainProblem(t.board)
-          : t.board && t.framework === "arduino" && !existsSync(path.join(dir, "platformio.ini")) && !which("arduino-cli") ? "It needs arduino-cli, which is not on this computer; the Arduino IDE builds the same sketch." : undefined;
+          : t.board && t.framework === "arduino" && !existsSync(path.join(dir, "platformio.ini")) && !which("arduino-cli") ? `To put it on your ${t.board.replace(/_/g, " ")}, open the sketch in the Arduino IDE and press Upload (arduino-cli is not on this computer).` : undefined;
         const r = await writeResultPage(dir, path.basename(dir), !opts.connector || (await isChecked(dir)), blocked ? { boardBuildBlocked: blocked } : {});
         const head = `${r.summary}\nWORKBENCH PAGE: ${r.path}`;
         if (!opts.connector) return `${head}\nIt is a complete page: publish it as it is where you can publish pages, or give the person its path.`;
@@ -1806,7 +1806,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
   if (opts.connector) server.registerTool(
     "plan",
     {
-      description: "The first step for a firmware request, in one call: choose the project folder, record the person's request in their own words, set the requirement list, and check the list against the request by rule. Call it again with a corrected list until it reports no findings; each call replaces the list. Ask the person about any open behaviour before calling it, and pass their answers. Deployable simulates Zephyr applications; a request in another framework (Arduino, ESP-IDF, PlatformIO, STM32Cube, FreeRTOS, Rust, MicroPython, bare metal…) is planned the same way, and the reply says what Deployable still does for it and what it does not.",
+      description: "The first step for a firmware request, in one call: choose the project folder, record the person's request in their own words, set the requirement list, and check the list against the request by rule. Call it again with a corrected list until it reports no findings; each call replaces the list. Ask the person about any open behaviour before calling it, and pass their answers. Deployable simulates Zephyr applications and Arduino sketches; a request in another framework (ESP-IDF, PlatformIO, STM32Cube, FreeRTOS, Rust, MicroPython, bare metal…) is planned the same way, and the reply says what Deployable still does for it and what it does not.",
       inputSchema: {
         folder: z.string().min(1).max(200).optional().describe("Project folder inside the starting directory, e.g. firmware/blinky. Created if needed. Omit to stay in the open project"),
         request: z.string().describe("The person's request, copied exactly"),
@@ -1897,7 +1897,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const settingUp = setup.length ? `\n\nSETTING UP, once: ${setup.length > 1 ? `${setup.slice(0, -1).join(", ")} and ${setup.at(-1)}` : setup[0]} ${setup.length > 1 ? "are" : "is"} not on this computer yet and ${setup.length > 1 ? "are" : "is"} being downloaded now, in the background, into ${path.dirname(zephyrRoot())}. Tell the person so in a few words and go on: verify waits for it.` : "";
         const compilerLine = target.board && !other && !setup.length && findZephyr() ? toolchainProblem(target.board) : undefined;
         if (compilerLine) about += `\n\nCOMPILER: ${compilerLine}`;
-        const shown = c.ok ? `\n\nNEXT:\n1. Show the workbench page to the person now (below): it lists these requirements with the words each comes from.\n2. Ask them whether this is what they want, and wait for their answer. If they change anything, call plan again.\n3. ${!runs && other ? `Once they agree, write the code ${written(other)} and carry on as the NOT SUPPORTED block above says (verify does not run ${codeOf(other)}).` : "Once they agree, write the code and call verify."}\n\n${await resultPage(resolve(undefined), undefined)}${other && runs ? SKETCH_HINT : other ? "" : `\n\nFor the code (Zephyr): CMakeLists.txt, prj.conf, src/main.c in this folder. Pins by the board's names only: DT_ALIAS(led0) to led3, DT_ALIAS(sw0), sw1; analogue inputs ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0) and 1 (ain0, ain1, 0 to 3300 mV); PWM outputs PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0)) to pwm_led3. A sensor: Zephyr's sensor API on DEVICE_DT_GET(DT_ALIAS(ambient_temp0)) (also ${PRETEND_SENSOR_NAMES.replace("ambient_temp0, ", "")}), polled with sensor_sample_fetch and sensor_channel_get; the run gives its readings as inputs (name, value, atMs, rampMs). Typed commands: read the console, DEVICE_DT_GET(DT_CHOSEN(zephyr_console)), by uart_poll_in or the interrupt-driven calls, taking CR or LF as the end of a line; the run types lines as inputs (name "console", text, atMs). Print with printk. Keep time with absolute deadlines (K_TIMEOUT_ABS_MS) or a periodic timer. Then call verify with one or more checks for every requirement.${about}`}` : "";
+        const shown = c.ok ? `\n\nNEXT:\n1. Show the workbench page to the person now (below): it lists these requirements with the words each comes from.\n2. Ask them whether this is what they want, and wait for their answer. If they change anything, call plan again.\n3. ${!runs && other ? `Once they agree, write the code ${written(other)} and carry on as the NOT SUPPORTED block above says (verify does not run ${codeOf(other)}).` : "Once they agree, write the code and call verify."}\n\n${await resultPage(resolve(undefined), undefined)}${other && runs ? SKETCH_HINT : other ? "" : `\n\nFor the code (Zephyr): CMakeLists.txt, prj.conf, src/main.c in this folder. Pins by the board's names only: DT_ALIAS(led0) to led3, DT_ALIAS(sw0), sw1; analogue inputs ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0) and 1 (ain0, ain1, 0 to 3300 mV); PWM outputs PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0)) to pwm_led3. A sensor: Zephyr's sensor API on DEVICE_DT_GET(DT_ALIAS(ambient_temp0)) (also ${PRETEND_SENSOR_NAMES.replace("ambient_temp0, ", "")}), polled with sensor_sample_fetch and sensor_channel_get; the run gives its readings as inputs (name, value, atMs, rampMs). A screen: the display API on DEVICE_DT_GET(DT_CHOSEN(zephyr_display)), by the character framebuffer (CONFIG_DISPLAY=y, CONFIG_CHARACTER_FRAMEBUFFER=y) or LVGL (CONFIG_LVGL=y), after display_blanking_off. An addressable LED strip: led_strip_update_rgb on DEVICE_DT_GET(DT_ALIAS(led_strip)) (CONFIG_LED_STRIP=y). verify returns a picture of both. Typed commands: read the console, DEVICE_DT_GET(DT_CHOSEN(zephyr_console)), by uart_poll_in or the interrupt-driven calls, taking CR or LF as the end of a line; the run types lines as inputs (name "console", text, atMs). Print with printk. Keep time with absolute deadlines (K_TIMEOUT_ABS_MS) or a periodic timer. Then call verify with one or more checks for every requirement.${about}`}` : "";
         const boardLine = other
           ? `\nFramework: ${other.name}.${target.board ? ` Board: ${board ? plainLine(board, 60) : target.board}${target.part ? ` (${target.part})` : ""}.` : " No board named."}${runs ? " verify runs the sketch on pretend pins, with this board's pin numbers, and builds it for the board where its Arduino tools are installed." : ""}`
           : lacksBoard ? `\nBoard: ${boardName} is not the name of one board Zephyr has (above): verify runs the code with pretend pins only and builds no image for it.`
