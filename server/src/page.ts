@@ -102,9 +102,9 @@ function isSavedSignals(x: unknown): x is SavedSignals {
  * The last run as the page plays it. Undefined when there is none, when the file is not a regular file inside the
  * project's own .deployable (a link is never read through), or when it is not in the shape writeSignals writes.
  */
-export async function readSignals(dir: string): Promise<SavedSignals | undefined> {
+export async function readSignals(dir: string, file = "signals.json"): Promise<SavedSignals | undefined> {
   try {
-    const at = await canvasPathForRead(dir, "signals.json");
+    const at = await canvasPathForRead(dir, file);
     const text = at ? await readRegular(at, MAX_SIGNALS_BYTES) : undefined;
     if (text === undefined) return undefined;
     const value: unknown = JSON.parse(text);
@@ -170,6 +170,19 @@ export function slimRun(run: SignalRun): SignalRun {
  * along it, so a length of 0, or one that is not a number, would never finish drawing.
  */
 const runSeconds = (seconds: unknown): number => (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, 1e9) : 0.001);
+
+/** The comparison verify left (see existing.ts), held to its shape and to runs of this computer; anything else draws nothing. */
+interface Compared { before: string; seconds: number; inputs: number; rows: { signal: string; same: boolean; before: string; after: string }[] }
+async function readCompared(dir: string, known: (id: string) => boolean): Promise<Compared | undefined> {
+  try {
+    const at = await canvasPathForRead(dir, "compare.json");
+    const x = JSON.parse((at ? await readRegular(at, 1024 * 1024) : undefined) ?? "null") as { before?: unknown; seconds?: unknown; inputs?: unknown; differences?: unknown } | null;
+    if (!x || typeof x.before !== "string" || !/^E\d{1,9}$/.test(x.before) || !known(x.before) || typeof x.seconds !== "number" || !(x.seconds > 0) || !Array.isArray(x.differences) || x.differences.length > 60) return undefined;
+    const rows = x.differences as Compared["rows"];
+    if (!rows.every((r) => r && typeof r.same === "boolean" && [r.signal, r.before, r.after].every((t) => typeof t === "string" && t.length <= 600))) return undefined;
+    return { before: x.before, seconds: x.seconds, inputs: Number(x.inputs) || 0, rows: rows.map((r) => ({ signal: r.signal, same: r.same, before: r.before, after: r.after })) };
+  } catch { return undefined; }
+}
 
 // ── The run, as the page plays it ───────────────────────────────────────────────────────────────────────────────
 
@@ -521,7 +534,12 @@ export async function writeResultPage(dir: string, projectName: string, checked:
 
   const ran = Boolean(saved) || Boolean(emuRun) || reqs.some((r) => r.links.length);
   const asked = (n: number) => plural(n, notChecked.length ? "checkable requirement" : "requirement");
-  const headline = !request ? "Waiting for a request"
+  // Code the person already had: what each signal did in it and does now, for the same inputs.
+  const compared = await readCompared(dir, (id) => ledger.has(id));
+  const started = Boolean(!request && saved && (await canvasPathForRead(dir, "baseline.json").catch(() => undefined)));
+  const changed = compared ? compared.rows.filter((r) => !r.same) : [];
+  const beforeAfter = compared ? `<section class="ba"><h2>Before and after</h2><p class="quiet">Your code as it was (${esc(compared.before)}) and as it is now, given ${compared.inputs ? "the same inputs" : "no inputs"} for ${esc(String(compared.seconds))} s. ${changed.length ? `${plural(changed.length, "signal")} changed, ${compared.rows.length - changed.length} stayed the same.` : "Nothing it does has changed."}</p>${compared.rows.length ? `<table><thead><tr><th scope="col">Signal</th><th scope="col">As it was</th><th scope="col">Now</th></tr></thead><tbody>${[...changed, ...compared.rows.filter((r) => r.same)].map((r) => `<tr class="${r.same ? "kept" : "diff"}"><th scope="row">${show(r.signal)}</th><td>${show(r.before)}</td><td>${r.same ? "the same" : show(r.after)}</td></tr>`).join("")}</tbody></table>` : ""}</section>` : "";
+  const headline = started ? "Your code, as it runs now" : !request ? "Waiting for a request"
     : !total ? "Request recorded"
     : !ran ? (checked ? `${asked(total)} ready for your approval` : `${asked(total)} not yet checked against your request`)
     : failed ? `${failed} of ${asked(total)} failing`
@@ -538,7 +556,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     : off ? `Shown ${off}, not on real hardware.`
     : "Nothing has been shown on real hardware yet.";
   const extra = [stale ? `${stale} out of date: the code changed after ${stale === 1 ? "it was" : "they were"} shown.` : "", open + inconclusive && ran ? `${open + inconclusive} not shown yet.` : "", notChecked.length ? `${notChecked.length} not checked by Deployable.` : ""].filter(Boolean).join(" ");
-  const next = !request ? "" : !total || !checked ? "Claude is drawing up the requirements from your request."
+  const next = started ? "This is what the code does before anything is changed. Tell Claude what you want different: every change is compared with this run." : !request ? "" : !total || !checked ? "Claude is drawing up the requirements from your request."
     // An attempt that stopped is said first: there is code, whatever its main file is called.
     : stopped && !passed && !failed ? (stopped.fingerprint === state.fingerprint ? "Claude is fixing what stopped the run. This page updates after the next one." : "The code changed after the last attempt, so it needs running again.")
     : !mainFile && !ran ? "Read the requirements below and tell Claude whether they say what you want. The code comes next."
@@ -743,6 +761,7 @@ p{margin:0}
 .btn.on i::after{transform:translateY(2px);box-shadow:none;background:#ffcf6b}
 .ain i{width:36px;height:36px;border-radius:50%;background:#1d2326;border:3px solid #48525a}
 .ain i::after{content:"";position:absolute;left:50%;top:3px;width:3px;height:12px;margin-left:-1.5px;border-radius:2px;background:var(--silk);transform-origin:50% 12px;transform:rotate(calc(-135deg + var(--on,0)*270deg))}
+.ba{margin:0 0 28px}.ba table{width:100%;border-collapse:collapse;font-size:15px}.ba th,.ba td{text-align:left;vertical-align:top;padding:9px 12px 9px 0;border-top:1px solid var(--line)}.ba thead th{font-size:13px;color:var(--mute);border:0}.ba tbody th{font:600 13px/1.6 var(--mono);white-space:nowrap}.ba .diff td:last-child{color:var(--acc);font-weight:600}.ba .kept td{color:var(--mute)}
 .lcd,.strip{margin:0;display:grid;justify-items:center;gap:6px}.lcd canvas{max-width:100%;border:10px solid #0b0d0e;border-radius:10px;background:#000;box-shadow:0 6px 16px #0008;image-rendering:pixelated}.strip canvas{width:100%;border-radius:8px;background:#0b0d0e}
 .lcd figcaption,.strip figcaption{font:12px var(--mono);opacity:.8}
 .term{background:#07100c;border-radius:8px;box-shadow:inset 0 0 0 1px #ffffff14;overflow:hidden}
@@ -808,6 +827,7 @@ ${next ? `<p class="next"><b>Next</b> · ${show(next)}</p>` : ""}
 </header>
 ${bench}
 <main class="wrap">
+${beforeAfter}
 <div class="tabs" role="tablist">${tab("reqs", "Requirements", total + notChecked.length, true)}${tab("code", "Code", files.length, false)}${tab("log", "Log", state.evidence.length, false)}</div>
 <section class="view" id="v-reqs" role="tabpanel" aria-labelledby="t-reqs">${reqView}</section>
 <section class="view" id="v-code" role="tabpanel" aria-labelledby="t-code" hidden>${codeView}</section>

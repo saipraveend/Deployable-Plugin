@@ -919,7 +919,7 @@ const fmt = (n: number) => (Math.round(n * 10) / 10).toString();
 /** The step of a simulated run's clock: the finest difference between two of its times. */
 const RESOLUTION_MS = 0.1;
 
-export type Measure = "changes" | "toggle_ms" | "period_ms" | "high_ms" | "low_ms" | "duty_percent" | "first_high_ms" | "first_low_ms" | "count" | "interval_ms" | "first_ms" | "delay_ms" | "pattern_ms" | "level" | "pwm_period_us" | "pulse_us" | "pulse_ms" | "duty_min_percent" | "duty_max_percent" | "duty_sweep_ms" | "duty_at_percent";
+export type Measure = "changes" | "toggle_ms" | "period_ms" | "high_ms" | "low_ms" | "duty_percent" | "first_high_ms" | "first_low_ms" | "count" | "interval_ms" | "first_ms" | "delay_ms" | "pattern_ms" | "level" | "pwm_period_us" | "pulse_us" | "pulse_ms" | "duty_min_percent" | "duty_max_percent" | "duty_sweep_ms" | "duty_at_percent" | "as_before";
 
 export interface SignalCheck {
   requirement?: string;
