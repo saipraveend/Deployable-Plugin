@@ -189,7 +189,7 @@ export const WINDOWS_DRIVERS: Record<number, { file: string; inf: string; cat: s
 export function driverScript(product: number): string | undefined {
   const d = WINDOWS_DRIVERS[product];
   if (!d) return undefined;
-  const get = (ext: "inf" | "cat") => [`curl.exe -fsSL -o "%D%\\${d.file}.${ext}" ${ARDUINO_DRIVERS}/${d.file}.${ext} || goto offline`, `certutil -hashfile "%D%\\${d.file}.${ext}" SHA256 | findstr /i ${d[ext]} >nul || goto changed`];
+  const get = (ext: "inf" | "cat") => [`curl.exe -fsSL --retry 6 --retry-delay 2 -o "%D%\\${d.file}.${ext}" ${ARDUINO_DRIVERS}/${d.file}.${ext} || goto offline`, `certutil -hashfile "%D%\\${d.file}.${ext}" SHA256 | findstr /i ${d[ext]} >nul || goto changed`];
   return ["@echo off", "rem Installs Arduino's own signed driver for this board's loading mode, from Arduino's files on GitHub. Written by Deployable.", "title Driver for your board",
     "net session >nul 2>&1", "if errorlevel 1 (", `  powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"`, "  exit /b", ")",
     `set "D=%TEMP%\\deployable-driver-%RANDOM%%RANDOM%"`, `mkdir "%D%" || goto failed`, "echo Fetching Arduino's driver...", ...get("inf"), ...get("cat"),

@@ -10,7 +10,7 @@ $base = 'https://raw.githubusercontent.com/arduino/ArduinoCore-mbed/4.4.1/driver
 $failed = 0
 foreach ($cmd in Get-ChildItem "$out/*.cmd") {
   $name = $cmd.BaseName
-  Invoke-WebRequest "$base/$name.cat" -OutFile "$out/$name.cat"
+  Invoke-WebRequest "$base/$name.cat" -OutFile "$out/$name.cat" -MaximumRetryCount 6 -RetryIntervalSec 3
   $sig = Get-AuthenticodeSignature "$out/$name.cat"
   Write-Host "$name.cat: $($sig.Status), signed by $($sig.SignerCertificate.Subject)"
   if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Arduino SA') { $failed++; continue }
