@@ -1,4 +1,4 @@
-// One page that puts the firmware on the person's board, whichever board it is. The firmware is in the page. Chrome and
+// The part of the page that puts the firmware on the person's board, whichever board it is. The firmware is in the page. Chrome and
 // Edge can load two kinds of board themselves: over USB DFU (WebUSB; STM32 and Arduino's STM32 boards) and over a serial
 // port (Web Serial; every ESP32). For a board that shows up as a USB drive the page saves the file to copy onto it, and
 // for one that needs a tool of its own it says which.
@@ -177,43 +177,38 @@ async function loadBoard(dev, image, start, say, log = () => {}, waiting = () =>
 }
 `;
 
-/** Arduino's own drivers for its boards' loading mode: files of the release of their core named here, by their SHA-256. All they do is let Windows' own WinUSB driver take the board. */
-const ARDUINO_DRIVERS = "https://raw.githubusercontent.com/arduino/ArduinoCore-mbed/4.4.1/drivers";
-export const WINDOWS_DRIVERS: Record<number, { file: string; inf: string; cat: string; pack: string }> = {
-  0x0366: { file: "giga", inf: "eb218f0a2902b802efef88c597613db631de0e0549e6c1376dec746c5cbff69e", cat: "980052e34d097ee80a1b1bdecfaafc4f50e265929b39990b32985bfc19ca605b", pack: "Arduino Mbed OS Giga Boards" },
-  0x035b: { file: "portentah7", inf: "7dc5b3e2a4f003eea1c09a32fe11fca4c96d522f5acbb197568841358450b79f", cat: "38783ddc720a3db28ff8afb18a43614f74b65778702ac097be891f3e036b0c78", pack: "Arduino Mbed OS Portenta Boards" },
-  0x035f: { file: "niclavision", inf: "76f78c292e4af3f5c82ddc0c5f97ddaebd9413f5e2e5948daf1a654986e4c50f", cat: "c958ed855b96fb5b532bd7ffd4a1301f1280a54a2d4f8975eca55be259244972", pack: "Arduino Mbed OS Nicla Boards" },
-};
+/** Arduino's packages that bring a driver for a board's loading mode, by USB product. */
+const ARDUINO_PACKS: Record<number, string> = { 0x0366: "Arduino Mbed OS Giga Boards", 0x035b: "Arduino Mbed OS Portenta Boards", 0x035f: "Arduino Mbed OS Nicla Boards" };
 
-/** The small Windows script that installs one of them: it fetches Arduino's two files, checks that they are those files, and hands them to Windows. */
-export function driverScript(product: number): string | undefined {
-  const d = WINDOWS_DRIVERS[product];
-  if (!d) return undefined;
-  const get = (ext: "inf" | "cat") => [`curl.exe -fsSL --retry 6 --retry-delay 2 -o "%D%\\${d.file}.${ext}" ${ARDUINO_DRIVERS}/${d.file}.${ext} || goto offline`, `certutil -hashfile "%D%\\${d.file}.${ext}" SHA256 | findstr /i ${d[ext]} >nul || goto changed`];
-  return ["@echo off", "rem Installs Arduino's own signed driver for this board's loading mode, from Arduino's files on GitHub. Written by Deployable.", "title Driver for your board",
-    "net session >nul 2>&1", "if errorlevel 1 (", `  powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"`, "  exit /b", ")",
-    `set "D=%TEMP%\\deployable-driver-%RANDOM%%RANDOM%"`, `mkdir "%D%" || goto failed`, "echo Fetching Arduino's driver...", ...get("inf"), ...get("cat"),
-    "echo Installing it. If Windows asks about Arduino, choose Install.", `pnputil.exe /add-driver "%D%\\${d.file}.inf" /install`, "if %errorlevel% equ 0 goto done", "if %errorlevel% equ 259 goto done", "if %errorlevel% equ 3010 goto done", "goto failed",
-    ":done", "echo.", "echo Done. Go back to the page: it carries on by itself.", "goto end", ":offline", "echo The driver could not be downloaded. Check the internet connection, then run this again.", "set F=1", "goto end", ":changed", "echo The downloaded file is not the one expected. Nothing was installed.", "set F=1", "goto end", ":failed", "echo Windows did not install it. The message above says why.", "set F=1",
-    ":end", `if not "%1"=="/quiet" pause`, "if defined F exit /b 1", "exit /b 0", ""].join("\r\n");
+/**
+ * The driver that is part of Windows, chosen by hand: nothing to download or run. "ADB Device" and "WinUsb Device" are
+ * one driver under two names (winusb.inf), but only the first gives the board the interface id by which Chrome finds
+ * one part of a device that has several, as Arduino's bootloaders do. scripts/windows-driver.ps1 checks this.
+ */
+export const WINDOWS_STEPS = [
+  "Right-click the Start button and open Device Manager.",
+  "Under Other devices, right-click the entry with a yellow mark that is your board, and choose Update driver. Its name can be the board's, or start with @Internal Flash.",
+  "Choose Browse my computer for drivers, then Let me pick from a list of available drivers on my computer.",
+  "Choose Universal Serial Bus devices (not controllers), then Next. Not in the list? Choose Show All Devices.",
+  "Choose WinUsb Device on the left if you are asked for a maker, then ADB Device. Press Next, and Yes.",
+];
+
+/** The other way: the board maker's own program, which brings its driver with it. */
+function makersDriver(t: DfuTarget): string {
+  if (t.vendor === 0x2341) return `Have the Arduino IDE? In Boards Manager, install ${ARDUINO_PACKS[t.product] ? `“${ARDUINO_PACKS[t.product]}”` : "your board's package"} and say yes to its driver. That does the same.`;
+  if (t.vendor === 0x0483) return "Have STM32CubeProgrammer? ST's driver comes with it, and does the same.";
+  return "";
 }
 
-/** Where Windows gets the driver a board's loading mode needs, for a person to do by hand. */
-function windowsDriver(t: DfuTarget): string[] {
-  const d = t.vendor === 0x2341 ? WINDOWS_DRIVERS[t.product] : undefined;
-  if (d) return ["Press Get the driver and open the file it saves (board-driver.cmd). Windows asks whether you allow it: say yes. If it asks about Arduino, choose Install.", "Leave this page open and the board plugged in. Loading goes on by itself."];
-  if (t.vendor === 0x2341) return ["In the Arduino IDE, install your board's package in Boards Manager, and say yes to its driver.", "Leave this page open and the board plugged in. Loading goes on by itself."];
-  if (t.vendor === 0x0483) return ["Install STM32CubeProgrammer from st.com: ST's driver comes with it.", "Leave this page open and the board plugged in. Loading goes on by itself."];
-  return ["Open Zadig (zadig.akeo.ie), choose the board in its list, choose WinUSB, and press Install Driver.", "Leave this page open and the board plugged in. Loading goes on by itself."];
-}
+const PICK = `<svg class="pick" viewBox="0 0 360 132" role="img" aria-label="In the list of models, ADB Device is chosen, not WinUsb Device"><rect x="1" y="1" width="358" height="130" rx="8" fill="#fff" stroke="#17262b" stroke-width="2"/><path d="M1 28h358" stroke="#17262b" stroke-width="2"/><g font-family="Segoe UI,system-ui,sans-serif" font-size="14" fill="#17262b"><text x="14" y="20" font-weight="700">Model</text><rect x="8" y="36" width="344" height="28" rx="4" fill="#1d4ed8"/><text x="18" y="55" fill="#fff">ADB Device</text><path d="M326 50l6 6 10-12" fill="none" stroke="#fff" stroke-width="3"/><text x="18" y="86">Billboard Device</text><text x="18" y="114">WinUsb Device</text></g></svg>`;
 
 const PICTURES = {
-  plug: `<rect x="96" y="22" width="126" height="76" rx="8" fill="#0f6f78"/><rect x="84" y="46" width="30" height="26" rx="4" fill="#c9d3d4"/><path d="M8 59h52" stroke="#17262b" stroke-width="7" stroke-linecap="round"/><rect x="52" y="48" width="26" height="22" rx="4" fill="#17262b"/><rect x="146" y="42" width="34" height="34" rx="3" fill="#17262b"/>`,
-  button: `<rect x="30" y="22" width="180" height="76" rx="8" fill="#0f6f78"/><rect x="60" y="42" width="40" height="40" rx="6" fill="#c9d3d4"/><circle cx="80" cy="62" r="11" fill="#17262b"/><path d="M58 34q22-16 44 0M52 26q28-20 56 0" fill="none" stroke="#e8a33c" stroke-width="4" stroke-linecap="round"/><circle class="fade" cx="170" cy="62" r="10" fill="#ffd27a"/>`,
-  press: `<rect x="44" y="18" width="152" height="88" rx="8" fill="#17262b"/><rect x="52" y="34" width="136" height="64" rx="3" fill="#fff"/><rect x="82" y="56" width="76" height="22" rx="6" fill="#0f6f78"/><path d="M142 72l20 20" stroke="#e8a33c" stroke-width="7" stroke-linecap="round"/>`,
-  save: `<rect x="44" y="18" width="152" height="88" rx="8" fill="#17262b"/><rect x="52" y="34" width="136" height="64" rx="3" fill="#fff"/><path d="M120 42v32m-13-12l13 13 13-13M100 88h40" fill="none" stroke="#0f6f78" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>`,
-  drive: `<rect x="22" y="40" width="58" height="42" rx="5" fill="#fff" stroke="#17262b" stroke-width="4"/><path d="M94 61h40m-13-13l14 13-14 13" fill="none" stroke="#e8a33c" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><path d="M148 40h30l8 10h32v44h-70z" fill="#0f6f78"/>`,
-  tool: `<rect x="34" y="20" width="172" height="80" rx="8" fill="#17262b"/><path d="M52 42l14 12-14 12M78 68h34" fill="none" stroke="#9fe0d0" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>`,
+  plug: `<rect x="96" y="22" width="126" height="76" rx="8" fill="#2350b8"/><rect x="84" y="46" width="30" height="26" rx="4" fill="#cdd8f2"/><path d="M8 59h52" stroke="#14203a" stroke-width="7" stroke-linecap="round"/><rect x="52" y="48" width="26" height="22" rx="4" fill="#14203a"/><rect x="146" y="42" width="34" height="34" rx="3" fill="#14203a"/>`,
+  button: `<rect x="30" y="22" width="180" height="76" rx="8" fill="#2350b8"/><rect x="60" y="42" width="40" height="40" rx="6" fill="#cdd8f2"/><circle cx="80" cy="62" r="11" fill="#14203a"/><path d="M58 34q22-16 44 0M52 26q28-20 56 0" fill="none" stroke="#f3b128" stroke-width="4" stroke-linecap="round"/><circle class="fade" cx="170" cy="62" r="10" fill="#ffd27a"/>`,
+  press: `<rect x="44" y="18" width="152" height="88" rx="8" fill="#14203a"/><rect x="52" y="34" width="136" height="64" rx="3" fill="#fff"/><rect x="82" y="56" width="76" height="22" rx="6" fill="#2350b8"/><path d="M142 72l20 20" stroke="#f3b128" stroke-width="7" stroke-linecap="round"/>`,
+  save: `<rect x="44" y="18" width="152" height="88" rx="8" fill="#14203a"/><rect x="52" y="34" width="136" height="64" rx="3" fill="#fff"/><path d="M120 42v32m-13-12l13 13 13-13M100 88h40" fill="none" stroke="#2350b8" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>`,
+  drive: `<rect x="22" y="40" width="58" height="42" rx="5" fill="#fff" stroke="#14203a" stroke-width="4"/><path d="M94 61h40m-13-13l14 13-14 13" fill="none" stroke="#f3b128" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><path d="M148 40h30l8 10h32v44h-70z" fill="#2350b8"/>`,
+  tool: `<rect x="34" y="20" width="172" height="80" rx="8" fill="#14203a"/><path d="M52 42l14 12-14 12M78 68h34" fill="none" stroke="#a9c1ff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>`,
 };
 
 /** The steps of one way, as the page numbers them; the workbench page shows the same ones. */
@@ -227,81 +222,106 @@ export function loadSteps(way: LoadWay): { picture: keyof typeof PICTURES; title
   if (way.kind === "esp") return [plug, { picture: "press", title: "Press Load", text: "The browser lists the computer's serial ports. Choose the board's, then Connect." },
     { picture: "button", title: "Only if it does not answer", text: "Hold the board's BOOT button, tap RESET (EN), let go of BOOT, and press Load again." }];
   if (way.kind === "drive") return way.probe
-    ? [plug, { picture: "save", title: "Save the file", text: "Press the button below." }, { picture: "drive", title: "Copy it onto the board's drive", text: "Boards with a built-in debugger show up as a USB drive. The board restarts by itself. No drive: see “If it does not work” below." }]
+    ? [plug, { picture: "save", title: "Save the file", text: "Press the button below." }, { picture: "drive", title: "Copy it onto the board's drive", text: "Boards with a built-in debugger show up as a USB drive. The board restarts by itself. No drive: see “If it does not work”." }]
     : [{ picture: "button", title: "Hold BOOT while you plug it in", text: `The button may be called BOOTSEL. A board without one takes a quick double press of reset. A USB drive${way.name ? ` named ${way.name}` : ""} appears.` }, { picture: "save", title: "Save the file", text: "Press the button below." }, { picture: "drive", title: "Copy it onto that drive", text: "The board restarts by itself with the new program." }];
   return [plug, { picture: "save", title: "Save the file", text: "Press the button below." }, ...way.steps.map((text) => ({ picture: "tool" as const, title: "Load it", text }))];
 }
 
-/** The page: one file with the firmware in it. `command`: what does the same by hand. */
-export function loaderPage(p: { name: string; board: string; file: string; image: Buffer; way: LoadWay; command?: string }): string {
-  const kb = Math.max(1, Math.round(p.image.length / 1024)), { way } = p, direct = way.kind === "usb" || way.kind === "esp";
-  const script = way.kind === "usb" && way.vendor === 0x2341 ? driverScript(way.product) : undefined;
-  const data = { way, ...(script ? { script } : {}), n: p.image.length, file: p.file, fw: deflateSync(p.image, { level: 9 }).toString("base64") };
-  const list = (steps: string[]) => `<ol class="plain">${steps.map((s) => `<li>${escHtml(s)}</li>`).join("")}</ol>`;
-  return `<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Load ${escHtml(p.name)}</title>
-<style>
-:root{color-scheme:light dark;--bg:light-dark(#fff,#111618);--ink:light-dark(#17262b,#e9f0f0);--mute:light-dark(#55676d,#9fb1b5);--a:light-dark(#d9efe9,#17383a);--b:light-dark(#fdeccd,#3a2f16);--c:light-dark(#dfe6fb,#222c4a);--go:light-dark(#0f6f78,#5fc4c4);--on:light-dark(#fff,#08201f);--bad:light-dark(#b3261e,#ff9a90);--ok:light-dark(#176b3a,#7ddba0)}
-*{box-sizing:border-box;min-width:0}body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:1040px;margin:auto;padding:clamp(20px,4vw,48px)}[hidden]{display:none!important}
-h1{font-size:clamp(28px,4.4vw,44px);line-height:1.08;margin:0 0 8px;letter-spacing:-.02em;text-wrap:balance}p{margin:0}.sub{color:var(--mute);max-width:62ch}
-.steps{list-style:none;margin:28px 0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:16px}
-.steps li{border-radius:18px;padding:20px;display:grid;gap:8px;align-content:start}.steps li:nth-child(3n+1){background:var(--a)}.steps li:nth-child(3n+2){background:var(--b)}.steps li:nth-child(3n){background:var(--c)}
-.steps svg{width:100%;height:120px}h2{font-size:20px;margin:0}.plain{margin:10px 0 0;padding-left:1.3em;display:grid;gap:6px;max-width:66ch}
-button{font-family:inherit;font-size:18px;line-height:1;font-weight:700;border:0;border-radius:12px;background:var(--go);color:var(--on);padding:18px 30px;min-height:56px;cursor:pointer}button:disabled{opacity:.55;cursor:default}
-button.low{background:none;color:var(--ink);border:2px solid var(--mute);font-size:15px;min-height:44px;padding:12px 18px;margin-top:12px}
-:focus-visible{outline:3px solid var(--go);outline-offset:3px}
-.bar{height:12px;border-radius:6px;background:var(--a);overflow:hidden;margin:18px 0 8px;max-width:560px}.bar i{display:block;height:100%;width:0;background:var(--go)}
-#say{min-height:3em;margin-top:12px;max-width:62ch;font-weight:600}.bad{color:var(--bad)}.ok{color:var(--ok)}
-.quiet{color:var(--mute);font-size:15px;margin-top:10px}
-#driver{background:var(--b);border-radius:18px;padding:20px 24px;margin:0 0 24px}
-details{margin-top:24px;color:var(--mute);font-size:15px}summary{cursor:pointer;color:var(--ink)}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.5 ui-monospace,Menlo,Consolas,monospace}
-@media(prefers-reduced-motion:no-preference){.fade{animation:f 1.6s ease-in-out infinite}@keyframes f{50%{opacity:.15}}}
-</style></head><body><main>
-<h1>Put ${escHtml(p.name)} on your board</h1>
-<p class="sub">For ${escHtml(p.board)}. The firmware (${kb} KB) is inside this page${direct ? " and goes straight from this computer to the board" : ""}. It replaces the program that is on the board now.</p>
-<ol class="steps">${loadSteps(way).map((s) => `
-<li><svg viewBox="0 0 240 120" aria-hidden="true">${PICTURES[s.picture]}</svg><h2>${escHtml(s.title)}</h2><p>${escHtml(s.text)}</p></li>`).join("")}
-</ol>
-${way.kind === "usb" ? `<section id="driver" hidden><h2>Windows needs one small thing, once</h2><p>It sees the board, but has no driver yet to talk to it. The board and the firmware are fine.</p>${list(windowsDriver(way))}${script ? `<button class="low" id="get" type="button">Get the driver</button><p class="quiet">Arduino's own signed driver, from Arduino. If you have the Arduino IDE, installing “${escHtml(WINDOWS_DRIVERS[way.product]!.pack)}” in Boards Manager does the same.</p>` : ""}</section>` : ""}
-<button id="go" type="button">${direct ? "Load the board" : "Save the firmware file"}</button>
-${direct ? `<div class="bar" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100"><i></i></div>` : ""}
-<p id="say" role="status"></p>
-<details id="more"><summary>If it does not work, or you prefer a command</summary>
-${way.kind === "usb" ? `<p>The board is not in the list: do step 2 again, and look for the light. On Linux, allow access to the device with a udev rule. The bootloader is never written over, so step 2 always brings it back.</p>` : way.kind === "esp" ? `<p>No port in the list: try another cable, then the driver for the board's USB chip (CP210x or CH340; the maker's page names it). The chip's own loader cannot be written over, so holding BOOT always brings it back.</p>` : ""}
-${p.command ? `<pre>${escHtml(p.command)}</pre>` : ""}${direct ? `<button class="low" id="save" type="button">Save the firmware file</button> <button class="low" id="copy" type="button">Copy the details for Claude</button><pre id="log"></pre>` : ""}</details>
-</main>${way.kind === "esp" ? `<script>class LoadError extends Error {}globalThis.LoadError=LoadError;</script><script>${inflateSync(Buffer.from(ESP_JS, "base64")).toString("utf8").replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "<\\!--")}</script>` : ""}<script>{
+export type System = "windows" | "mac" | "linux";
+export interface Setup { say: string; first?: { title: string; steps?: string[]; pick?: boolean; code?: string; after?: string } }
+const SYSTEMS: [System, string][] = [["windows", "Windows"], ["mac", "Mac"], ["linux", "Linux"]];
+const hex4 = (n: number) => n.toString(16).padStart(4, "0");
+
+/** What each kind of computer needs before it can load this board: nothing, or one thing the first time. */
+export function setupFor(way: LoadWay): Record<System, Setup> {
+  if (way.kind === "usb") return {
+    windows: { say: "Use Chrome or Edge. The first time, Windows needs one setting, once. There is nothing to download.", first: { title: "First time on this Windows computer? One setting, once", steps: WINDOWS_STEPS, pick: true, after: `The name is odd, but it is Microsoft's own USB driver. Windows asks for an administrator: on a work computer, ask whoever looks after it.${makersDriver(way) ? ` ${makersDriver(way)}` : ""}` } },
+    mac: { say: "Use Chrome or Edge. Nothing to install." },
+    linux: { say: "Use Chrome or Edge. The first time, Linux has to be told that you may use the board.", first: { title: "First time on this Linux computer? One command, once", code: `echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="${hex4(way.vendor)}", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/60-board.rules && sudo udevadm control --reload`, after: "Then do step 2 again, so that the board shows up anew. A browser installed as a Snap or Flatpak may not be let near USB devices at all: use one from its maker's own package." } },
+  };
+  if (way.kind === "esp") {
+    const chip = "No port in the list? Try another cable, then the driver for the board's USB chip (CP210x or CH340: the board's maker names it).";
+    return {
+      windows: { say: `Use Chrome or Edge. Most boards need nothing installed. ${chip}` },
+      mac: { say: `Use Chrome or Edge. Most boards need nothing installed. ${chip}` },
+      linux: { say: "Use Chrome or Edge. The first time, Linux has to be told that you may use serial ports.", first: { title: "First time on this Linux computer? One command, once", code: `sudo usermod -aG dialout "$USER"`, after: "Then log out and in again. (On Arch the group is uucp.)" } },
+    };
+  }
+  const say = way.kind === "drive" ? "Any browser will do. Nothing to install: the board is a USB drive." : "Any browser will do. The last step names the program that loads this board.";
+  return { windows: { say }, mac: { say }, linux: { say } };
+}
+
+export interface Loading { name: string; board: string; way: LoadWay; command?: string; /** The page's own file, which has the firmware in it. */ one: string; image?: Buffer; file?: string }
+
+/**
+ * The section of the page that loads the board, and its script. With `image`, the page itself loads it. Without, it is
+ * the copy shown inside Claude, which no browser lets near a USB port: it says which file to open instead.
+ */
+export function loadSection(p: Loading): { html: string; script: string } {
+  const { way } = p, direct = way.kind === "usb" || way.kind === "esp", setup = setupFor(way);
+  const first = (o: System, f: NonNullable<Setup["first"]>) => `<details class="first" id="ld-first-${o}"><summary>${escHtml(f.title)}</summary>${f.steps ? `<ol>${f.steps.map((s) => `<li>${escHtml(s)}</li>`).join("")}</ol>` : ""}${f.pick ? PICK : ""}${f.code ? `<pre>${escHtml(f.code)}</pre>` : ""}${f.after ? `<p class="quiet">${escHtml(f.after)}</p>` : ""}</details>`;
+  const systems = `<div class="sys" role="group" aria-label="The computer the board is plugged into">${SYSTEMS.map(([o, l], i) => `<button type="button" data-sys="${o}" aria-pressed="${i === 0}">${l}</button>`).join("")}</div>${SYSTEMS.map(([o], i) => `<div data-for="${o}"${i ? " hidden" : ""}><p>${escHtml(setup[o].say)}</p>${setup[o].first ? first(o, setup[o].first!) : ""}</div>`).join("")}`;
+  const steps = `<ol class="steps">${loadSteps(way).map((s) => `<li><svg viewBox="0 0 240 120" aria-hidden="true">${PICTURES[s.picture]}</svg><h3>${escHtml(s.title)}</h3><p>${escHtml(s.text)}</p></li>`).join("")}</ol>`;
+  const kb = p.image ? Math.max(1, Math.round(p.image.length / 1024)) : 0;
+  const act = !p.image
+    ? `<p class="openfile">To load it, open <b>${escHtml(p.one)}</b>${direct ? " in Chrome or Edge" : ""} on the computer your board is plugged into. Claude sends you that file: it is this same page, with the firmware in it and a ${direct ? "Load" : "Save"} button here. <a id="ld-open" href="${escHtml(encodeURI(p.one))}" hidden>Open it now</a></p>`
+    : `<button id="ld-go" class="go" type="button">${direct ? "Load the board" : "Save the firmware file"}</button>${direct ? `<div class="bar" id="ld-bar" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100"><i></i></div>` : ""}<p id="ld-say" role="status"></p>
+<details id="ld-more"><summary>If it does not work, or you prefer a command</summary>
+${way.kind === "usb" ? `<p>The board is not in the list: do step 2 again, and look for the light. The bootloader is never written over, so step 2 always brings it back.</p>` : way.kind === "esp" ? `<p>The chip's own loader cannot be written over, so holding BOOT always brings it back.</p>` : ""}
+${p.command ? `<pre>${escHtml(p.command)}</pre>` : ""}${direct ? `<button class="low" id="ld-save" type="button">Save the firmware file</button> <button class="low" id="ld-copy" type="button">Copy the details for Claude</button><pre id="ld-log"></pre>` : ""}</details>`;
+  const html = `<section class="load" id="load"><h2>Put it on your board</h2><p class="quiet">For ${escHtml(p.board)}.${p.image ? ` The firmware (${kb} KB) is inside this page${direct ? " and goes straight from this computer to the board" : ""}. It replaces the program that is on the board now.` : ""}</p>${systems}${steps}${act}<p class="quiet">Then tell Claude what you see. Only that shows it works on the real board.</p></section>`;
+  const choose = `const pick=(o)=>{for(const b of document.querySelectorAll("[data-sys]"))b.setAttribute("aria-pressed",b.dataset.sys===o);for(const d of document.querySelectorAll("[data-for]"))d.hidden=d.dataset.for!==o};
+const agent=navigator.userAgent,system=/Windows/.test(agent)?"windows":/Mac OS X|Macintosh/.test(agent)?"mac":"linux";pick(system);
+for(const b of document.querySelectorAll("[data-sys]"))b.addEventListener("click",()=>pick(b.dataset.sys));`;
+  if (!p.image) return { html, script: `<script>{${choose}if(location.protocol==="file:")document.getElementById("ld-open").hidden=false}</script>` };
+  const data = { way, n: p.image.length, file: p.file, fw: deflateSync(p.image, { level: 9 }).toString("base64") };
+  const script = `${way.kind === "esp" ? `<script>class LoadError extends Error {}globalThis.LoadError=LoadError;</script><script>${inflateSync(Buffer.from(ESP_JS, "base64")).toString("utf8").replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "<\\!--")}</script>` : ""}<script>{
 const D=${JSON.stringify(data).replace(/</g, "\\u003c")};
 ${way.kind === "usb" ? LOADER_JS : ""}
-const $=(i)=>document.getElementById(i),go=$("go"),say=$("say"),bar=document.querySelector(".bar"),tell=(t,c)=>{say.textContent=t;say.className=c||""};
+${choose}
+const $=(i)=>document.getElementById("ld-"+i),go=$("go"),say=$("say"),bar=$("bar"),tell=(t,c)=>{say.textContent=t;say.className=c||""};
 const record=[],log=(t)=>{t=String(t).trim();if(t){record.push((performance.now()/1000).toFixed(1)+" s  "+t);if(record.length>300)record.shift();if($("log"))$("log").textContent=record.join("\\n")}};
 const share={connect:[0,0,"Looking for the board"],erase:[0,.25,"Making room"],write:[D.way.kind==="esp"?.02:.25,D.way.kind==="esp"?.98:.8,"Sending the firmware"],check:[.8,.99,"Reading it back to compare"],start:[1,1,"Starting it"]};
 const step=(k,f)=>{const[a,b,t]=share[k],n=Math.round(100*(a+(b-a)*f));bar.firstElementChild.style.width=n+"%";bar.setAttribute("aria-valuenow",n);tell(t+(n?" ("+n+" %)":"")+". Leave the cable in.")};
 const unpack=async()=>{const packed=Uint8Array.from(atob(D.fw),(c)=>c.charCodeAt(0)),image=new Uint8Array(await new Response(new Blob([packed]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer());if(image.length!==D.n)throw Object.assign(new Error("This file is damaged. Ask for it again. Nothing was written."),{plain:true});return image};
 const hand=(what,name)=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([what]));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000)};
 const save=async()=>hand(await unpack(),D.file);
-const windows=/Windows/.test(navigator.userAgent);
 if(!${direct}){go.addEventListener("click",async()=>{await save();tell("Saved as "+D.file+", with your downloads. Now the last step.","ok")})}
 else{
 $("save").addEventListener("click",save);
-$("copy").addEventListener("click",async()=>{const t="Loading "+D.file+" ("+D.n+" bytes) by "+D.way.kind+"\\n"+navigator.userAgent+"\\n"+say.textContent+"\\n"+record.join("\\n");try{await navigator.clipboard.writeText(t);$("copy").textContent="Copied"}catch{const r=document.createRange();r.selectNodeContents($("log"));getSelection().removeAllRanges();getSelection().addRange(r)}});
+$("copy").addEventListener("click",async()=>{const t="Loading "+D.file+" ("+D.n+" bytes) by "+D.way.kind+"\\n"+agent+"\\n"+say.textContent+"\\n"+record.join("\\n");try{await navigator.clipboard.writeText(t);$("copy").textContent="Copied"}catch{const r=document.createRange();r.selectNodeContents($("log"));getSelection().removeAllRanges();getSelection().addRange(r)}});
 const usb=D.way.kind==="usb",reach=usb?navigator.usb:navigator.serial;
 if(!reach){go.disabled=true;tell("This browser cannot reach the board. Open this file in Chrome or Edge on a computer.","bad")}
-if($("get"))$("get").addEventListener("click",()=>hand(D.script,"board-driver.cmd"));
-const waiting=()=>{if(windows){$("driver").hidden=false;$("driver").scrollIntoView({block:"nearest",behavior:"smooth"});tell("Waiting for Windows to open the board. Do the two steps in the box above; nothing here needs pressing again.")}else tell("The board has not answered yet. If this stays, unplug it, plug it in, and do step 2 again.")};
+/* The one thing this computer needs the first time: opened where the person is looking. */
+const first=()=>{const d=$("first-"+system);if(!d)return false;pick(system);d.open=true;d.scrollIntoView({block:"nearest",behavior:"smooth"});return true};
+const names={windows:"Windows",mac:"This Mac",linux:"Linux"};
+const waiting=()=>tell(system==="windows"&&first()?"Waiting for Windows to open the board. Do the steps under “First time on this Windows computer”; nothing here needs pressing again.":"The board has not answered yet. If this stays, unplug it, plug it in, and do step 2 again.");
 go.addEventListener("click",async()=>{
  let dev;try{dev=usb?await reach.requestDevice({filters:[{vendorId:D.way.vendor,productId:D.way.product}]}):await reach.requestPort()}catch(e){tell(e.name==="NotFoundError"?(usb?"No board was chosen. If the list was empty, do step 2 again and look for the light.":"No port was chosen. If the list was empty, try another USB cable."):"The browser did not allow it: "+e.message,"bad");return}
- go.disabled=true;tell("Looking for the board…");bar.firstElementChild.style.width="0";record.length=0;
+ go.disabled=true;tell("Looking for the board…");bar.firstElementChild.style.width="0";record.length=0;const began=performance.now();
  try{
   const image=await unpack();
-  const r=usb?await loadBoard(dev,image,D.way.start,(k,f)=>{if($("driver"))$("driver").hidden=true;step(k,f)},log,waiting):await loadEsp(dev,image,D.way,step,log);
-  tell("Done. The program is on your board"+(r.checked?", checked against what was sent":"")+". If it does not start by itself, press reset once.","ok");
+  const r=usb?await loadBoard(dev,image,D.way.start,step,log,waiting):await loadEsp(dev,image,D.way,step,log);
+  tell("Done in "+Math.max(1,Math.round((performance.now()-began)/1000))+" s. The program is on your board"+(r.checked?", checked against what was sent":"")+". If it does not start by itself, press reset once. Now try it: it should do what it does on this page, under “Try it”.","ok");
  }catch(e){
   log("stopped: "+(e.stack||e));
-  if(e.driver&&windows){waiting();tell("Windows has no driver for this board's loading mode yet. The board and the firmware are fine. Do the first step in the box above, then press Load.","bad")}
-  else tell(e.plain||e instanceof LoadError?e.message+(e.driver?" Unplug it, plug it in, do step 2 again, and close any other program that uses the board.":""):"The connection to the board was lost ("+e.message+"). "+(usb?"Do step 2 again, then press Load.":"Plug it in again, then press Load."),"bad");
+  const refused=e.driver||e.name==="SecurityError"||/access denied|failed to open/i.test(e.message);
+  if(refused&&first())tell(names[system]+" would not let the browser use the board. The board and the firmware are fine. Do the steps under “First time on this "+(system==="windows"?"Windows":"Linux")+" computer”, then press Load.","bad");
+  else tell(e.plain||e instanceof LoadError?e.message+(e.driver?" Unplug it, plug it in, do step 2 again, and close any other program that uses the board.":""):"The connection to the board was lost ("+e.message+"). "+(usb?"Do step 2 again, then press Load.":"Close any other program that uses the port, plug the board in again, then press Load."),"bad");
   $("more").open=true}
  go.disabled=false;
 });}
-}</script></body></html>`;
+}</script>`;
+  return { html, script };
 }
+
+export const LOAD_CSS = `.load{margin-top:18px}.load>h2{font-size:22px;margin:0 0 2px}.load .quiet{max-width:70ch}
+.sys{display:inline-flex;gap:4px;background:var(--soft);border-radius:11px;padding:4px;margin:14px 0 8px}.sys button{font:600 14px var(--sans);color:var(--mute);background:none;border:0;border-radius:8px;padding:0 16px;min-height:40px;cursor:pointer}.sys button[aria-pressed=true]{background:var(--bg);color:var(--ink);box-shadow:0 1px 3px #0003}
+.first{background:light-dark(#fdeccd,#3a2f16);border-radius:14px;padding:4px 18px;margin-top:10px;max-width:760px}.first[open]{padding-bottom:16px}.first ol{margin:6px 0 0;padding-left:1.3em;display:grid;gap:6px}.first .quiet{margin-top:10px;color:inherit;opacity:.85}.load summary{cursor:pointer;font-weight:600;min-height:44px;display:flex;align-items:center;gap:9px}.load summary::before{content:"";flex:none;width:8px;height:8px;border:solid currentColor;border-width:0 2.5px 2.5px 0;transform:rotate(-45deg)}.load details[open]>summary::before{transform:rotate(45deg)}.pick{display:block;width:min(100%,360px);margin-top:14px}
+.load pre{margin:8px 0;padding:12px 14px;background:var(--bg);border-radius:10px;font:13px/1.55 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}#ld-more pre{background:var(--soft)}#ld-log:empty{display:none}
+.steps{list-style:none;margin:16px 0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:14px;counter-reset:n}.steps li{counter-increment:n;position:relative;border-radius:16px;padding:16px 18px;display:grid;gap:6px;align-content:start;background:light-dark(#dfe8ff,#1b2746)}.steps li:nth-child(3n+2){background:light-dark(#fdeccd,#3a2f16)}.steps li:nth-child(3n){background:light-dark(#fbe0e4,#3c2027)}.steps li::before{content:counter(n);position:absolute;top:14px;left:16px;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;background:var(--ink);color:var(--bg);font:700 14px var(--sans)}.steps svg{width:100%;height:112px}
+.go{font:700 18px/1 var(--sans);border:0;border-radius:12px;background:var(--acc);color:var(--bg);padding:18px 30px;min-height:56px;cursor:pointer;text-decoration:none;display:inline-block}.bar:has(i:not([style])){display:none}.go:disabled{opacity:.55;cursor:default}.low{font:600 15px var(--sans);background:none;color:var(--ink);border:2px solid var(--line);border-radius:10px;min-height:44px;padding:0 16px;margin:4px 0;cursor:pointer}.go:focus-visible,.low:focus-visible,.sys button:focus-visible,.load summary:focus-visible{outline:3px solid var(--acc);outline-offset:3px}
+.bar{height:12px;border-radius:6px;background:var(--soft);overflow:hidden;margin:16px 0 8px;max-width:560px}.bar i{display:block;height:100%;width:0;background:var(--acc)}
+#ld-say{min-height:1.6em;margin:10px 0;max-width:62ch;font-weight:600}#ld-say.bad{color:var(--bad)}#ld-say.ok{color:var(--ok)}
+.openfile{background:light-dark(#dfe8ff,#1b2746);border-radius:14px;padding:16px 18px;margin:4px 0 12px;max-width:760px;font-size:17px}.openfile b{font:600 15px var(--mono);overflow-wrap:anywhere}.openfile a{color:var(--acc);font-weight:600}
+@media(prefers-reduced-motion:no-preference){.fade{animation:f 1.6s ease-in-out infinite}@keyframes f{50%{opacity:.15}}}`;

@@ -1,25 +1,24 @@
-# Runs, on Windows, the driver scripts the loading page hands out, and checks that Windows took each driver.
-# On a person's computer Windows asks whether to trust Arduino; a build machine has nobody to ask, so its signature
-# is checked and trusted here first, on that machine only.
+# The loading page sends people on Windows to the USB driver that is part of Windows, by the names Device Manager
+# shows. This checks those names on a real Windows machine, and the one setting without which Chrome cannot find a
+# board that Windows treats as several devices in one: an interface id of its own.
 $ErrorActionPreference = 'Stop'
-$out = Join-Path $env:RUNNER_TEMP 'drivers'
-New-Item -ItemType Directory -Force $out | Out-Null
-npx esbuild server/src/loader.ts --bundle --platform=node --format=cjs --outfile="$out/loader.cjs"
-node -e "const l=require(process.argv[1]+'/loader.cjs'),fs=require('fs');for(const [id,d] of Object.entries(l.WINDOWS_DRIVERS))fs.writeFileSync(process.argv[1]+'/'+d.file+'.cmd',l.driverScript(+id))" $out
-$base = 'https://raw.githubusercontent.com/arduino/ArduinoCore-mbed/4.4.1/drivers'
-$failed = 0
-foreach ($cmd in Get-ChildItem "$out/*.cmd") {
-  $name = $cmd.BaseName
-  Invoke-WebRequest "$base/$name.cat" -OutFile "$out/$name.cat" -MaximumRetryCount 6 -RetryIntervalSec 3
-  $sig = Get-AuthenticodeSignature "$out/$name.cat"
-  Write-Host "$name.cat: $($sig.Status), signed by $($sig.SignerCertificate.Subject)"
-  if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Arduino (SA|AG)') { $failed++; continue }
-  $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('TrustedPublisher', 'LocalMachine')
-  $store.Open('ReadWrite'); $store.Add($sig.SignerCertificate); $store.Close()
-  cmd /c "`"$($cmd.FullName)`" /quiet"
-  $code = $LASTEXITCODE
-  $listed = (pnputil /enum-drivers | Out-String) -match "$name.inf"
-  Write-Host "${name}: script ended with $code; Windows lists the driver: $listed"
-  if ($code -ne 0 -or -not $listed) { $failed++ }
+$inf = Get-Content "$env:SystemRoot\INF\winusb.inf"
+Write-Host ((Get-CimInstance Win32_OperatingSystem).Caption)
+Write-Host '--- winusb.inf, without its comments'
+$inf | Where-Object { $_ -match '\S' -and $_ -notmatch '^\s*;' } | ForEach-Object { Write-Host $_ }
+$text = $inf -join "`n"
+function Section($name) { if ($text -match ('(?ims)^\[' + [regex]::Escape($name) + '\]\s*$(.*?)(?=^\[|\z)')) { $Matches[1] } else { '' } }
+Add-Type -Namespace Win -Name Text -MemberDefinition '[DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] public static extern int SHLoadIndirectString(string source, System.Text.StringBuilder text, int size, System.IntPtr reserved);'
+$words = New-Object System.Text.StringBuilder 260
+[void][Win.Text]::SHLoadIndirectString((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{88bae032-5a81-49f0-bc3d-a4ff138216d6}').ClassDesc, $words, 260, [IntPtr]::Zero)
+Write-Host "--- its class: $words"
+$want = [ordered]@{
+  'the class is Universal Serial Bus devices' = "$words" -eq 'Universal Serial Bus devices'
+  'its maker is WinUsb Device' = $text -match '(?m)^Generic\.Mfg\s*=\s*"WinUsb Device"'
+  'it has an entry ADB Device' = $text -match '(?m)^USB\\MS_COMP_ADB\.DeviceDesc\s*=\s*"ADB Device"'
+  'ADB Device runs on the WinUSB service' = (Section 'ADB.NT.Services') -match 'WINUSB\.NT\.Services'
+  'ADB Device gives an interface id' = (Section 'ADB.NT.HW') -match 'ADB\.HW\.AddReg' -and (Section 'ADB.HW.AddReg') -match 'DeviceInterfaceGUIDs'
 }
-if ($failed) { throw "$failed driver script(s) did not work" }
+$bad = 0
+foreach ($k in $want.Keys) { Write-Host "$k`: $($want[$k])"; if (-not $want[$k]) { $bad++ } }
+if ($bad) { throw "$bad of the page's words do not hold on this Windows" }

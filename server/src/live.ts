@@ -14,7 +14,7 @@ import { boardFilesChanged, liveToolchain } from "./build.js";
 import { run, toolEnv } from "./exec.js";
 import { LIVE_CPU } from "./livecpu.js";
 import { canvasPathForRead, readRegular, writeWhole } from "./safefs.js";
-import { SCREEN_BINDING, SCREEN_SOURCE, STRIP_BINDING, STRIP_SOURCE, parseScreen, screenRun, type ScreenRun } from "./screen.js";
+import { SCREEN_BINDING, SCREEN_SOURCE, STRIP_BINDING, STRIP_SOURCE, TOUCH_BINDING, TOUCH_SOURCE, touchConf, parseScreen, screenRun, type ScreenRun } from "./screen.js";
 import { PROBE_KCONFIG, PWM_BINDING, SENSOR_BINDING, UART_BINDING, VENDOR_PREFIXES, parseRun, probePlace, probeSource, sensorSource, uartSource, type BoardPins, type Played, type SignalRun } from "./signals.js";
 import { toSketchNames, type MadeSketch } from "./sketch.js";
 
@@ -124,8 +124,11 @@ DEVICE_DT_INST_DEFINE(0, NULL, NULL, NULL, NULL, PRE_KERNEL_1, CONFIG_ENTROPY_IN
 static int volts(const struct device *dev, unsigned int chan, void *data, uint32_t *mv) { *mv = REG(32 + (chan & 15)); return 0; }
 #endif
 
-/* What the person does arrives as an interrupt: a pin's level, or a typed character. */
+/* What the person does arrives as an interrupt: a pin's level, a typed character, or a touch. */
 extern void deployable_live_pin(int port, int pin, int level);
+#ifdef CONFIG_DEPLOYABLE_TOUCH
+extern void deployable_touch(int finger, int x, int y, int down);
+#endif
 #ifdef CONFIG_DEPLOYABLE_UART
 extern void deployable_live_typed(char c);
 #endif
@@ -138,6 +141,9 @@ static void arrived(const void *arg)
 		if (kind == 1) deployable_live_pin(a >> 8, a & 255, b);
 #ifdef CONFIG_DEPLOYABLE_UART
 		if (kind == 2) deployable_live_typed(b);
+#endif
+#ifdef CONFIG_DEPLOYABLE_TOUCH
+		if (kind == 3) deployable_touch(b >> 1, a >> 16, a & 0xffff, b & 1);
 #endif
 	}
 }
@@ -173,7 +179,7 @@ CONFIG_ENTROPY_GENERATOR=y
 `;
 
 /** Deployable's module for the live build: the board, the pretend parts and what joins them to the page. */
-export function liveFiles(): [string[], string][] {
+export function liveFiles(touch?: "finger" | "fingers"): [string[], string][] {
   const board = ["boards", "deployable", LIVE_BOARD];
   return [
     [["zephyr", "module.yml"], "build:\n  cmake: .\n  kconfig: Kconfig\n  settings:\n    dts_root: .\n    board_root: .\n"],
@@ -184,7 +190,7 @@ config DEPLOYABLE_LIVE_RNG
 	depends on ENTROPY_GENERATOR
 	select ENTROPY_HAS_DRIVER
 `],
-    [["CMakeLists.txt"], "zephyr_library_named(deployable_live)\nzephyr_library_compile_definitions(DEPLOYABLE_LIVE=1)\nzephyr_library_include_directories(.)\nzephyr_library_sources(live.c probe.c)\nzephyr_library_sources_ifdef(CONFIG_SENSOR sensor.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_UART uart.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_SCREEN screen.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_STRIP strip.c)\n"],
+    [["CMakeLists.txt"], "zephyr_library_named(deployable_live)\nzephyr_library_compile_definitions(DEPLOYABLE_LIVE=1)\nzephyr_library_include_directories(.)\nzephyr_library_sources(live.c probe.c)\nzephyr_library_sources_ifdef(CONFIG_SENSOR sensor.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_UART uart.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_SCREEN screen.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_STRIP strip.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_TOUCH touch.c)\n"],
     [[...board, "board.yml"], `board:\n  name: ${LIVE_BOARD}\n  full_name: Deployable live board\n  vendor: deployable\n  socs:\n    - name: qemu_virt_riscv32\n`],
     [[...board, `Kconfig.${LIVE_BOARD}`], "config BOARD_NATIVE_SIM_LIVE\n\tselect SOC_QEMU_VIRT_RISCV32\n"],
     [[...board, "Kconfig"], "config BOARD_NATIVE_SIM_LIVE\n\tselect ARCH_HAS_CUSTOM_BUSY_WAIT\n"],
@@ -196,6 +202,7 @@ config DEPLOYABLE_LIVE_RNG
     [["dts", "bindings", "deployable,uart.yaml"], UART_BINDING],
     [["dts", "bindings", "deployable,screen.yaml"], SCREEN_BINDING],
     [["dts", "bindings", "deployable,strip.yaml"], STRIP_BINDING],
+    [["dts", "bindings", "deployable,touch.yaml"], TOUCH_BINDING],
     [["dts", "bindings", "vendor-prefixes.txt"], VENDOR_PREFIXES],
     [["nsi_hw_scheduler.h"], "#pragma once\n#include <stdint.h>\nuint64_t nsi_hws_get_time(void);\n"],
     [["live.c"], LIVE_SOURCE],
@@ -204,12 +211,13 @@ config DEPLOYABLE_LIVE_RNG
     [["uart.c"], uartSource([])],
     [["screen.c"], SCREEN_SOURCE],
     [["strip.c"], STRIP_SOURCE],
-    [["live.conf"], LIVE_CONF],
+    [["touch.c"], TOUCH_SOURCE],
+    [["live.conf"], `${LIVE_CONF}${touch ? touchConf(touch === "fingers") : ""}`],
   ];
 }
 
 /** What the live board needs of the simulated run it follows. `overlay`: the pretend parts that run was given; none where the project describes them itself. */
-export interface LiveAsk { app: string; overlay?: string; board: BoardPins; played: Played; seconds: number; made?: MadeSketch }
+export interface LiveAsk { app: string; overlay?: string; /** The program listens to a touch panel: to one finger, or to several. */ touch?: "finger" | "fingers"; board: BoardPins; played: Played; seconds: number; made?: MadeSketch }
 
 /**
  * Builds the program for the live board. A string is why there is none, in words for the reader: that is never a
@@ -221,7 +229,7 @@ export async function buildLive(a: LiveAsk, onOutput?: (chunk: string) => void, 
   const place = await probePlace(a.app);
   if (!place) return "no folder for its files could be written";
   const at = path.join(place.dir, "live");
-  for (const [rel, text] of [...liveFiles(), [["sim.overlay"], a.overlay ?? ""] as [string[], string]]) {
+  for (const [rel, text] of [...liveFiles(a.touch), [["sim.overlay"], a.overlay ?? ""] as [string[], string]]) {
     const f = path.join(at, ...rel);
     await mkdir(path.dirname(f), { recursive: true });
     if ((await readRegular(f).catch(() => undefined)) !== text) await writeWhole(f, text);
@@ -277,7 +285,7 @@ async function liveMachine(wasm, image, on) {
   mem = cpu.memory;
   new Uint8Array(mem.buffer, cpu.ram_ptr()).set(image);
   cpu.reset(0x80000000);
-  return { pin, type: (s) => { for (const c of new TextEncoder().encode(s)) cpu.post(2, 0, c); }, run: (us, budget) => cpu.run(us, budget), clock: (us) => cpu.clock(us), now: () => cpu.time_us() };
+  return { pin, touch: (finger, x, y, down) => cpu.post(3, (x << 16) | y, (finger << 1) | (down ? 1 : 0)), type: (s) => { for (const c of new TextEncoder().encode(s)) cpu.post(2, 0, c); }, run: (us, budget) => cpu.run(us, budget), clock: (us) => cpu.clock(us), now: () => cpu.time_us() };
 }
 `;
 
@@ -326,6 +334,7 @@ const { parentPort, workerData: d } = require("node:worker_threads");
     if (!(whole = to(s.us))) break;
     const t = Math.floor(now());
     if (s.kind === 0) { m.pin(s.device, s.pin, s.value); events += "@in " + s.device + " " + s.pin + " " + t + " " + s.value + " 1\n"; }
+    else if (s.kind === 5) { const x = s.extra >> 16, y = s.extra & 65535; m.touch(s.pin, x, y, s.value); events += "@in " + s.device + " " + s.pin + " " + t + " " + s.value + " 1 " + x + " " + y + "\n"; }
     else if (s.kind === 9) { m.type(s.text); events += "@typed " + s.i + " " + t + " " + Buffer.byteLength(s.text) + "\n"; }
     else { if (s.kind !== 4) volts[s.pin] = s.value; if (s.kind !== 3) events += "@ain " + s.device + " " + s.pin + " " + t + " " + Math.round(s.value) + (s.extra ? " " + Math.round(s.extra) : "") + "\n"; }
   }

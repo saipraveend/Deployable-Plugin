@@ -70,7 +70,10 @@ int main(void)
   check(`${name}: it builds for ${board.board}`, v.text.includes(`BUILD for ${board.board}: succeeded`), v.text);
   let page = await call("result_page", { open: false });
   for (let i = 0; i < 4 && /still (?:running|being made)/.test(page.text); i++) page = await call("result_page", { open: false });
-  check(`${name}: the page has the live board, and the checks pass there too`, /LIVE BOARD: the page now runs/.test(v.text + page.text) && !/came out differently/.test(v.text + page.text) && existsSync(path.join(dir, ".deployable", "live.html")), v.text + page.text);
+  check(`${name}: the program can be tried on the page, and the checks pass there too`, /TRY IT: the page now runs/.test(v.text + page.text) && !/came out differently/.test(v.text + page.text) && existsSync(path.join(dir, ".deployable", "live.js")), v.text + page.text);
+  const one = /^FIRMWARE FOR THE PERSON: (.+\.html)$/m.exec(v.text)?.[1], html = one ? readFileSync(one, "utf8") : "";
+  check(`${name}: one page has the program to try, the firmware and what it takes on the chip`, html.includes("globalThis.DEPLOYABLE_LIVE = {") && html.includes('id="ld-go"') && /Program memory[\s\S]*Working memory/.test(html) && /For Nucleo G431RB/.test(html), `${one}\n${v.text}`);
+  check(`${name}: the reply says what each kind of computer needs`, /- Windows: [\s\S]*- Mac: [\s\S]*- Linux: /.test(v.text), v.text);
   check(`${name}: Renode traces the chip's registers`, /The image wrote registers of: .*GPIO/.test(page.text), page.text);
 });
 

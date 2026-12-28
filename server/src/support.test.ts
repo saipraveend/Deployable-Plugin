@@ -145,10 +145,13 @@ describe("the kinds of part a simulated run sees", () => {
     expect(requirementReach("Typing 'led on' on the console turns the LED on and prints OK").verdict).toBe("modelled");
     expect(reachOf("Echo each typed character back on the console").unmodelled).toEqual([]);
   });
+  it("a touch screen is one the run touches", () => {
+    for (const words of ["Go to the next page when the touchscreen is tapped", "A swipe to the left shows the next picture", "Pinching with two fingers zooms the map", "The coin is tossed when the screen is touched", "Tap the display to start"]) expect(reachOf(words), words).toMatchObject({ modelled: expect.arrayContaining(["a touch screen"]), unmodelled: [] });
+  });
   it.each([
     ["Show the count on the 7-segment display", "a segment or character display"],
     ["Show the count on a 16x2 character LCD", "a segment or character display"],
-    ["Go to the next page when the touchscreen is tapped", "touch input"],
+    ["Count up when the touch pad is touched", "a touch pad"],
     ["Send a CAN frame with id 0x123 every 100 ms", "a CAN bus"],
     ["Enumerate as a USB HID keyboard", "USB"],
     ["Advertise over Bluetooth", "a radio or network link"],

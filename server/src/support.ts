@@ -46,7 +46,7 @@ export const saysNotSupported = (reply: string) => /^NOT SUPPORTED BY DEPLOYABLE
 // ── What the simulated run has, and the kinds of part it does not ───────────────────────────────────────────────
 
 /** The parts of the pretend board, as a reply names them. */
-export const PRETEND_PARTS = "led0 to led3, sw0 and sw1, pwm_led0 to pwm_led3, ain0 and ain1, pretend sensors read through Zephyr's sensor API (ambient_temp0, accel0 and others), a screen (zephyr,display) and an addressable LED strip (led-strip) drawn on through Zephyr's display and LED strip APIs, a console that prints and can be typed into, and printed lines";
+export const PRETEND_PARTS = "led0 to led3, sw0 and sw1, pwm_led0 to pwm_led3, ain0 and ain1, pretend sensors read through Zephyr's sensor API (ambient_temp0, accel0 and others), a screen (zephyr,display) and an addressable LED strip (led-strip) drawn on through Zephyr's display and LED strip APIs, a touch panel over that screen (zephyr,touch), a console that prints and can be typed into, and printed lines";
 
 /**
  * The pretend sensors of the simulated board, by the name a program reaches each through (DT_ALIAS(ambient_temp0)),
@@ -73,7 +73,7 @@ const BEYOND: [name: string, words: RegExp][] = [
   ["a CAN bus", /\b(?:can[- ]?bus|can[- ]?fd|canopen|j1939|twai|can (?:frames?|messages?|ids?|transceiver|interface|network|nodes?))\b/i],
   ["USB", /\b(?:usb|hid|cdc[- ]acm|mass storage)\b/i],
   [SEGMENTS, /\b(?:(?:7|seven|14|fourteen)[- ]?segment|tm163\d|max7219|ht16k33|hd44780|pcf8574|character lcds?|(?:16|20) ?x ?[24](?: (?:lcd|display|characters?))?|(?:1602|2004)(?: ?lcd)?)\b/i],
-  ["touch input", /\b(?:touch ?screens?|touch ?pads?|touch (?:panel|input|controller|sensor)s?|gt911|ft[56]\d{3}|cst8\d\d\w*|xpt2046|swipes?|taps? (?:on )?the screen)\b/i],
+  ["a touch pad", /\b(?:touch ?(?:pads?|sensors?|buttons?|keys?)|capacitive (?:buttons?|keys?|touch))\b/i],
   ["an encoder", /\b(?:encoders?|quadrature|qdec)\b/i],
   ["a real-time clock", /\b(?:rtc|real[- ]time clock|wall[- ]clock|time of day|calendar (?:time|date)|alarm at \d)\b/i],
   ["audio or a DAC", /\b(?:dac|i2s|audio|microphones?|codec)\b/i],
@@ -92,6 +92,9 @@ const SENSOR_WORDS = /\b(?:bm[epi]\d{3}\w*|sht\d+\w*|sh[t]c\d\w*|aht\d+\w*|hdc\d
 const SCREEN_WORDS = /\b(?:ssd1[36]\d\d\w*|sh110\d|st77\d\d\w*|ili9\d+\w*|gc9a01\w*|lvgl)\b/i;
 const STRIP_WORDS = /\b(?:led strips?|led rings?|neopixels?|ws281\d\w*|sk68\d\d\w*|apa102\w*|dotstars?|addressable leds?|rgb strips?)\b/i;
 const STRIP_KIND = "an addressable LED strip";
+/** A screen that is touched, by its controller, its everyday name or what a finger does on it. */
+const TOUCH_WORDS = /\b(?:touch[- ]?screens?|touch (?:panels?|displays?|inputs?|controllers?)|gt911|ft[56]\d{3}|cst8\d\d\w*|xpt2046|swip(?:es?|ed|ing)|pinch(?:es|ed|ing)?|two fingers|(?:double[- ]?|long[- ]?)?(?:taps?|tapped|tapping|touch(?:es|ed|ing)?|press(?:es|ed|ing)?|drags?|dragging) (?:on |anywhere on )?(?:the |its )?(?:screen|display)|(?:screen|display)(?: is| gets)? (?:double[- ]?)?(?:tapped|touched|pressed))\b/i;
+const TOUCH_KIND = "a touch screen";
 /** The kind of part a sensor is, in parts.ts's words. */
 const SENSOR_KIND = "an analogue input or sensor";
 
@@ -121,7 +124,7 @@ export function reachOf(text: string): Reach {
   // A part named with its bus (an SSD1306 on I2C, a BME280 on SPI) is that part, said once.
   const beyond = BEYOND.filter(([n, w]) => w.test(text) && !((sensor || screen || strip) && n === "a device on an I2C or SPI bus" && !/\b(?:ds3231|mcp\d{4}\w*|sd cards?|rfid|nfc|eeprom)\b/i.test(text))).map(([n]) => n);
   const unmodelled = [...known.filter((k) => !MODELLED.has(k)), ...beyond];
-  const modelled = [...new Set([...known.filter((k) => MODELLED.has(k)), ...(sensor ? [SENSOR_KIND] : []), ...(strip ? [STRIP_KIND] : [])])];
+  const modelled = [...new Set([...known.filter((k) => MODELLED.has(k)), ...(sensor ? [SENSOR_KIND] : []), ...(strip ? [STRIP_KIND] : []), ...(TOUCH_WORDS.test(text) ? [TOUCH_KIND] : [])])];
   return { modelled, unmodelled: [...new Set(unmodelled)] };
 }
 
@@ -392,7 +395,7 @@ export function noCompiler(board: string, reason: string): Unsupported {
  * Names a program may reach on the pretend board, and names of the same families beyond the ones it has (led5, sw2):
  * such a name is a slip in the program, to be put right there, and never a part the run "does not support".
  */
-const PRETEND_NAME = new RegExp(`^(?:led\\d+|sw\\d+|pwm_?led\\d+|zephyr_user|zephyr_console|zephyr_shell_uart|zephyr_display|led_strip|${PRETEND_SENSORS.map(([a]) => a).join("|")})$`);
+const PRETEND_NAME = new RegExp(`^(?:led\\d+|sw\\d+|pwm_?led\\d+|zephyr_user|zephyr_console|zephyr_shell_uart|zephyr_display|zephyr_touch|led_strip|${PRETEND_SENSORS.map(([a]) => a).join("|")})$`);
 
 export interface SimBuildLimit {
   /** device: a devicetree device the pretend board lacks. console: console or UART input. hostlib: a library this computer lacks. compiler: no C compiler here. */
@@ -474,12 +477,12 @@ export function unmodelledNames(source: string): string[] {
 }
 
 /** What a run can be given, as a reply says it. */
-export const RUN_INPUTS = `press and release sw0 and sw1, set ain0 and ain1 (0 to 3300 mV, at once or as a ramp), give the pretend sensors their readings (${PRETEND_SENSOR_NAMES}) and type lines into the console (name "console")`;
+export const RUN_INPUTS = `press and release sw0 and sw1, set ain0 and ain1 (0 to 3300 mV, at once or as a ramp), give the pretend sensors their readings (${PRETEND_SENSOR_NAMES}) type lines into the console (name "console") and touch the screen of a Zephyr program that listens to a touch panel (name "touch")`;
 
-/** Inputs of a run that the pretend board cannot be given: only buttons, analogue inputs, the pretend sensors and the console can. */
+/** Inputs of a run that the pretend board cannot be given: only buttons, analogue inputs, the pretend sensors, the console and the touch screen can. */
 export function unmodelledInputs(names: string[]): string[] {
   const sensors = new Set(PRETEND_SENSORS.map(([a]) => a));
-  return [...new Set(names.filter((n) => !/^(?:sw\d+|ain\d+|button\d+|console)$/i.test(n.trim()) && !sensors.has(n.trim().split(".")[0]!)))];
+  return [...new Set(names.filter((n) => !/^(?:sw\d+|ain\d+|button\d+|console|touch|screen)$/i.test(n.trim()) && !sensors.has(n.trim().split(".")[0]!)))];
 }
 
 /** The reply for inputs the run cannot give. */

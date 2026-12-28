@@ -1,11 +1,14 @@
 import { appendFile, mkdir, mkdtemp, readFile, readlink, lstat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { addRequirement, canvasState, linkEvidence, recordEvidence, writeReport, writeRequest } from "./canvas.js";
-import { axisTicks, benchData, hideSecrets, isEmulatedBoard, readSignals, slimRun, tidyPaths, writeResultPage, writeSignals } from "./page.js";
+import { axisTicks, benchData, hideSecrets, isEmulatedBoard, readSignals, slimRun, tidyPaths, sayCheck, writeResultPage, writeSignals } from "./page.js";
 import { renderSharePage } from "./share.js";
 import { writeTarget } from "./target.js";
+
+// Whether Zephyr, and with it the boards' everyday names, is on this computer changes nothing here.
+vi.mock(import("./build.js"), async (real) => ({ ...(await real()), boardFullName: () => undefined }));
 
 describe("the workbench page", () => {
   it("shows the request, each requirement's source in the person's words, its result and what was not shown", async () => {
@@ -60,7 +63,7 @@ describe("the workbench page", () => {
     expect(withBoard).toContain('<li class="done"><b>Board build</b><small>nucleo_g431rb, file ready</small></li>');
     // The drawn chip carries the board's name.
     expect(withBoard).toContain('<div class="chip"><b>nucleo_g431rb</b><small>simulated</small></div>');
-    expect(withBoard).toContain('<li class="now"><b>On your board</b><small>copy the file on, then say what you see</small></li>');
+    expect(withBoard).toContain('<li class="now"><b>On your board</b><small>load it, then say what you see</small></li>');
     await linkEvidence(dir, { requirement: "R2", verdict: "pass", note: "bright from across the room", actor: "user" });
     const afterWord = await readFile((await writeResultPage(dir, "blinky", true)).path, "utf8");
     expect(afterWord).toContain("<b>On your board</b><small>1 seen by you</small>");
@@ -480,7 +483,6 @@ describe("the page says what was really done", () => {
     const pending = await pageOf(dir);
     expect(pending).toContain('<li class="wait"><b>Board build</b><small>esp32s3_devkitc/esp32s3/procpu, after the run</small></li>');
     expect(pending).toContain('<div class="chip"><b>esp32s3_devkitc/esp32s3/procpu</b><small>simulated</small></div>');
-    expect(pending).not.toContain("your program");
     const html = await pageOf(dir, { boardBuildBlocked: `No compiler for Xtensa chips is installed on this machine, so the program cannot be built for esp32s3_devkitc/esp32s3/procpu yet. This is not a fault in the program. To do it now run: bash ${os.homedir()}/x/install-zephyr.sh` });
     expect(html).toContain('<li class="na"><b>Board build</b><small>esp32s3_devkitc/esp32s3/procpu: not possible on this computer yet</small></li>');
     expect(html).toContain("<b>On your board</b><small>after a build on a computer that can make it</small>");
@@ -594,5 +596,19 @@ describe("a run that decided nothing", () => {
     html = await readFile((await writeResultPage(dir, "fw", true)).path, "utf8");
     expect(html).toContain('<li class="now"><b>Run</b><small>the build failed; the code has changed since</small></li>');
     expect(html).toContain("The code changed after the last attempt, so it needs running again.");
+  });
+});
+
+describe("a check, as the page says it", () => {
+  it.each([
+    ["pin led0 period_ms: measured 500, required 500 within 2 %", "led0 repeats every 500 ms", "500 ± 2 %"],
+    ["lines matching /^zoom/ count: measured 10, required >= 3", "“zoom” printed 10 times", "at least 3"],
+    ["lines matching /^at 340 400/ count, up to 1500 ms: measured 1, required 1", "“at 340 400” printed 1 time, up to 1500 ms", "1"],
+    ["pin led0 delay_ms to 1 after touch, up to 1500 ms: measured 90.8, required <= 200 (a limit: no tolerance beyond the run's 0.1 ms time step)", "led0 answers in 90.8 ms, going on after touch, up to 1500 ms", "at most 200"],
+    ["pin led0 changes: measured 2, required 2", "led0 changes 2 times", "2"],
+    ["PWM pwm_led0 duty_at_percent at 700 ms: measured 33.3, required 33.3 within 2 % points", "pwm_led0 duty 33.3 % at 700 ms", "33.3 ± 2 % points"],
+  ])("%s", (text, what, asked) => expect(sayCheck(text)).toEqual({ what, asked }));
+  it("leaves any other text as it is", () => {
+    for (const t of ["pin led0 period_ms: measured 500", "pin led0 period_ms: nothing to measure: it never changed.", "the picture shows the coin"]) expect(sayCheck(t)).toBeUndefined();
   });
 });

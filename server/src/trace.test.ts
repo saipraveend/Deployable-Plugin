@@ -511,6 +511,11 @@ describe("the memory a traced image gets", () => {
     // An end below what the image already uses, or one far away, changes nothing.
     expect(trace.imageMemory(headers, 0x20001180, 0x20001000)?.ram.end).toBe(0x20002000);
     expect(trace.imageMemory(headers, 0x20001180, 0x40000000)?.ram.end).toBe(0x20002000);
+    // A screen's pictures in a memory chip of their own: a block beside RAM, which stays as it was.
+    const screen = trace.imageMemory(`${headers}\n  LOAD           0x000000 0xc0000000 0xc0000000 0x00000 0xbb800 RW  0x20`, 0x20001180);
+    expect(screen?.ram).toEqual({ start: 0x20000000, end: 0x20002000 });
+    expect(screen?.extra).toEqual([{ start: 0xc0000000, end: 0xc00bc000 }]);
+    expect(trace.platformText("cortex-m7", screen!, [])).toContain("extra0: Memory.MappedMemory @ sysbus 0xC0000000\n    size: 0xBC000\n");
   });
   it("does not report the processor's own system registers as findings, only as not checked", () => {
     const report = { ran: true, events: [], truncated: false, written: {}, irqsEnabled: [], presetReady: [], unnamed: [{ address: 0xE0042004, op: "write" as const, pc: 0x8000100 }, { address: 0x40009000, op: "read" as const, pc: 0x8000200 }] };

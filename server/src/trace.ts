@@ -537,7 +537,8 @@ export function emulatorCore(core: string | undefined, fpu?: string): string | u
 }
 
 /** The memory an image needs, from its own program headers and its first word (the initial stack pointer). */
-export interface ImageMemory { flash: Region; ram: Region }
+/** `extra`: memories beside the main one that the program writes, such as the chip that keeps a large screen's pictures. */
+export interface ImageMemory { flash: Region; ram: Region; extra?: Region[] }
 
 const up = (n: number, to: number) => Math.ceil(n / to) * to;
 const down = (n: number, to: number) => Math.floor(n / to) * to;
@@ -571,15 +572,19 @@ export function imageMemory(programHeaders: string, initialSp: number, ramEnd?: 
   // Stored parts far apart (internal flash and an external memory) are not one memory: no microcontroller's is this large.
   if (flash.end - flash.start > 0x1000_0000) return undefined;
   // RAM: from the lowest writable address the image uses to the top of its stack.
-  const writable = loads.filter((l) => l.flags.includes("W") && (l.vaddr < flash.start || l.vaddr >= flash.end));
   const top = up(initialSp, 0x1000);
+  const all = loads.filter((l) => l.flags.includes("W") && l.memsz > 0 && (l.vaddr < flash.start || l.vaddr >= flash.end));
+  // Memory far from the stack is another one: the chip beside the main one that keeps a screen's pictures.
+  const near = (l: { vaddr: number }) => Math.abs(l.vaddr - top) < 0x1000_0000;
+  const writable = all.filter(near);
+  const extra = all.filter((l) => !near(l)).map((l) => ({ start: down(l.vaddr, 0x1000), end: up(l.vaddr + l.memsz, 0x1000) })).filter((e) => e.end - e.start <= 0x1000_0000);
   const lowest = writable.length ? Math.min(...writable.map((l) => l.vaddr)) : top - 0x10000;
   const ram = { start: down(Math.min(lowest, top - 0x1000), 0x10000), end: Math.max(top, up(Math.max(0, ...writable.map((l) => l.vaddr + l.memsz)), 0x1000)) };
   // RAM the image does not load but uses (a heap up to the end of RAM): unmapped, its writes would be lost and its
   // reads give 0, and the firmware traced would not be the firmware built.
   if (ramEnd !== undefined && ramEnd > ram.end && ramEnd - ram.start <= 0x1000_0000) ram.end = up(ramEnd, 0x1000);
   if (!(ram.end > ram.start) || ram.end - ram.start > 0x1000_0000) return undefined;
-  return { flash, ram };
+  return { flash, ram, ...(extra.length ? { extra } : {}) };
 }
 
 /** The emulator command that writes each register's starting value (a word, at an address): none when there is none to write. */
@@ -596,6 +601,7 @@ export function platformText(core: string, memory: ImageMemory, regions: Region[
     `cpu: CPU.CortexM @ sysbus\n    cpuType: "${core}"\n    nvic: nvic\n`,
     block("flash", "MappedMemory", memory.flash),
     block("sram", "MappedMemory", memory.ram),
+    ...(memory.extra ?? []).map((e, i) => block(`extra${i}`, "MappedMemory", e)),
     ...regions.map((r, i) => block(`periph${i}`, "ArrayMemory", r)),
   ].join("\n");
 }
