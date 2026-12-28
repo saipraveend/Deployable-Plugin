@@ -6,7 +6,7 @@
 
 <sub>A real run, replayed: an Arduino sketch with Adafruit's own display library, on simulated pins. Request: "A room temperature lamp for my Arduino Uno. Show the temperature on a small OLED and as a colour on a ring of 12 LEDs, blue when cold and red when hot. A button switches between Celsius and Fahrenheit."</sub>
 
-Beta 0.8.1 · Linux, or Windows with WSL · free and open source, [Apache-2.0](LICENSE)
+Beta 0.9.0 · Linux, or Windows with WSL · free and open source, [Apache-2.0](LICENSE)
 
 ## Start
 
@@ -69,7 +69,7 @@ We ran the terminal steps. The other rows follow [Claude Code's own guide](https
 2. **It writes or changes the code**, and runs it on simulated pins with the buttons pressed, the sensors warmed and the commands typed.
 3. **You play with it** on a page beside the chat. Your program runs there: press its buttons, move its sensors, type to it, and watch the screen, the lights and the motors answer. The measured run is there too, to play back.
 4. **Every timing is measured.** Arithmetic on the run decides what passed, not Claude's opinion of its own code. A wrong one is fixed and run again.
-5. **You take it from there.** You get the file for your board with the steps to load it, or the project set up for your editor.
+5. **You take it from there.** You get a page that puts it on your board and shows how full its memory is, or the project set up for your editor.
 
 ### It shows what a change did to your code
 
@@ -85,11 +85,22 @@ Before it edits a project of yours, Claude runs it and keeps that run. After eac
 | **Zephyr** | ✅ With displays, LED strips and sensors | ✅ 1,191 boards from 61 chip makers, compiler included |
 | **ESP-IDF, STM32Cube, PlatformIO, MicroPython, Rust and others** | Not yet. Claude writes the code, and you check it on the board | With the tools you have installed |
 
-Name your board the way you would say it: "Pico 2", "ESP32-S3 DevKitC", "Nucleo G431RB". With the file you get one web page that loads it, with the steps for your board: straight from Chrome or Edge for ESP32 boards and Arduino's GIGA, Portenta H7 and Nicla Vision, by saving it onto the board's USB drive for a Pico, a Nucleo and most boards with a built-in debugger, or with the command for the rest. On Windows, the three Arduino boards need one setting in Device Manager, once: the page shows it, and there is nothing to download.
+Name your board the way you would say it: "Pico 2", "ESP32-S3 DevKitC", "Nucleo G431RB". The page has a button that puts the program on it.
+
+| Your board | How it is loaded | Windows | Mac | Linux |
+|---|---|---|---|---|
+| Raspberry Pi Pico, most Nucleo and Discovery boards, and others that show up as a USB drive | Save the file onto the drive | Nothing to install | Nothing to install | Nothing to install |
+| ESP32 family | From the page, in Chrome or Edge | Usually nothing | Usually nothing | One command, once |
+| Arduino GIGA, Portenta H7, Nicla Vision, and STM32 boards loaded over USB | From the page, in Chrome or Edge | One setting, once | Nothing to install | One command, once |
+| The rest | With the maker's tool, which the page names | The tool | The tool | The tool |
+
+The page sees which computer it is on and shows the steps for that one.
+
+![How full each memory of the board is. A coin toss on an Arduino GIGA fills 34 % of its program memory, 57 % of its working memory and 27 % of its extra memory, with the biggest pieces of each named.](docs/images/inside.png)
 
 **Not simulated:** Wi-Fi, Bluetooth, USB, CAN, motors under load, and anything electrical. The code for them is still written, and Claude says it was not checked.
 
-**Not tried by us yet:** a physical board, macOS, and Windows without WSL. macOS has no simulated run. A pass in simulation is not a pass on hardware, so do not rely on it alone for a device that can hurt someone. [How far each part was tested](docs/DETAILS.md#what-is-supported).
+**Tried on a real board so far:** one, an Arduino GIGA R1 WiFi with its Display Shield, loaded from the page on a Windows computer. **Not tried by us yet:** any other physical board, macOS, and Windows without WSL. macOS has no simulated run. A pass in simulation is not a pass on hardware, so do not rely on it alone for a device that can hurt someone. [How far each part was tested](docs/DETAILS.md#what-is-supported).
 
 ## Good to know
 

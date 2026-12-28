@@ -11,7 +11,7 @@
       "name": "deployable",
       "source": "./plugin",
       "description": "Write, build, run and check firmware from inside your coding agent, held to what you asked for.",
-      "version": "0.8.1"
+      "version": "0.9.0"
     },
     {
       "name": "nordic-docs",

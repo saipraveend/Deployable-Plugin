@@ -20,7 +20,7 @@ import { makeLive } from "./livepage.js";
 import type { LiveAsk } from "./live.js";
 import { RecordingRefused, channelName, readRecording, recordingSignals } from "./recording.js";
 import { declines, partsReadable, personsWords, unaskedKinds } from "./parts.js";
-import { loadSteps, loaderPage } from "./loader.js";
+import { loadSteps, setupFor } from "./loader.js";
 import { boardAbout, buildSignature, firmwareFor, type Firmware, lessonOfBuild, noteBuildFailure, overlayFile, readTarget, traceText, writeTarget } from "./target.js";
 import { Engine, safeArg, type ActionResult } from "./engine.js";
 import { BOARD_PACKS, otherStarterFiles, starterList, starterReply, unknownStarterReply } from "./packs.js";
@@ -48,7 +48,7 @@ import { NOT_SUPPORTED, PRETEND_SENSOR_NAMES, boardToName, contextAsks, hostLimi
 import { qemuMachines } from "./simulate.js";
 import { WorkspaceStore } from "./workspace.js";
 
-export const BRIDGE_VERSION = "0.8.1";
+export const BRIDGE_VERSION = "0.9.0";
 /**
  * The protocol this bench speaks. A studio states the number it needs and
  * does not start a run on a bench below it. Raise both together whenever the conductor comes to rely on
@@ -618,15 +618,18 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
   const asChecks = (given: GivenCheck[] | undefined): SignalCheck[] | undefined =>
     given?.map((c) => ({ ...c, expect: c.measure === "as_before" ? 0 : c.expect ?? (c.min !== undefined && c.max !== undefined ? (c.min + c.max) / 2 : c.min ?? c.max ?? Number.NaN) }) as SignalCheck);
   /**
-   * The words that hand the board's firmware to the person. For a board loaded over USB DFU there is a page with the
-   * firmware in it, which loads the board from Chrome or Edge with nothing installed: that is the first thing they get.
+   * The words that hand the board's firmware to the person: one file, the workbench page itself, with the firmware and
+   * the live board in it. It loads most boards from Chrome or Edge, and shows the steps for this board and computer.
    */
-  const handOver = async (dir: string, board: string, fw: Firmware): Promise<{ files: string; how: string }> => {
-    const name = path.basename(dir);
-    const page = await writeCanvasText(dir, [`load-${name.replace(/[^\w.-]+/g, "-")}.html`], loaderPage({ name, board: boardFullName(board) ?? board, file: `${name.replace(/[^\w.-]+/g, "-")}${path.extname(fw.file)}`, image: await readFile(fw.file), way: fw.way, ...(fw.command ? { command: fw.command.replace(/zephyr\.bin$/, `${name.replace(/[^\w.-]+/g, "-")}.bin`) } : {}) })).catch(() => undefined);
-    if (!page) return { files: fw.file, how: fw.how };
-    const direct = fw.way.kind === "usb" || fw.way.kind === "esp";
-    return { files: `${page}\n(the page that loads the board: the firmware is in it)\nand ${fw.file}\n(the plain file)`, how: `Download ${path.basename(page)} and open it ${direct ? "in Chrome or Edge " : ""}on the computer the board is plugged into. It shows the steps for this board: ${loadSteps(fw.way).map((s) => s.title.toLowerCase()).join(", ")}.${fw.way.kind === "usb" ? " On Windows it needs the board maker's driver once; the page says how." : ""}${direct ? " If it stops, ask the person to press \"Copy the details for Claude\" on it and paste them here." : ""} By hand: ${fw.how}` };
+  const handOver = async (dir: string, fw: Firmware): Promise<{ files: string; how: string }> => {
+    const page = await writePage(dir).catch(() => undefined);
+    if (!page?.one || !page.loads) return { files: fw.file, how: fw.how };
+    const direct = fw.way.kind === "usb" || fw.way.kind === "esp", setup = setupFor(fw.way);
+    const needs = ([["windows", "Windows"], ["mac", "Mac"], ["linux", "Linux"]] as const).map(([o, l]) => { const f = setup[o].first; return `- ${l}: ${setup[o].say}${f ? ` ${[...(f.steps ?? []).map((x, i) => `${i + 1}. ${x}`), f.code ? `Run: ${f.code}` : "", f.after ?? ""].filter(Boolean).join(" ")}` : ""}`; }).join("\n");
+    return {
+      files: `${page.one}\n(one page with everything: the live board, the firmware, and the button that ${direct ? "loads the board" : "saves the firmware file"})\nThe plain firmware file, only if they ask for it: ${fw.file}`,
+      how: `Download ${path.basename(page.one)} and open it ${direct ? "in Chrome or Edge " : ""}on the computer the board is plugged into, then press "Put it on your board". The steps for this board: ${loadSteps(fw.way).map((x) => x.title.toLowerCase()).join(", ")}. ${direct ? "Inside Claude the page cannot reach a USB port: it has to be the downloaded file. " : ""}\nWHAT EACH COMPUTER NEEDS (the page shows the right one by itself). Tell the person the line for theirs, and only that one; if you do not know whether it is a Windows PC, a Mac or Linux, ask them in one line as you send the file:\n${needs}\n${direct ? "If it stops, ask the person to press \"Copy the details for Claude\" on the page and paste them here. " : ""}By hand: ${fw.how}`,
+    };
   };
   const SKETCH_HINT = `\n\nFor the code (Arduino): one folder with a .ino file of the folder's own name, setup() and loop(). verify compiles the sketch itself for this computer and runs it on pretend pins. Name pins by constants (const int ledPin = 13;): checks and inputs take the pin (D13, A0) or that name. Buttons with INPUT_PULLUP: input { name: "D2", active: true } presses it. analogRead: input { name: "A0", millivolts, atMs }. analogWrite, tone and Servo: checks with pwm: "D9" (duty_percent, pwm_period_us, pulse_us). Serial is the console: line checks, and typed input. Screens: Adafruit_SSD1306, LiquidCrystal and LiquidCrystal_I2C; LED strips: Adafruit_NeoPixel, FastLED; DHT reads ambient_temp0 and humidity0; pulseIn gives the echo of distance0 (metres). Other libraries: put them in the project's lib folder. Not run here: Wi-Fi, Bluetooth, other I2C and SPI devices. Keep time with millis(), not long delays, where a button must be answered.`;
   type SignalArgs = { seconds?: number; inputs?: Stimulus[]; checks?: GivenCheck[]; screen?: RunAsk["screen"]; board?: string };
@@ -1009,7 +1012,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         if (!r.ok && opts.connector && !r.report.startsWith(NOT_SUPPORTED)) {
           const board = (await readTarget(dir)).board;
           const fw = board ? await firmwareFor(dir, board).catch(() => undefined) : undefined;
-          const way = fw && board ? await handOver(dir, board, fw) : undefined;
+          const way = fw ? await handOver(dir, fw) : undefined;
           return text(`${r.report}\n\nNothing was flashed. If no board is connected to this machine, the person does this step: ${way ? `send them ${way.files} as an attachment, and tell them: ${way.how}` : "build for their board first (plan with board, then verify), then send them the firmware file"} Record what they then see with requirement_witness.`, true);
         }
         return fromAction(r);
@@ -1690,18 +1693,21 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     return `\n\n${done}`;
   };
   /** A board build that outlived the verify that started it is finished before anything else builds or flashes in that folder. */
-  const resultPage = async (name: string, open: boolean | undefined): Promise<string> => {
-        const dir = await dirOf(name);
+  const writePage = async (dir: string) => {
         // Why a build for the planned board cannot be made on this computer, where that is so: the page says it
         // and does not leave the stage waiting for a build that will not come.
         const t = await readTarget(dir);
         const blocked = t.board && (!t.framework || t.framework === "zephyr") && findZephyr() ? toolchainProblem(t.board)
           : t.board && t.framework === "arduino" && !existsSync(path.join(dir, "platformio.ini")) && !which("arduino-cli") ? `To put it on your ${t.board.replace(/_/g, " ")}, open the sketch in the Arduino IDE and press Upload (arduino-cli is not on this computer).` : undefined;
-        const r = await writeResultPage(dir, path.basename(dir), !opts.connector || (await isChecked(dir)), blocked ? { boardBuildBlocked: blocked } : {});
+        return writeResultPage(dir, path.basename(dir), !opts.connector || (await isChecked(dir)), blocked ? { boardBuildBlocked: blocked } : {});
+  };
+  const resultPage = async (name: string, open: boolean | undefined): Promise<string> => {
+        const dir = await dirOf(name);
+        const r = await writePage(dir);
         const head = `${r.summary}\nWORKBENCH PAGE: ${r.path}`;
         // The live board's program and processor are a file of their own, so that the page stays short to read.
         const liveFiles = r.live ? ` Publish its live board with it, in the same call: this file as index.html and ${r.live.script} as live.js (the project's program compiled, and the processor that runs it, both written by Deployable just now).` : "";
-        const liveSend = r.live ? ` Send ${r.live.one} for that: the same page with its live board inside, in one file.` : "";
+        const liveSend = r.one ? ` Send ${r.one} for that: the same page as one file, with ${[r.live ? "its live board" : "", r.loads ? "the firmware and the button that puts it on their board" : ""].filter(Boolean).join(" and ")} inside.` : "";
         if (!opts.connector) return `${head}\nIt is a complete page: publish it as it is where you can publish pages, or give the person its path.`;
         if (open !== false && !pageOpened.has(dir)) {
           const opener = openerFor(process.platform, r.path);
@@ -1711,7 +1717,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           }
         }
         if (pageOpened.has(dir)) return `${head}\nUpdated; it is open in the person's browser and shows this when they reload it.`;
-        if (pageShown.has(dir)) return `${head}\nSHOW IT AGAIN: publish this updated file, as it is, to the same artifact as before (pass its id and latest version), so the page the person has open updates in place.${liveFiles} Where you sent ${r.live ? "a file" : "the file"} instead, send it again.${liveSend}`;
+        if (pageShown.has(dir)) return `${head}\nSHOW IT AGAIN: publish this updated file, as it is, to the same artifact as before (pass its id and latest version), so the page the person has open updates in place.${liveFiles} Where you sent ${r.one ? "a file" : "the file"} instead, send it again.${liveSend}`;
         pageShown.add(dir);
         return `${head}\nSHOW IT TO THE PERSON NOW, beside the chat. It is a complete HTML page (${Math.round(r.bytes / 1024)} KB) written by Deployable from its record:\n- With a tool that publishes a page from a file (an artifact), publish this file as it is, titled "${r.title}".${liveFiles}\n- Otherwise, with a tool that sends a file for the person to view, send this file to be shown (displayed, not as a download).${liveSend}\n- Otherwise give the person the path.\nDo not rewrite, restyle or summarise it. After each later run, publish the updated file to that same artifact (not a new one each time).`;
   };
@@ -2162,8 +2168,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // Where this computer cannot make a simulated run at all, the person's board is the only place the code runs:
         // the file goes to them, with it said that nothing was checked first.
         const fw = built?.ok && (allPass || !linux) && board && !emulated ? await firmwareFor(dir, board) : undefined;
-        const way = fw && board ? await handOver(dir, board, fw) : undefined;
-        const hand = way ? `\n\nFIRMWARE FOR THE PERSON: ${way.files}\n${linux ? "" : "No simulated run was made on this computer, so nothing about this image has been checked: say that when you send it.\n"}Send the person the page (the first file; the plain file too if they ask for it) as an attachment in your reply now, with your tool for sending files: a path on this machine is no use to them, and on a cloud machine the file is lost when the session ends. If you have no way to send a file, say so plainly. Tell them how to put it on the board: ${way.how} Then ask what they see, and record it with requirement_witness.` : built?.ok && emulated ? `\n\n${board} is an emulated board: its image is built, and there is no board to copy it to. Do not ask the person to load it or what they see. Where Deployable has a starter for this board (starter without a board lists them), simulate runs the image in the emulator and returns what it prints.` : built?.ok && sim.notSupported ? "\n\nThe image for the board is built, and no simulated run decided anything about it (above)."
+        const way = fw ? await handOver(dir, fw) : undefined;
+        const hand = way ? `\n\nFIRMWARE FOR THE PERSON: ${way.files}\n${linux ? "" : "No simulated run was made on this computer, so nothing about this image has been checked: say that when you send it.\n"}${/being made/.test(lively) ? "First call result_page once, so that the live board is in the page too; then send" : "Send"} the person that page as an attachment in your reply, with your tool for sending files, even where the page is also published as an artifact: a path on this machine is no use to them, and on a cloud machine the file is lost when the session ends. If you have no way to send a file, say so plainly. Tell them how to put it on the board: ${way.how} Then ask what they see, and record it with requirement_witness.` : built?.ok && emulated ? `\n\n${board} is an emulated board: its image is built, and there is no board to copy it to. Do not ask the person to load it or what they see. Where Deployable has a starter for this board (starter without a board lists them), simulate runs the image in the emulator and returns what it prints.` : built?.ok && sim.notSupported ? "\n\nThe image for the board is built, and no simulated run decided anything about it (above)."
           : built?.ok && !allPass ? `\n\nThe image for the board is built, but not every check passed: ${failedHere ? "fix the code" : "fix the checks that were not judged"} and verify again before the person puts it on their board.` : "";
         const late = boardResult.late ? `\n\nBUILD for ${board}: ${boardResult.late}` : "";
         // The result comes first, in one line a reader cannot miss; the detail follows.

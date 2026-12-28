@@ -16,10 +16,12 @@ import path from "node:path";
 import { STEP_NAME, canvasState, stepName, readEvidenceOutput, readRequest, type Evidence, type EvidenceLevel, type Link, type RequestRecord, type RequirementStatus, type RequirementView } from "./canvas.js";
 import { cleanDeep, cleanOutput, hasHidden, revealHidden } from "./clean.js";
 import { parseStated, refsOf, type Stated } from "./rules.js";
-import { canvasPath, canvasPathForRead, readRegular, writeWhole } from "./safefs.js";
+import { canvasPath, canvasPathForRead, readRegular, readRegularBytes, writeWhole } from "./safefs.js";
 import { hideSecretValues } from "./experience.js";
 import { firmwareFor, readTarget } from "./target.js";
-import { loadSteps } from "./loader.js";
+import { FOOTPRINT_CSS, FOOTPRINT_JS, footprintOf, footprintView } from "./footprint.js";
+import { LOAD_CSS, loadSection } from "./loader.js";
+import { boardFullName } from "./build.js";
 import type { BoardPins, CheckResult, SignalRun } from "./signals.js";
 import { SENSOR_CHANNELS, lineText } from "./signals.js";
 import { LIVE_CSS, LIVE_PAGE_JS, isLiveRecord, liveView, type LiveParts, type LiveRecord } from "./livepage.js";
@@ -451,7 +453,7 @@ async function hasFirmware(dir: string): Promise<boolean> {
 /** The last lines of a step's output, as a console on the page shows them. */
 const lastLines = (text: string, n: number): string => text.trim().split("\n").filter((l) => l.trim() && l.length < 300).slice(-n).join("\n");
 
-export async function writeResultPage(dir: string, projectName: string, checked: boolean, facts: PageFacts = {}): Promise<{ path: string; summary: string; title: string; bytes: number; /** The live board: its script beside the page, and the page with it inside, in one file. */ live?: { script: string; one: string } }> {
+export async function writeResultPage(dir: string, projectName: string, checked: boolean, facts: PageFacts = {}): Promise<{ path: string; summary: string; title: string; bytes: number; /** The person's own copy, one file with the live board and the firmware in it. */ one?: string; /** Whether that copy loads the board. */ loads?: boolean; /** The live board's script, beside the page. */ live?: { script: string } }> {
   const [state, request, savedFile, target, code] = await Promise.all([canvasState(dir), readRequest(dir), readSignals(dir), readTarget(dir), sources(dir)]);
   const files = code.files;
   const tidy = pathTidier(dir, os.homedir());
@@ -499,6 +501,8 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   const boardBuilds = here.filter((e) => e.kind === "build" && typeof e.detail.board === "string" && !/^native_/.test(String(e.detail.board)));
   const boardBuild = boardBuilds.at(-1);
   const boardName = boardBuild ? String(boardBuild.detail.board) : target.board;
+  /** The board by its everyday name, where Zephyr is here to give it. */
+  const boardSaid = boardName ? boardFullName(boardName) ?? boardName : "";
   const emulatedBoard = boardName ? isEmulatedBoard(boardName) : false;
   const buildFresh = Boolean(boardBuild?.ok && boardBuild.fingerprint === state.fingerprint);
   const firmware = buildFresh && !emulatedBoard ? await hasFirmware(dir) : false;
@@ -532,10 +536,10 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     stages.push({ name: "On your board", state: onHardware ? "done" : fresh || programmed || read ? "now" : "wait", note: recorded ? `${recorded} shown by what the board did` : seen ? `${seen} seen by you` : read ? "its serial output was read" : programmed ? "programmed: say what you see" : fresh ? "put the build on it, then say what you see" : "after the build" });
   } else if (boardName) {
     stages.push(blocked
-      ? { name: "Board build", state: "na", note: `${sketch ? boardName.replace(/_/g, " ") : boardName}: not possible on this computer yet` }
-      : { name: "Board build", state: !boardBuild ? "wait" : !boardBuild.ok ? "bad" : buildFresh ? "done" : "now", note: !boardBuild ? `${boardName}, after the run` : !boardBuild.ok ? `${boardName}: failed` : !buildFresh ? `${boardName}, out of date` : emulatedBoard ? `${boardName}, an emulated board` : firmware ? `${boardName}, file ready` : `${boardName}, built` });
+      ? { name: "Board build", state: "na", note: `${sketch ? boardName.replace(/_/g, " ") : boardSaid}: not possible on this computer yet` }
+      : { name: "Board build", state: !boardBuild ? "wait" : !boardBuild.ok ? "bad" : buildFresh ? "done" : "now", note: !boardBuild ? `${boardSaid}, after the run` : !boardBuild.ok ? `${boardSaid}: failed` : !buildFresh ? `${boardSaid}, out of date` : emulatedBoard ? `${boardSaid}, an emulated board` : firmware ? `${boardSaid}, file ready` : `${boardSaid}, built` });
     // An emulated board is a program on this computer: there is no board to carry a file to.
-    if (!emulatedBoard) stages.push({ name: "On your board", state: onHardware ? "done" : buildFresh ? "now" : "wait", note: recorded ? `${recorded} shown by a recording` : seen ? `${seen} seen by you` : firmware ? "copy the file on, then say what you see" : buildFresh ? "program it, then say what you see" : blocked ? "after a build on a computer that can make it" : "after the build" });
+    if (!emulatedBoard) stages.push({ name: "On your board", state: onHardware ? "done" : buildFresh ? "now" : "wait", note: recorded ? `${recorded} shown by a recording` : seen ? `${seen} seen by you` : firmware ? "load it, then say what you see" : buildFresh ? "program it, then say what you see" : blocked ? "after a build on a computer that can make it" : "after the build" });
   }
 
   const ran = Boolean(saved) || Boolean(emuRun) || reqs.some((r) => r.links.length);
@@ -573,8 +577,8 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     // With no board named there is no firmware to try: the person is told what it takes, not sent to a board.
     : manualOpen.length && !boardName && !framework ? `${manualOpen.map((r) => r.id).join(", ")} can only be checked on a real board. Tell Claude which board you have to get a firmware file for it, then check ${manualOpen.length === 1 ? "it" : "them"} there.`
     : manualOpen.length ? `Check ${manualOpen.map((r) => r.id).join(", ")} at the board yourself, and tell Claude what you see.`
-    : boardBuild && !boardBuild.ok ? `The build for ${boardName} failed; Claude is looking at why.`
-    : buildFresh && !emulatedBoard && !onHardware ? (firmware ? `Copy the firmware file onto ${boardName}, then tell Claude what you see.` : `Program ${boardName} with this build, then tell Claude what you see.`)
+    : boardBuild && !boardBuild.ok ? `The build for ${boardSaid} failed; Claude is looking at why.`
+    : buildFresh && !emulatedBoard && !onHardware ? (firmware ? `Put it on your ${boardSaid} (the steps are below), then tell Claude what you see.` : `Program ${boardSaid} with this build, then tell Claude what you see.`)
     : !framework && !emuRun && !boardName && total > 0 && passed === total
       ? (typeof unsupportedBoard === "string" && unsupportedBoard
         ? `Everything asked for was shown in simulation. Zephyr has no board named ${tidy(cleanOutput(unsupportedBoard)).slice(0, 60)}: tell Claude its Zephyr name, or build the image with your own board files.`
@@ -584,9 +588,18 @@ export async function writeResultPage(dir: string, projectName: string, checked:
 
   // ── Putting it on the board ──
   // Once the image is built from this code and nothing failed: how it gets onto their board, step by step.
-  const fw = firmware && boardName && !failed && !stale && ran ? await firmwareFor(dir, boardName).catch(() => undefined) : undefined;
-  const steps = !fw ? [] : [{ title: "Open the page Claude gives you", text: `Its name starts with “load-”. Open it ${fw.way.kind === "usb" || fw.way.kind === "esp" ? "in Chrome or Edge " : ""}on the computer your board is plugged into. The firmware is inside it.` }, ...loadSteps(fw.way)];
-  const loadView = steps.length ? `<section class="load"><h2>Put it on your board</h2><ol>${steps.map((s, i) => `<li><b>${i + 1}</b><p><strong>${show(s.title)}.</strong> ${show(s.text)}</p></li>`).join("")}</ol><p class="quiet">Then tell Claude what you see. Only that shows it works on the real board.</p></section>` : "";
+  // On a computer that makes no simulated run (a Mac), the board is the only place the code runs: it is offered as it is.
+  const fw = firmware && boardName && !failed && !stale && (ran || process.platform !== "linux") ? await firmwareFor(dir, boardName).catch(() => undefined) : undefined;
+  const plain = name.replace(/[^\w.-]+/g, "-").replace(/^[.-]+/, "") || "firmware";
+  const oneName = `${/^(?:result|live|index)$/i.test(plain) ? `${plain}-board` : plain}.html`;
+  const image = fw ? await readRegularBytes(fw.file, 32 * 1024 * 1024).catch(() => undefined) : undefined;
+  const loading = fw && boardName ? { name, board: boardFullName(boardName) ?? boardName.replace(/_/g, " "), way: fw.way, one: oneName, ...(fw.command ? { command: fw.command.replace(/(\S+)\.bin$/, `${plain}.bin`) } : {}) } : undefined;
+  const shown = loading ? loadSection(loading) : undefined;
+  const whole = loading && image ? loadSection({ ...loading, image, file: `${plain}${path.extname(fw!.file)}` }) : undefined;
+
+  // ── What it takes on the chip ──
+  const print = firmware && boardName ? await footprintOf(dir, (await readEvidenceOutput(dir, boardBuild!.id)) ?? "", Boolean(sketch)).catch(() => undefined) : undefined;
+  const insideView = print ? footprintView(print, target.part || (boardFullName(boardName!) ?? boardName!.replace(/_/g, " ")), (t) => show(t)) : "";
 
   // ── The requirements view ──
   // What Claude said you saw at the board, where Deployable could not ask you yourself: shown as that, and not counted.
@@ -650,7 +663,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   // Beside a simulated run, what the board itself sent has its own place, so that the two are never taken for each other.
   const heard = framework ? undefined : here.findLast((e) => e.kind === "serial");
   const boardSent = heard ? `<section class="band pcbband" aria-label="Your board"><div class="bench idle">
-<div class="board"><span class="silk">${esc(`your board${boardName ? ` · ${boardName}` : ""} · not simulated`)}</span>
+<div class="board"><span class="silk">${esc(`your board${boardName ? ` · ${boardSaid}` : ""} · not simulated`)}</span>
 ${await termOf(heard, "Serial output read from the board", 14)}
 <p class="silk-note">This is what the board itself sent. Where a check times these lines, the times are when each line reached this computer (host arrival times, with the USB link's own jitter), not the board's own clock.</p>
 </div></div></section>` : "";
@@ -666,7 +679,7 @@ ${await termOf(emuRun, "What the program printed", 14)}
     // Nothing is simulated for this framework: the bench is the person's own board, and what was read from it.
     const read = here.findLast((e) => e.kind === "serial");
     bench = `<section class="band pcbband" aria-label="Your board"><div class="bench idle">
-<div class="board"><span class="silk">${esc(`your board${boardName ? ` · ${boardName}` : ""} · ${framework}`)}</span>
+<div class="board"><span class="silk">${esc(`your board${boardName ? ` · ${boardSaid}` : ""} · ${framework}`)}</span>
 ${read ? await termOf(read, "Serial output read from the board", 14) : ""}
 <p class="silk-note">${read ? "This is what the board itself sent. Nothing here was simulated. Where a check times these lines, the times are when each line reached this computer (host arrival times, with the USB link's own jitter), not the board's own clock." : `Deployable does not simulate ${esc(framework)} code. What the board prints, a capture of its pins and what you see there are shown here once the code is on it.`}</p>
 </div></div></section>`;
@@ -679,7 +692,7 @@ ${read ? await termOf(read, "Serial output read from the board", 14) : ""}
     const ins = shown.filter((x) => x.k === "btn" || x.k === "ain" || x.k === "sen").map((x) => `<div class="lane">${part(x)}<span class="tr" data-n="${esc(x.n)}"></span></div>`).join("");
     const outs = shown.filter((x) => x.k === "led" || x.k === "pwm").map((x) => `<div class="lane"><span class="tr" data-n="${esc(x.n)}"></span>${part(x)}</div>`).join("");
     // The chip is the planned board's, whether or not it has been built for yet.
-    const chip = sketch ? (boardName ?? "your sketch").replace(/_/g, " ") : boardName ?? "your program";
+    const chip = sketch ? (boardName ?? "your sketch").replace(/_/g, " ") : boardSaid || "your program";
     // Drawn as a ring where the person's words, or the sketch, call it one.
     const ring = (n: number) => n >= 6 && n <= 60 && /\bring\b/i.test(words);
     const onBoard = run?.level === "hardware";
@@ -706,7 +719,7 @@ ${data ? `<div class="scope"><div class="controls"><button type="button" id="pla
   const live = saved && !framework && !stopped ? await readLive(dir, state.fingerprint) : undefined;
   if (live?.parts && data) {
     const colours = new Map(data.x.flatMap((x) => (x.c ? [[x.n, x.c] as [string, string]] : [])));
-    const view = liveView({ ...cleanDeep(live), parts: live.parts as LiveParts }, { chip: sketch ? (boardName ?? "your sketch").replace(/_/g, " ") : boardName ?? "your program", ...(boardName && !emulatedBoard ? { board: boardName } : {}), ...(target.part && boardName && !emulatedBoard ? { own: target.part } : {}), colours, ring: () => false }, esc);
+    const view = liveView({ ...cleanDeep(live), parts: live.parts as LiveParts }, { chip: sketch ? (boardName ?? "your sketch").replace(/_/g, " ") : boardSaid || "your program", ...(boardName && !emulatedBoard ? { board: boardName } : {}), ...(target.part && boardName && !emulatedBoard ? { own: target.part } : {}), colours, ring: () => false }, esc);
     bench = bench.replace('<div class="bench">', () => `${view}<p class="wrap quiet" id="lwhy" hidden></p><div class="bench" id="replay">`);
   } else if (live?.why && data) bench = bench.replace(/<\/section>$/, () => `<p class="wrap quiet">No live board on this page: ${esc(live.why!)}.</p></section>`);
   const playable = Boolean(live?.parts && data);
@@ -757,7 +770,7 @@ p{margin:0}
 .legend .ok::before{background:var(--ok)}.legend .bad::before{background:var(--bad)}.legend .todo::before{background:var(--todo)}
 .rail{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(var(--n,4),minmax(0,1fr));gap:6px}
 .rail li{border-top:3px solid var(--line);padding:7px 2px 0;display:grid;gap:0}
-.rail b{font-size:14px}.rail small{font-size:13px;color:var(--mute);line-height:1.35}
+.rail li{overflow-wrap:anywhere}.rail b{font-size:14px}.rail small{font-size:13px;color:var(--mute);line-height:1.35}
 .rail .na{border-top-style:dashed}.rail .na b{color:var(--mute);font-weight:500}
 .rail .done{border-color:var(--ok)}.rail .bad{border-color:var(--bad)}.rail .now{border-color:var(--acc)}.rail .wait b{color:var(--mute);font-weight:500}
 .rail .done b::before{content:"✓ ";color:var(--ok)}.rail .bad b::before{content:"! ";color:var(--bad)}
@@ -812,7 +825,6 @@ p{margin:0}
 .checks li{padding-left:1.4em;text-indent:-1.4em}.checks li::before{content:"·";display:inline-block;width:1.4em;text-indent:0;font-weight:700}
 .checks .ok::before{content:"✓";color:var(--ok)}.checks .bad{color:var(--bad)}.checks .bad::before{content:"✗"}
 .measured .ok::before{color:#5fd394}.measured .bad{color:#ff8a80}.measured{color:#dce6ff}
-.load ol{list-style:none;margin:0 0 10px;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:12px}.load li{background:var(--soft);border-radius:12px;padding:14px 16px;display:flex;gap:12px}.load li b{flex:none;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;background:var(--acc);color:var(--bg);font-size:14px}.load p+p{margin-top:4px}.load code{font:13px var(--mono);overflow-wrap:anywhere}
 .tabs{display:flex;gap:2px;border-bottom:1px solid var(--line);margin-top:26px;overflow-x:auto}
 [role=tab]{font:600 15px var(--sans);color:var(--mute);background:none;border:0;border-bottom:3px solid transparent;padding:10px 14px;min-height:46px;cursor:pointer;white-space:nowrap}
 [role=tab][aria-selected=true]{color:var(--ink);border-color:var(--acc)}
@@ -847,7 +859,7 @@ footer{color:var(--mute);font-size:13px;padding-block:0 32px}
 @media (max-width:900px){.bench{grid-template-columns:minmax(0,1fr)}.rail.six{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media (max-width:540px){.rail{grid-template-columns:repeat(2,minmax(0,1fr))}.pcb,.pcb.noin{grid-template-columns:minmax(0,1fr)}.col{grid-auto-flow:column;justify-content:center;grid-auto-columns:68px}.tr{display:none}.lane{min-height:0}.mcu{justify-self:center}.log li{grid-template-columns:3.2em minmax(0,1fr)}.log li>span,.log time{grid-column:2}}
 @media (prefers-reduced-motion:reduce){.rail .now b::after{animation:none}}
-${LIVE_CSS}</style>
+${LIVE_CSS}${shown ? LOAD_CSS : ""}${insideView ? FOOTPRINT_CSS : ""}</style>
 </head>
 <body>
 <header class="wrap top">
@@ -856,10 +868,11 @@ ${LIVE_CSS}</style>
 ${tally.length ? `<div><div class="tally" role="img" aria-label="${esc(tally.map(([n, , w]) => `${n} ${w}`).join(", "))}">${tally.map(([n, c]) => `<i class="${c}" style="width:${((100 * n) / total).toFixed(2)}%"></i>`).join("")}</div><p class="legend">${tally.map(([n, c, w]) => `<span class="${c}"><b>${n}</b> ${w}</span>`).join("")}${notChecked.length ? `<span class="idle apart"><b>${notChecked.length}</b> not checked by Deployable</span>` : ""}</p></div>` : notChecked.length ? `<p class="legend"><span class="idle apart"><b>${notChecked.length}</b> not checked by Deployable</span></p>` : ""}
 <ol class="rail${stages.length > 4 ? " six" : ""}" style="--n:${stages.length}">${stages.map((s) => `<li class="${s.state}"><b>${s.name}</b><small>${show(s.note)}</small></li>`).join("")}</ol>
 ${next ? `<p class="next"><b>Next</b> · ${show(next)}</p>` : ""}
+${shown ? `<p class="jump"><a class="go" href="#load">Put it on your board</a></p>` : ""}
 </header>
 ${bench}${boardSent}
 <main class="wrap">
-${beforeAfter}${loadView}
+${beforeAfter}${shown?.html ?? ""}${insideView}
 <div class="tabs" role="tablist">${tab("reqs", "Requirements", total + notChecked.length, true)}${tab("code", "Code", files.length, false)}${tab("log", "Log", state.evidence.length, false)}</div>
 <section class="view" id="v-reqs" role="tabpanel" aria-labelledby="t-reqs">${reqView}</section>
 <section class="view" id="v-code" role="tabpanel" aria-labelledby="t-code" hidden>${codeView}</section>
@@ -867,7 +880,7 @@ ${beforeAfter}${loadView}
 </main>
 <footer class="wrap">Written by Deployable from its record of builds and runs at <time datetime="${writtenAt}">${writtenAt.slice(0, 16).replace("T", " ")} UTC</time>. “Passed” means the named run showed it, not that the firmware is proved correct.</footer>
 ${data ? `<script type="application/json" id="run">${jsonForPage(data)}</script>` : ""}
-${playable ? LIVE_TAG : ""}<script>${PAGE_SCRIPT.replace(/\}$/, () => (playable ? `${LIVE_PAGE_JS}}` : "}"))}</script>
+${playable ? LIVE_TAG : ""}<script>${PAGE_SCRIPT.replace(/\}$/, () => (playable ? `${LIVE_PAGE_JS}}` : "}"))}</script>${insideView ? `<script>${FOOTPRINT_JS}</script>` : ""}${shown?.script ?? ""}
 </body>
 </html>
 `;
@@ -876,9 +889,14 @@ ${playable ? LIVE_TAG : ""}<script>${PAGE_SCRIPT.replace(/\}$/, () => (playable 
   await writeWhole(out, html);
   const beside = playable ? await canvasPathForRead(dir, "live.js") : undefined;
   const script = beside ? await readRegular(beside, 32 * 1024 * 1024).catch(() => undefined) : undefined;
+  // The person's own copy: everything in one file, the live board and the firmware included.
   let one: string | undefined;
-  if (script !== undefined) await writeWhole((one = await canvasPath(dir, "live.html")), html.replace(LIVE_TAG, () => `<script>${script}</script>`));
-  return { path: out, summary, title: `${name} workbench`, bytes: Buffer.byteLength(html), ...(beside && one ? { live: { script: beside, one } } : {}) };
+  if (script !== undefined || whole) {
+    let all = script === undefined ? html : html.replace(LIVE_TAG, () => `<script>${script}</script>`);
+    if (whole) all = all.replace(shown!.html, () => whole.html).replace(shown!.script, () => whole.script);
+    await writeWhole((one = await canvasPath(dir, oneName)), all);
+  }
+  return { path: out, summary, title: `${name} workbench`, bytes: Buffer.byteLength(html), ...(one ? { one, loads: Boolean(whole) } : {}), ...(beside && script !== undefined ? { live: { script: beside } } : {}) };
 }
 
 const LIVE_TAG = `<script src="live.js"></script>`;

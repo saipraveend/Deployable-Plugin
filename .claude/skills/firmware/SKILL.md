@@ -116,7 +116,8 @@ One call: folder, the person's words exactly, their answers, the statements, the
 Every reply from plan, verify, requirement_witness and result_page that writes the page gives `WORKBENCH PAGE:
 <path>` and says how to show it. The page is the person's view of the work: the request, each requirement with its
 source in their words and its result, the board running their program live (they press its buttons, move its sensors
-and type to it), the checked run to play back, the code and the log. Show it as soon as plan passes, before writing code, so the person can confirm the list.
+and type to it), the checked run to play back, and, once it is built for their board, the button that puts it there and
+how full each memory of the chip is, the code and the log. Show it as soon as plan passes, before writing code, so the person can confirm the list.
 
 - **With an artifact tool that publishes from files** (`publish_files`): read the file, then publish it as it is,
   `files: [{ "as": "index.html", "path": "<the path>" }]`, with the title the reply gives (`<project> workbench`) and
@@ -129,7 +130,7 @@ and type to it), the checked run to play back, the code and the log. Show it as 
   do: it updates when they reload it.
 - **The live board** comes with a run whose checks pass, in a file beside the page. Publish both in the same call:
   `files: [{ "as": "index.html", "path": "<the page>" }, { "as": "live.js", "path": "<live.js>" }]`. Where you send a
-  file, send `live.html`, which has both in one. If the reply says it is still being made, call `result_page` once and
+  file, send `<project>.html`, which has everything in one. If the reply says it is still being made, call `result_page` once and
   show the page again. Tell the person they can play with it now: it is the best way for them to see whether the
   program does what they meant. It runs their code on a stand-in processor in the page, not on their board's chip, and
   it decides no requirement.
@@ -300,12 +301,20 @@ Read the reply:
 
 ## 6. The person's board
 
-When the board build succeeded and every check passed, the reply gives **FIRMWARE FOR THE PERSON**: a page named
-`load-<project>.html` with the firmware in it. Send that page as an attachment with your tool for sending files, and
-tell them its steps in the reply's own words. For an ESP32, and for an STM32 or Arduino board loaded over USB, the page
-loads the board itself from Chrome or Edge, with nothing to install (on Windows some boards need their maker's driver
-once; the page offers it). For a board that shows up as a USB drive it saves the file to copy there. If loading stops,
-ask them to press "Copy the details for Claude" on the page and paste them, and go by those: they say how far it came.
+When the board build succeeded and every check passed, the reply gives **FIRMWARE FOR THE PERSON**: one page,
+`<project>.html`, with everything in it: the live board, the firmware, the button that puts it on their board and how
+full each memory of the chip is. Send that file as an attachment with your tool for sending files, also where you
+published the page: inside Claude a page cannot reach a USB port, so it is the downloaded file that loads the board.
+
+- **Say what their computer needs.** The reply has a line each for Windows, Mac and Linux. Give the person the one for
+  the computer their board is plugged into, step by step in the reply's words, and leave the others out. If you do not
+  know which it is, ask in one line as you send the file. For most boards that line is "nothing to install".
+- An ESP32, and an STM32 or Arduino board loaded over USB, is loaded by the page itself from Chrome or Edge. For a board
+  that shows up as a USB drive the page saves the file to copy there.
+- If loading stops, ask them to press "Copy the details for Claude" on the page and paste them, and go by those: they
+  say how far it came. A board that was found and then does not answer on Windows is waiting for its driver: the steps
+  for Windows are the cure, and nothing is wrong with the board. Never tell them to turn a protection of Windows off.
+
 Where the board is plugged into this machine, `flash` programs it instead; the person is asked to allow that every
 time. Then ask what they see, requirement by
 requirement, and record each answer with `requirement_witness` (`verdict` as they said it, `note` in their words);

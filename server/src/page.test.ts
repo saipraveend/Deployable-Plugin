@@ -1,11 +1,14 @@
 import { appendFile, mkdir, mkdtemp, readFile, readlink, lstat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { addRequirement, canvasState, linkEvidence, recordEvidence, writeReport, writeRequest } from "./canvas.js";
 import { axisTicks, benchData, hideSecrets, isEmulatedBoard, readSignals, slimRun, tidyPaths, writeResultPage, writeSignals } from "./page.js";
 import { renderSharePage } from "./share.js";
 import { writeTarget } from "./target.js";
+
+// Whether Zephyr, and with it the boards' everyday names, is on this computer changes nothing here.
+vi.mock(import("./build.js"), async (real) => ({ ...(await real()), boardFullName: () => undefined }));
 
 describe("the workbench page", () => {
   it("shows the request, each requirement's source in the person's words, its result and what was not shown", async () => {
@@ -60,7 +63,7 @@ describe("the workbench page", () => {
     expect(withBoard).toContain('<li class="done"><b>Board build</b><small>nucleo_g431rb, file ready</small></li>');
     // The drawn chip carries the board's name.
     expect(withBoard).toContain('<div class="chip"><b>nucleo_g431rb</b><small>simulated</small></div>');
-    expect(withBoard).toContain('<li class="now"><b>On your board</b><small>copy the file on, then say what you see</small></li>');
+    expect(withBoard).toContain('<li class="now"><b>On your board</b><small>load it, then say what you see</small></li>');
     await linkEvidence(dir, { requirement: "R2", verdict: "pass", note: "bright from across the room", actor: "user" });
     const afterWord = await readFile((await writeResultPage(dir, "blinky", true)).path, "utf8");
     expect(afterWord).toContain("<b>On your board</b><small>1 seen by you</small>");

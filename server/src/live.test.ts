@@ -85,7 +85,7 @@ describe("the live board", () => {
     // The recorded run stays on the page, and is what shows where the live board cannot run.
     expect(html).toContain('<div class="bench" id="live" hidden>');
     expect(html).toContain('<div class="bench" id="replay">');
-    const one = await readFile(r.live!.one, "utf8");
+    const one = await readFile(r.one!, "utf8");
     expect(one).not.toContain('src="live.js"');
     expect(one).toContain("globalThis.DEPLOYABLE_LIVE = {");
     // Code changed since: the live board is of other code, and leaves the page.
