@@ -54,10 +54,11 @@ describe("what a failed build for the pretend board failed on", () => {
     expect(simBuildLimit("error: '__device_dts_ord_DT_N_ALIAS_ambient_temp0_ORD' undeclared here")).toBeUndefined();
     expect(unmodelledNames("DEVICE_DT_GET(DT_ALIAS(ambient_temp0)); DEVICE_DT_GET(DT_ALIAS(accel0)); DEVICE_DT_GET(DT_CHOSEN(zephyr_console));")).toEqual([]);
   });
-  it("a chosen display", () => {
-    const l = simBuildLimit("error: '__device_dts_ord_DT_N_CHOSEN_zephyr_display_ORD' undeclared");
-    expect(l).toMatchObject({ kind: "device", name: "zephyr_display" });
-    expect(simBuildLimitText(l!)).toContain("#if DT_HAS_CHOSEN(zephyr_display)");
+  it("a chosen device; the chosen display is one the pretend board has", () => {
+    const l = simBuildLimit("error: '__device_dts_ord_DT_N_CHOSEN_zephyr_canbus_ORD' undeclared");
+    expect(l).toMatchObject({ kind: "device", name: "zephyr_canbus" });
+    expect(simBuildLimitText(l!)).toContain("#if DT_HAS_CHOSEN(zephyr_canbus)");
+    expect(simBuildLimit("error: '__device_dts_ord_DT_N_CHOSEN_zephyr_display_ORD' undeclared")).toBeUndefined();
   });
   it("a name of the pretend board itself is the program's to fix, not a limit", () => {
     expect(simBuildLimit("error: '__device_dts_ord_DT_N_ALIAS_led0_ORD' undeclared")).toBeUndefined();
@@ -133,30 +134,37 @@ describe("the kinds of part a simulated run sees", () => {
     expect(r.reach).toEqual({ modelled: ["an analogue input or sensor"], unmodelled: [] });
     expect(requirementReach("Turn the fan on when the accelerometer reads more than 2 g").verdict).toBe("modelled");
   });
-  it("a bus with no sensor on it, or with a display's chip, is not modelled", () => {
+  it("a bus with no sensor, screen or strip on it is not modelled", () => {
     const r = requirementReach("Write the count to the EEPROM over I2C every minute");
     expect(r.verdict).toBe("unsupported");
     expect(r.why).toMatch(/a device on an I2C or SPI bus/);
-    expect(reachOf("Read the BME280 and show it on the SSD1306 over I2C").unmodelled).toContain("a device on an I2C or SPI bus");
+    expect(reachOf("Read the BME280 and show it on the SSD1306 over I2C")).toEqual({ modelled: ["a display", "an analogue input or sensor"], unmodelled: [] });
+    expect(reachOf("Show the time from the DS3231 over I2C on the OLED").unmodelled).toContain("a device on an I2C or SPI bus");
   });
   it("typed commands are read by the pretend console, so they are modelled", () => {
     expect(requirementReach("Typing 'led on' on the console turns the LED on and prints OK").verdict).toBe("modelled");
     expect(reachOf("Echo each typed character back on the console").unmodelled).toEqual([]);
   });
   it.each([
-    ["Show the count on the OLED display", "a display"],
+    ["Show the count on the 7-segment display", "a segment or character display"],
+    ["Show the count on a 16x2 character LCD", "a segment or character display"],
+    ["Go to the next page when the touchscreen is tapped", "touch input"],
     ["Send a CAN frame with id 0x123 every 100 ms", "a CAN bus"],
     ["Enumerate as a USB HID keyboard", "USB"],
     ["Advertise over Bluetooth", "a radio or network link"],
     ["Keep the counter across resets in NVS", "stored settings"],
     ["Enter deep sleep between samples", "a low-power mode"],
     ["Feed the watchdog every 500 ms", "a watchdog"],
-    ["Set the WS2812 LED strip to red", "an addressable LED strip"],
     ["Count the pulses of the rotary encoder", "an encoder"],
     ["Spin the stepper motor one turn", "a motor"],
   ])("%s: not modelled (%s)", (words, kind) => expect(reachOf(words).unmodelled).toContain(kind));
+  it.each([
+    ["Show the count on the OLED display", "a display"], ["Show the count on an SSD1306 over I2C", "a display"], ["Draw a gauge with LVGL on the ILI9341", "a display"],
+    ["Set the WS2812 LED strip to red", "an addressable LED strip"], ["Run a rainbow around a ring of 12 NeoPixels", "an addressable LED strip"],
+  ])("%s: modelled (%s)", (words, kind) => { const r = reachOf(words); expect(r.modelled).toContain(kind); expect(r.unmodelled).toEqual([]); });
+  it("a segment display is not the screen of pixels a run has", () => expect(reachOf("Show the count on the 7-segment display").modelled).not.toContain("a display"));
   it("a requirement that speaks of both is mixed: the agent decides, by the rule's note", () => {
-    expect(requirementReach("Read the BME280 over I2C and show the temperature on the OLED display").verdict).toBe("mixed");
+    expect(requirementReach("Read the BME280 over I2C and send the temperature in a CAN frame").verdict).toBe("mixed");
   });
   it("a time outside what a run measures cannot be decided by one", () => {
     expect(milliseconds("3600", "s")).toBe(3_600_000);
@@ -170,6 +178,7 @@ describe("the kinds of part a simulated run sees", () => {
   });
   it("words that ask something of an unmodelled part are not context; words that only describe are", () => {
     expect(contextAsks("show the temperature on the SSD1306 OLED")).toContain("a display");
+    expect(contextAsks("I have a 128x64 OLED display")).toEqual([]);
     expect(contextAsks("a board with a USB port")).toEqual([]);
     expect(contextAsks("Zephyr on NUCLEO-G431RB")).toEqual([]);
   });
@@ -194,7 +203,7 @@ describe("what a run is given and what it never sees", () => {
     expect(unseenSettingsText([])).toBe("");
   });
   it("devicetree names the pretend board lacks are found in the source, outside comments", () => {
-    expect(unmodelledNames("#define LED DT_ALIAS(led0)\n// DT_ALIAS(old_thing)\nconst struct device *t = DEVICE_DT_GET(DT_ALIAS(bme280));\nDT_CHOSEN(zephyr_display)")).toEqual(["bme280", "zephyr_display"]);
+    expect(unmodelledNames("#define LED DT_ALIAS(led0)\n// DT_ALIAS(old_thing)\nconst struct device *t = DEVICE_DT_GET(DT_ALIAS(bme280));\nDT_CHOSEN(zephyr_canbus); DT_CHOSEN(zephyr_display)")).toEqual(["bme280", "zephyr_canbus"]);
   });
   it("a result for a requirement Deployable cannot decide is refused in the same form", () => {
     expect(noResultFor("R2", "Temperature", "BME280 over I2C")).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: a result for R2 \(Temperature: BME280 over I2C\)\.\n.*\nCARRY ON: .*requirement_witness/);

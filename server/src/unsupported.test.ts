@@ -102,15 +102,15 @@ describe("a requirement about a part the simulated run does not model", () => {
 
   it("is given by rule to a simulate requirement that speaks only of such parts, with a note and no finding", async () => {
     const { dir, call } = await bench();
-    const request = "Zephyr, no board: blink the LED every second and show the count on the OLED display.";
-    const p = await call("plan", { request, stated: ['S1 | "Zephyr, no board" | context', 'S2 | "blink the LED every second" | 1 s', 'S3 | "show the count on the OLED display." | -'], values: [VALUES[0]], requirements: [BLINK, { title: "Count on the display", statement: "The count is shown on the OLED display.", from: "S3", method: "simulate" }] });
+    const request = "Zephyr, no board: blink the LED every second and send the count in a CAN frame.";
+    const p = await call("plan", { request, stated: ['S1 | "Zephyr, no board" | context', 'S2 | "blink the LED every second" | 1 s', 'S3 | "send the count in a CAN frame." | -'], values: [VALUES[0]], requirements: [BLINK, { title: "Count on CAN", statement: "The count is sent in a CAN frame.", from: "S3", method: "simulate" }] });
     expect(p.isError, p.text).toBe(false);
-    expect(p.text).toMatch(/NOT SUPPORTED BY DEPLOYABLE: checking R2 \(Count on the display\): it speaks of a display, and the pretend board has no such part\./);
+    expect(p.text).toMatch(/NOT SUPPORTED BY DEPLOYABLE: checking R2 \(Count on CAN\): it speaks of a CAN bus, and the pretend board has no such part\./);
     expect(p.text).toMatch(/\nCARRY ON: write its code all the same/);
     expect(p.text).toContain("No findings");
     expect((await readRequirements(dir))[1]).toMatchObject({ method: "unsupported", by: "rule" });
     // The same call again gives the same list: nothing to loop on.
-    const again = await call("plan", { request, stated: ['S1 | "Zephyr, no board" | context', 'S2 | "blink the LED every second" | 1 s', 'S3 | "show the count on the OLED display." | -'], values: [VALUES[0]], requirements: [BLINK, { title: "Count on the display", statement: "The count is shown on the OLED display.", from: "S3", method: "simulate" }] });
+    const again = await call("plan", { request, stated: ['S1 | "Zephyr, no board" | context', 'S2 | "blink the LED every second" | 1 s', 'S3 | "send the count in a CAN frame." | -'], values: [VALUES[0]], requirements: [BLINK, { title: "Count on CAN", statement: "The count is sent in a CAN frame.", from: "S3", method: "simulate" }] });
     expect(again.isError).toBe(false);
   });
 

@@ -76,6 +76,7 @@ function isSavedSignals(x: unknown): x is SavedSignals {
   const obj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
   const fin = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
   const time = (v: unknown): boolean => fin(v) && v >= 0;
+  const side = (v: unknown): boolean => Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 4096;
   const name = (v: unknown): boolean => typeof v === "string" && v.length > 0 && v.length <= MAX_NAME;
   const list = (v: unknown, each: (e: Record<string, unknown>) => boolean): boolean => Array.isArray(v) && v.every((e) => obj(e) && each(e));
   const maybe = (v: unknown, ok: (v: unknown) => boolean): boolean => v === undefined || ok(v);
@@ -90,6 +91,9 @@ function isSavedSignals(x: unknown): x is SavedSignals {
   if (!maybe(run.names, (v) => Array.isArray(v) && v.every(name))) return false;
   if (!maybe(run.sensors, (v) => list(v, (e) => name(e.name) && name(e.channel) && time(e.ms) && fin(e.value) && maybe(e.rampMs, time)))) return false;
   if (!maybe(run.typed, (v) => list(v, (e) => time(e.ms) && typeof e.text === "string" && e.text.length <= 4000))) return false;
+  // The pictures of a screen are unpacked by the page's own script: only base64 and hex, of a size that fits the screen named.
+  if (!maybe(run.screens, (v) => list(v, (e) => (e.name === "display" || e.name === "strip") && side(e.width) && side(e.height) && Array.isArray(e.at) && e.at.every(time)
+    && maybe(e.frames, (f) => obj(f) && Array.isArray(f.at) && f.at.length <= 1000 && f.at.every(time) && maybe(f.palette, (p) => typeof p === "string" && p.length <= 6 * 256 && p.length % 6 === 0 && /^[0-9a-f]*$/.test(p)) && typeof f.data === "string" && f.data.length <= 4_000_000 && /^[A-Za-z0-9+/]*={0,2}$/.test(f.data))))) return false;
   if (!list(x.checks, (e) => typeof e.text === "string" && e.text.length <= MAX_CHECK_TEXT && typeof e.pass === "boolean")) return false;
   return maybe(x.board, (b) => obj(b) && list(b.pins, (e) => name(e.name) && maybe(e.label, (l) => typeof l === "string" && l.length <= 200)));
 }
@@ -208,8 +212,11 @@ function steps<T>(list: T[], max: number): T[] {
   return list.length <= max ? list : list.filter((_, i) => i % Math.ceil(list.length / max) === 0 || i === list.length - 1);
 }
 
-/** The run as the page needs it: outputs, inputs, printed lines. Small enough to read before it is published. */
-export function benchData(s: SavedSignals, words: string): { s: number; x: Series[]; l: [number, string][]; y?: [number, string][]; untimed: number } {
+/** A screen or LED strip as the page plays it: its size, the moments of its pictures, their colours where they are few, and the pictures packed. */
+interface Shown { n: string; w: number; h: number; at: number[]; p?: string; d: string; m: number[]; skip?: number }
+
+/** The run as the page needs it: outputs, inputs, printed lines, and what was drawn on a screen or a strip. Small enough to read before it is published. */
+export function benchData(s: SavedSignals, words: string): { s: number; x: Series[]; l: [number, string][]; y?: [number, string][]; untimed: number; v?: Shown[] } {
   const run = s.run;
   const seconds = runSeconds(run.seconds);
   const colour = (name: string, i: number): string => {
@@ -259,7 +266,8 @@ export function benchData(s: SavedSignals, words: string): { s: number; x: Serie
   const timed = run.lines.filter((l) => l.ms !== undefined);
   // What the run typed on the console, each line at its moment.
   const typed = (run.typed ?? []).slice(0, 100).map((t) => [round(t.ms), t.text.replace(/[\r\n]+$/, "").slice(0, 160)] as [number, string]);
-  return { s: seconds, x, l: timed.slice(0, 200).map((l) => [l.ms!, lineText(l).slice(0, 160)]), ...(typed.length ? { y: typed } : {}), untimed: run.lines.length - timed.length };
+  const v = (run.screens ?? []).flatMap((e): Shown[] => (e.frames?.at.length ? [{ n: e.name === "strip" ? "strip" : "screen", w: e.width, h: e.height, at: e.frames.at.map(round), ...(e.frames.palette !== undefined ? { p: e.frames.palette } : {}), d: e.frames.data, m: steps(e.at, 400).map(round), ...(e.frames.skipped ? { skip: e.frames.skipped } : {}) }] : []));
+  return { ...(v.length ? { v } : {}), s: seconds, x, l: timed.slice(0, 200).map((l) => [l.ms!, lineText(l).slice(0, 160)]), ...(typed.length ? { y: typed } : {}), untimed: run.lines.length - timed.length };
 }
 
 // ── The code ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -646,7 +654,8 @@ ${read ? await termOf(read, "Serial output read from the board", 14) : ""}
     const runNote = olderNote + (recording && run ? shownRecord(run.summary) : saved ? esc(`${secs} s of simulated time on Zephyr's native_sim board. Times are exact to 0.1 ms; nothing electrical is modelled.`) : "");
     bench = `<section class="band pcbband" aria-label="The bench"><div class="bench${data ? "" : " idle"}">
 <div class="board"><span class="silk">${esc(older && run ? `older run (${run.id}) · the latest attempt (${older.id}) ${olderWhy}` : onBoard ? "recorded on the real board" : recording ? "a recording · not said to be from the board" : "native_sim · pretend pins")}</span>
-<div class="pcb${ins ? "" : " noin"}">${ins ? `<div class="col">${ins}</div>` : ""}<div class="mcu"><div class="chip"><b>${esc(chip)}</b><small>${data ? (older ? "an older run" : onBoard ? "recorded" : recording ? "from a recording" : "simulated") : "waiting for a run"}</small></div></div>${outs ? `<div class="col">${outs}</div>` : `<div class="col"><p class="silk-note">${data ? "This run changed no pin." : "The run plays here once the code is written and verified."}</p></div>`}</div>${data ? "" : `<p class="silk-note">The run plays here once the code is written and verified.</p>`}
+<div class="pcb${ins ? "" : " noin"}">${ins ? `<div class="col">${ins}</div>` : ""}<div class="mcu"><div class="chip"><b>${esc(chip)}</b><small>${data ? (older ? "an older run" : onBoard ? "recorded" : recording ? "from a recording" : "simulated") : "waiting for a run"}</small></div></div>${outs ? `<div class="col">${outs}</div>` : `<div class="col"><p class="silk-note">${data ? data.v ? "" : "This run changed no pin." : "The run plays here once the code is written and verified."}</p></div>`}</div>${data ? "" : `<p class="silk-note">The run plays here once the code is written and verified.</p>`}
+${(data?.v ?? []).map((e, i) => `<figure class="${e.h === 1 ? "strip" : "lcd"}"><canvas data-v="${i}" role="img" aria-label="${e.h === 1 ? `The LED strip of ${e.w}` : `The ${e.w} by ${e.h} screen`} as the program drew it"></canvas><figcaption>${e.h === 1 ? `LED strip · ${e.w} LEDs` : `screen · ${e.w}×${e.h}`} · ${plural(e.at.length + (e.skip ?? 0), "picture")}${e.skip ? `, ${e.at.length} played here` : ""}</figcaption></figure>`).join("")}
 ${data ? `<div class="term"><div class="termhead"><span>Serial console</span><span>${plural(data.l.length + data.untimed, "line")}${data.untimed ? `, ${data.untimed} without a time` : ""}</span></div><pre id="con" class="con" aria-live="off"></pre></div>` : ""}
 </div>
 ${data ? `<div class="scope"><div class="controls"><button type="button" id="play" aria-label="Pause">❚❚</button><input type="range" id="seek" min="0" max="1000" value="0" aria-label="Moment in the run"><span id="clock"></span></div><svg id="tl" role="img" aria-label="Timeline of the pins and printed lines"></svg><p class="note">${runNote}</p>${results}</div>` : ""}
@@ -734,6 +743,8 @@ p{margin:0}
 .btn.on i::after{transform:translateY(2px);box-shadow:none;background:#ffcf6b}
 .ain i{width:36px;height:36px;border-radius:50%;background:#1d2326;border:3px solid #48525a}
 .ain i::after{content:"";position:absolute;left:50%;top:3px;width:3px;height:12px;margin-left:-1.5px;border-radius:2px;background:var(--silk);transform-origin:50% 12px;transform:rotate(calc(-135deg + var(--on,0)*270deg))}
+.lcd,.strip{margin:0;display:grid;justify-items:center;gap:6px}.lcd canvas{max-width:100%;border:10px solid #0b0d0e;border-radius:10px;background:#000;box-shadow:0 6px 16px #0008;image-rendering:pixelated}.strip canvas{width:100%;border-radius:8px;background:#0b0d0e}
+.lcd figcaption,.strip figcaption{font:12px var(--mono);opacity:.8}
 .term{background:#07100c;border-radius:8px;box-shadow:inset 0 0 0 1px #ffffff14;overflow:hidden}
 .termhead{display:flex;justify-content:space-between;gap:10px;padding:6px 10px;font:12px var(--mono);color:#93b8a6;background:#0c1a14}
 .con{margin:0;padding:8px 10px;min-height:7em;font:13px/1.6 var(--mono);color:#b9f6d2;white-space:pre;overflow-x:auto}
@@ -844,7 +855,7 @@ out+=E(src.slice(last));const n=src.split('\n').length;pre.innerHTML='<span clas
 const raw=$('#run');let D=null;try{D=raw?JSON.parse(raw.textContent):null}catch(e){D=null}
 if(D&&Array.isArray(D.x)&&$('#tl')&&$('#seek')&&$('#play')){
 function axisTicks(T,W){${AXIS_TICKS}}
-if(!Array.isArray(D.l))D.l=[];if(!Array.isArray(D.y))D.y=[];
+if(!Array.isArray(D.l))D.l=[];if(!Array.isArray(D.v))D.v=[];if(!Array.isArray(D.y))D.y=[];
 const C=D.l.map(l=>[l[0],l[1],0]).concat(D.y.map(l=>[l[0],l[1],1])).sort((a,b)=>a[0]-b[0]);
 let T=(+D.s||0)*1000;if(!(T>=1)||!isFinite(T))T=1;
 const N=v=>isFinite(v)?+v:0,speed=T>20000?T/20000:1,S=D.x.filter(x=>x&&typeof x==='object');
@@ -852,7 +863,7 @@ const lv=(x,t)=>{if(x.b)return N(x.b[Math.min(x.b.length-1,Math.floor(t/x.w))]/1
 const parts=$$('.part[data-n]').map(el=>({el,x:S.find(s=>s.n===el.dataset.n),tr:$$('.tr').filter(t=>t.dataset.n===el.dataset.n),v:$('.v',el)}));
 const con=$('#con'),clock=$('#clock'),seek=$('#seek'),btn=$('#play'),svg=$('#tl');let t=0,playing=!matchMedia('(prefers-reduced-motion: reduce)').matches,prev=null,ph=null,X=()=>0;
 const fmt=ms=>ms>=1000?(+(ms/1000).toFixed(ms%1000?2:0))+' s':Math.round(ms)+' ms';
-function draw(){const W=Math.max(280,svg.clientWidth||600),L=66,R=10,rh=34,rows=S.length+(D.l.length?1:0)+(D.y.length?1:0),H=rows*rh+30;X=ms=>L+(W-L-R)*Math.min(Math.max(N(ms),0),T)/T;
+function draw(){const W=Math.max(280,svg.clientWidth||600),L=66,R=10,rh=34,rows=S.length+D.v.length+(D.l.length?1:0)+(D.y.length?1:0),H=rows*rh+30;X=ms=>L+(W-L-R)*Math.min(Math.max(N(ms),0),T)/T;
 let g='';const ticks=axisTicks(T,W);
 ticks.forEach((ms,i)=>{g+='<line x1="'+X(ms)+'" x2="'+X(ms)+'" y1="0" y2="'+(H-22)+'" stroke="#1d3328"/><text x="'+X(ms)+'" y="'+(H-6)+'" text-anchor="'+(i===0?'start':i===ticks.length-1?'end':'middle')+'">'+fmt(ms)+'</text>'});
 S.forEach((x,i)=>{const y0=i*rh+4,hi=y0+5,lo=y0+rh-9,col=E(x.c||'#c9d6cf');let d='';
@@ -863,10 +874,21 @@ for(const th of (Array.isArray(x.th)?x.th:[])){g+='<line x1="'+X(0)+'" x2="'+X(T
 else{const pts=x.b?x.b.map((v,k)=>[k*x.w,v/100]):(x.p||[]).map(p=>[p[0],x.k==='ain'?p[1]:p[1]/100]);const top=x.k==='ain'?Math.max(1,...pts.map(p=>N(p[1]))):1,Y=v=>lo-(lo-hi)*N(v)/top;
 d='M'+X(0)+' '+lo;for(const [ms,v] of pts)d+=' H'+X(ms)+' V'+Y(v);d+=' H'+X(T)+' V'+lo+' Z';g+='<path d="'+d+'" fill="'+col+'" fill-opacity=".28" stroke="'+col+'" stroke-width="1.6"/>'}
 g+='<text class="nm" x="0" y="'+(lo-2)+'" fill="'+col+'">'+E(x.n)+'</text>'+(x.b?'<text x="'+(W-R)+'" y="'+(hi+9)+'" text-anchor="end">fast: average level</text>':'')});
-if(D.y.length){const y=S.length*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">typed</text>';for(const l of D.y)g+='<rect x="'+X(l[0])+'" y="'+y+'" width="3" height="18" rx="1" fill="#ffd60a"><title>'+E(fmt(N(l[0]))+'  typed: '+l[1])+'</title></rect>'}
-if(D.l.length){const y=(S.length+(D.y.length?1:0))*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">printed</text>';for(const l of D.l)g+='<rect x="'+X(l[0])+'" y="'+y+'" width="3" height="18" rx="1" fill="#63e6be"><title>'+E(fmt(N(l[0]))+'  '+l[1])+'</title></rect>'}
+D.v.forEach((v,i)=>{const y=(S.length+i)*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">'+E(v.n)+'</text>';for(const ms of v.m||[])g+='<rect x="'+X(ms)+'" y="'+y+'" width="2" height="18" rx="1" fill="#7cc4ff"><title>'+E(fmt(N(ms))+'  a new picture')+'</title></rect>'});
+if(D.y.length){const y=(S.length+D.v.length)*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">typed</text>';for(const l of D.y)g+='<rect x="'+X(l[0])+'" y="'+y+'" width="3" height="18" rx="1" fill="#ffd60a"><title>'+E(fmt(N(l[0]))+'  typed: '+l[1])+'</title></rect>'}
+if(D.l.length){const y=(S.length+D.v.length+(D.y.length?1:0))*rh+8;g+='<text class="nm" x="0" y="'+(y+14)+'">printed</text>';for(const l of D.l)g+='<rect x="'+X(l[0])+'" y="'+y+'" width="3" height="18" rx="1" fill="#63e6be"><title>'+E(fmt(N(l[0]))+'  '+l[1])+'</title></rect>'}
 g+='<line id="ph" y1="0" y2="'+(H-22)+'" stroke="#fff" stroke-width="1.5" opacity=".85"/>';svg.setAttribute('viewBox','0 0 '+W+' '+H);svg.setAttribute('height',H);svg.innerHTML=g;ph=$('#ph',svg);show()}
-function show(){for(const p of parts){if(!p.x)continue;const r=lv(p.x,t),k=p.x.k,on=N(k==='pwm'?r/100:k==='ain'?r/3300:k==='sen'?(N(p.x.hi)>N(p.x.lo)?(r-N(p.x.lo))/(N(p.x.hi)-N(p.x.lo)):.5):r);p.el.style.setProperty('--on',on.toFixed(3));for(const w of p.tr)w.style.setProperty('--on',on.toFixed(3));p.el.classList.toggle('on',on>.5);
+// A screen: each picture is kept as what differs from the one before, and put together as the run plays; going back starts from the first.
+const scr=$$('canvas[data-v]').map(c=>{const v=D.v[+c.dataset.v];if(!v||!v.at)return null;const n=v.w*v.h,b=v.p===undefined?2:1,pal=[];for(let i=0;v.p&&i<v.p.length;i+=6)pal.push(parseInt(v.p.slice(i,i+6),16));
+const flat=v.h===1,z=flat?Math.max(8,Math.min(36,Math.floor(720/v.w))):1;c.width=v.w*z;c.height=v.h*z;if(!flat)c.style.width=v.w*Math.max(1,Math.min(3,Math.floor(384/v.w)))+'px';
+const o={c,v,n,b,pal,flat,z,raw:null,cur:new Uint8Array(n*b),i:-1,done:0,g:c.getContext('2d')};
+if(typeof DecompressionStream==='function')new Response(new Blob([Uint8Array.from(atob(v.d),x=>x.charCodeAt(0))]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer().then(a=>{if(a.byteLength>=v.at.length*n*b){o.raw=new Uint8Array(a);paint(o)}}).catch(()=>{});return o}).filter(Boolean);
+function paint(o){if(!o.raw)return;let lo=0,hi=o.v.at.length;while(lo<hi){const m=(lo+hi)>>1;if(o.v.at[m]<=t)lo=m+1;else hi=m}const want=lo-1,L=o.n*o.b;if(want===o.i&&o.done)return;if(want<o.i){o.cur.fill(0);o.i=-1}
+while(o.i<want){o.i++;for(let k=0,q=o.i*L;k<L;k++)o.cur[k]^=o.raw[q+k]}
+o.done=1;const rgb=k=>{if(o.i<0)return 0;if(o.b===1)return o.pal[o.cur[k]]||0;const w=o.cur[2*k]|o.cur[2*k+1]<<8,r=w>>11,g=w>>5&63,b=w&31;return(r<<3|r>>2)<<16|(g<<2|g>>4)<<8|(b<<3|b>>2)};
+if(o.flat){o.g.clearRect(0,0,o.c.width,o.c.height);for(let k=0;k<o.n;k++){o.g.fillStyle='#'+rgb(k).toString(16).padStart(6,'0');o.g.beginPath();o.g.arc((k+.5)*o.z,o.z/2,o.z*.38,0,7);o.g.fill();o.g.strokeStyle='#fff3';o.g.stroke()}return}
+const im=o.g.createImageData(o.v.w,o.v.h);for(let k=0;k<o.n;k++){const c=rgb(k);im.data[4*k]=c>>16;im.data[4*k+1]=c>>8&255;im.data[4*k+2]=c&255;im.data[4*k+3]=255}o.g.putImageData(im,0,0)}
+function show(){scr.forEach(paint);for(const p of parts){if(!p.x)continue;const r=lv(p.x,t),k=p.x.k,on=N(k==='pwm'?r/100:k==='ain'?r/3300:k==='sen'?(N(p.x.hi)>N(p.x.lo)?(r-N(p.x.lo))/(N(p.x.hi)-N(p.x.lo)):.5):r);p.el.style.setProperty('--on',on.toFixed(3));for(const w of p.tr)w.style.setProperty('--on',on.toFixed(3));p.el.classList.toggle('on',on>.5);
 p.v.textContent=k==='btn'?(on?'pressed':'released'):k==='ain'?Math.round(r)+' mV':k==='sen'?(Math.round(r*10)/10)+(p.x.u?' '+p.x.u:''):k==='pwm'||p.x.b?Math.round(on*100)+' %':on?'on':'off'}
 if(con){let lo=0,hi=C.length;while(lo<hi){const m=(lo+hi)>>1;if(C[m][0]<=t)lo=m+1;else hi=m}con.innerHTML=C.slice(Math.max(0,lo-7),lo).map(l=>'<i>'+E(fmt(N(l[0])).padStart(8))+'</i>  '+(l[2]?'<i>typed ›</i> ':'')+E(l[1])).join('\n')||'<i>nothing printed yet</i>'}
 if(ph){const x=X(t);ph.setAttribute('x1',x);ph.setAttribute('x2',x)}

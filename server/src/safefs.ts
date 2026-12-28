@@ -112,7 +112,12 @@ const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
  * A regular file's text, or undefined when it is missing, is a link, is not a regular file, or is larger than
  * `maxBytes`. The link check covers the file itself; the folders above it are the caller's to check (canvasPathForRead).
  */
-export async function readRegular(file: string, maxBytes = 64 * 1024 * 1024): Promise<string | undefined> {
+export async function readRegular(file: string, maxBytes?: number): Promise<string | undefined> {
+  return (await readRegularBytes(file, maxBytes))?.toString("utf8");
+}
+
+/** As readRegular, for a file that is not text. */
+export async function readRegularBytes(file: string, maxBytes = 64 * 1024 * 1024): Promise<Buffer | undefined> {
   // Without O_NOFOLLOW (Windows), the link is looked for first: a narrower check, on a system where links need rights to make.
   if (!NOFOLLOW && (await lstat(file).catch(() => undefined))?.isSymbolicLink()) return undefined;
   let fh;
@@ -120,7 +125,7 @@ export async function readRegular(file: string, maxBytes = 64 * 1024 * 1024): Pr
   try {
     const st = await fh.stat();
     if (!st.isFile() || st.size > maxBytes) return undefined;
-    return await fh.readFile("utf8");
+    return await fh.readFile();
   } catch {
     return undefined;
   } finally {

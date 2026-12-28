@@ -10,7 +10,8 @@ import { Devices, type DeviceFacts } from "./device.js";
 import { findExamples, recordExamples, scoreExamples } from "./examples.js";
 import { STEP_NAME, addRequirement, canvasState, clearChecked, fingerprint, linkEvidence, readChecked, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeCanvasFile, removeRequirement, replaceRequirements, sameRequest, writeCanvasText, writeChecked, writeReport, writeRequest, type Link } from "./canvas.js";
 import { asked, carries, checkRequirements, figureNotes, FIGURE_LANGUAGES, figureOfValue, parseStated, readSource, sourceRefs, withQuotes } from "./rules.js";
-import { RECORD_LIMIT_BYTES, checkSignals, lineText, missingSignals, pinsOfDts, pinsText, runPinNames, runSignals, signalLines, timelineText, type CheckResult, type SignalCheck, type Stimulus } from "./signals.js";
+import { RECORD_LIMIT_BYTES, checkSignals, lineText, missingSignals, pinsOfDts, pinsText, runPinNames, runSignals, signalLines, timelineText, type CheckResult, type RunAsk, type SignalCheck, type Stimulus } from "./signals.js";
+import { contactSheet } from "./screen.js";
 import { isEmulatedBoard, writeResultPage, writeSignals } from "./page.js";
 import { RecordingRefused, channelName, readRecording, recordingSignals } from "./recording.js";
 import { declines, partsReadable, personsWords, unaskedKinds } from "./parts.js";
@@ -112,7 +113,9 @@ export interface BridgeOptions {
  * Every reply goes through here. What a tool answers can quote a build log, a device or a file of the project, so
  * escape sequences, control characters and characters that draw nothing are taken out before it is sent.
  */
-const text = (t: string, isError = false) => ({ content: [{ type: "text" as const, text: cleanOutput(t) }], isError });
+/** A picture in a reply: what the program drew, for a caller that can see to look at. */
+type Picture = { type: "image"; data: string; mimeType: "image/png" };
+const text = (t: string, isError = false, pictures: Picture[] = []) => ({ content: [{ type: "text" as const, text: cleanOutput(t) }, ...pictures], isError });
 // A report that begins by saying Deployable does not support the thing asked is no error of the call: there is nothing in it to fix.
 const fromAction = (r: ActionResult) => text(r.report, !r.ok && !r.report.startsWith("NOT SUPPORTED BY DEPLOYABLE"));
 
@@ -506,7 +509,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
             else if (!r.why) lines.push(`- ${r.id} (${r.title}) has the method unsupported and no why. Say in why which part or figure Deployable cannot check (for example "BME280 over I2C").`);
           }
           // Words that ask something of a part the run does not model are not context: they are listed with what they ask.
-          const covered = new Set(reqs.flatMap((r) => reachOf(`${r.title} ${r.statement}`).unmodelled));
+          const covered = new Set(reqs.flatMap((r) => { const x = reachOf(`${r.title} ${r.statement}`); return [...x.unmodelled, ...x.modelled]; }));
           for (const st of stated.filter((x) => x.context)) {
             const asks = contextAsks(st.quote).filter((k) => !covered.has(k));
             if (asks.length) lines.push(`- S${st.n} is listed as context, and its words speak of ${asks.join(" and ")}, which is something the device does. List it with what it asks (a figure, or a dash); if Deployable cannot check it, give its requirement method unsupported.`);
@@ -570,6 +573,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           requirement: z.string().max(8).optional().describe("Requirement id this decides, e.g. R1"),
           pin: z.string().max(40).optional().describe("An output pin by name, e.g. led0"),
           pwm: z.string().max(40).optional().describe("A PWM output by name, pwm_led0 to pwm_led3"),
+          screen: z.enum(["display", "strip"]).optional().describe("The pretend screen or LED strip: when its picture changed. Measures: changes (how many new pictures), first_ms, interval_ms, delay_ms (after an input). What the picture shows no check judges: look at the picture the reply carries"),
           atMs: z.number().min(0).max(600000).optional().describe("For level and duty_at_percent: the moment asked about"),
           fromMs: z.number().min(0).max(600000).optional().describe("Any measure: judge only the part of the run from this moment (ms from the start). first_high_ms, first_low_ms and first_ms are then counted from it. E.g. after a press at 2000 the LED is on within 50 ms: first_high_ms, fromMs 2000, op <=, expect 50"),
           toMs: z.number().min(0).max(600000).optional().describe("Any measure: judge only the part of the run before this moment. E.g. nothing toggles in the first second: changes, toMs 1000, expect 0"),
@@ -588,6 +592,12 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           edge: z.enum(["press", "release", "any"]).optional().describe("For delay_ms: which changes of `after` start a delay. For a button: each press (the default), each release, or any change. For a recording's channel or another pin it must be given: press is each rise to 1, release each fall to 0"),
           pattern: z.array(z.number().min(0)).max(400).optional().describe("For pattern_ms: how long the pin holds each level in turn, in ms, starting when it first goes high: on, off, on, off… The run must follow it, repeated expect times; a sequence played once (expect 1) may have an odd number of steps and end at rest"),
         })).max(30).optional(),
+        screen: z.object({
+          width: z.number().int().min(8).max(1024).optional(),
+          height: z.number().int().min(8).max(1024).optional(),
+          colour: z.boolean().optional().describe("true: a colour panel (RGB565); false: one colour, as a small OLED"),
+          leds: z.number().int().min(1).max(1024).optional().describe("How many LEDs the strip has"),
+        }).optional().describe("The size of the person's own screen or LED strip, where the project's overlay for their board does not say it. Default: a 128x64 one-colour OLED and a strip of 16"),
   };
   /** A check as a caller gives it: a range (min, max) may stand in place of the one figure. */
   type GivenCheck = Omit<SignalCheck, "expect"> & { expect?: number };
@@ -598,10 +608,11 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
    */
   const asChecks = (given: GivenCheck[] | undefined): SignalCheck[] | undefined =>
     given?.map((c) => ({ ...c, expect: c.expect ?? (c.min !== undefined && c.max !== undefined ? (c.min + c.max) / 2 : c.min ?? c.max ?? Number.NaN) }) as SignalCheck);
-  type SignalArgs = { seconds?: number; inputs?: Stimulus[]; checks?: GivenCheck[] };
-  type SignalsOutcome = { ok: boolean; message: string; results: CheckResult[]; evidence?: string; setup?: boolean; stage?: "build" | "run" | "inputs"; notSupported?: boolean };
+  type SignalArgs = { seconds?: number; inputs?: Stimulus[]; checks?: GivenCheck[]; screen?: RunAsk["screen"] };
+  type SignalsOutcome = { ok: boolean; message: string; results: CheckResult[]; evidence?: string; setup?: boolean; stage?: "build" | "run" | "inputs"; notSupported?: boolean; pictures?: Picture[]; /** Requirements whose times passed and whose picture is still to be looked at. */ toLook?: string[] };
   /** A simulated run with its checks decided, recorded as evidence and attached to the requirements the checks name. */
-  const signalsRun = async (dir: string, { seconds, inputs, checks: given }: SignalArgs, extra: Extra & { signal?: AbortSignal }): Promise<SignalsOutcome> => {
+  const signalsRun = async (dir: string, { seconds, inputs, checks: given, screen }: SignalArgs, extra: Extra & { signal?: AbortSignal }): Promise<SignalsOutcome> => {
+        const toLook: string[] = [];
         const checks = asChecks(given);
         if (checks?.some((c) => c.requirement)) await needChecked(dir);
         const reqs = await readRequirements(dir);
@@ -613,7 +624,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         if (beyond.length) return { ok: false, results: [], setup: true, stage: "inputs", notSupported: true, message: unmodelledInputsText(beyond) };
         // The sources the run really used: an edit made while it runs does not make its result current.
         const sources = await fingerprint(dir);
-        const r = await runSignals(dir, { seconds: seconds ?? 5, inputs, signal: extra.signal, onOutput: progressOf(extra) });
+        const r = await runSignals(dir, { seconds: seconds ?? 5, inputs, ...(screen ? { screen } : {}), signal: extra.signal, onOutput: progressOf(extra) });
         if (!r.ok || !r.run) {
           // A build that failed, or a run that did not finish, is a fact about this code: it is recorded, so the page
           // says what happened and does not claim nothing has run. A limit of this machine, or inputs that do not fit
@@ -647,6 +658,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           const undecided = leftUndecided(id, own);
           if (undecided) { linked.push(undecided); continue; }
           const pass = own.every((c) => c.pass);
+          // When a picture changed says nothing of what is in it: a requirement about the screen passes only by a look at it.
+          if (pass && own.some((c) => c.check.screen)) { toLook.push(id); linked.push(`${id}: its times are right, and it is not decided yet: what the picture shows is yours to look at. Look at the picture in this reply, then call requirement_link with requirement ${id}, evidence ${ev.id}, a verdict, and in note what you see in it.`); continue; }
           try {
             await linkEvidence(dir, { requirement: id, evidence: ev.id, verdict: pass ? "pass" : "fail", note: own.map((c) => c.text).join("; "), checks: own.map((c) => ({ text: c.text, pass: c.pass })), actor: "agent", byCheck: true });
             linked.push(`${id}: ${pass ? "pass" : "fail"}, decided by rule`);
@@ -692,6 +705,9 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const lists = cut < 0 ? "" : r.report.slice(cut);
         const brief = `${head}${checkLines}${lists ? `\n${lists.length > (opts.lean ? 700 : 2500) ? `${lists.slice(0, opts.lean ? 700 : 2500)}\n… (the rest is in the evidence record)` : lists}` : ""}`;
         const picture = timelineText(r.run);
+        const sheets = (r.drawn ?? []).flatMap((d) => { const c = contactSheet(d); return c ? [{ name: d.name, ...c }] : []; });
+        const pictures = sheets.map((s): Picture => ({ type: "image", data: s.png.toString("base64"), mimeType: "image/png" }));
+        const looks = sheets.map((s) => `\n\nPICTURE of the ${s.name === "strip" ? "LED strip" : "screen"} (in this reply): how it looked at ${s.at.map((t) => `${Math.round(t)} ms`).join(", ")}${s.at.length > 1 ? `, ${s.columns > 1 ? "left to right, then down" : "top to bottom"}` : ""}. Look at it before you say what it shows, and fix what is cut off, overlapping or wrong. The page plays every picture.`).join("");
         // What the code turns on or reaches that no run sees: said once, so that nothing of it is taken as checked.
         const prj = (await readRegular(path.join(dir, "prj.conf"), 256 * 1024)) ?? "";
         const main = (await Promise.all(["src/main.c", "src/main.cpp"].map((f) => readRegular(path.join(dir, f), 512 * 1024)))).filter(Boolean).join("\n");
@@ -701,7 +717,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const mergedFile = await canvasPathForRead(dir, "sim-build", "zephyr", ".config");
         const merged = mergedFile ? (await readRegular(mergedFile, 4 * 1024 * 1024)) ?? "" : "";
         const unseen = [unseenSettingsText(unseenSettings(`${prj}\n${merged}`)), offBoard.length ? `${NOT_SUPPORTED} (simulated run): the device${offBoard.length === 1 ? "" : "s"} ${offBoard.join(", ")}, which the pretend board does not have. Code that uses ${offBoard.length === 1 ? "it" : "them"} was left out of this run by its #if guard, or did nothing here; nothing about ${offBoard.length === 1 ? "it" : "them"} was checked. On the person's board that code is compiled in only where the board's devicetree, or the project's overlay for the board, declares ${offBoard.length === 1 ? "that name" : "those names"}. The rest of the result stands.` : ""].filter(Boolean).join("\n");
-        return { ok: true, results, evidence: ev.id, message: `${unseen ? `${unseen}\n\n` : ""}${picture ? `TIMELINE (show this block to the person exactly as it is, in a code block):\n${picture}\n\n` : ""}${brief}\n\n[Recorded as evidence ${ev.id}: simulated run]${linked.length ? `\n${linked.join("\n")}` : ""}${unheldNote}` };
+        return { ok: true, results, evidence: ev.id, ...(pictures.length ? { pictures } : {}), ...(toLook.length ? { toLook } : {}), message: `${unseen ? `${unseen}\n\n` : ""}${picture ? `TIMELINE (show this block to the person exactly as it is, in a code block):\n${picture}\n\n` : ""}${brief}\n\n[Recorded as evidence ${ev.id}: simulated run]${linked.length ? `\n${linked.join("\n")}` : ""}${unheldNote}${looks}` };
   };
 
   /** What a person reads about one result: who decided it, and how. */
@@ -1778,7 +1794,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       },
       annotations: FETCHES,
     },
-    ({ project, seconds, inputs, checks, board: boardArg, open }, extra) =>
+    ({ project, seconds, inputs, checks, screen, board: boardArg, open }, extra) =>
       guard(() => exclusive(project, async () => {
         const name = resolve(project);
         const dir = await dirOf(name);
@@ -1862,7 +1878,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           return r === "late" ? { late: "still running (the first build for a board is slow). Call verify again with the same arguments for its result; it will be quick." } : { built: r };
         };
         const [sim, boardResult, analysed] = await Promise.all([
-          signalsRun(dir, { seconds, inputs, checks }, extra as Extra & { signal?: AbortSignal }),
+          signalsRun(dir, { seconds, inputs, checks, ...(screen ? { screen } : {}) }, extra as Extra & { signal?: AbortSignal }),
           boardPart(),
           // Static analysis of the sources, for faults no run happens to hit. Where the analyser is not installed there is nothing to say.
           engine.analyze(dir, {}, { signal: extra.signal }).catch(() => undefined),
@@ -1883,7 +1899,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           trace: "decided by a register trace: run trace with report naming its fields, then link the trace with your verdict worked out from the values",
         };
         const left = state.requirements.filter((r) => r.method !== "manual" && pending(r));
-        const undecided = left.length ? `\n\nNOT DECIDED on this code:\n${left.map((r) => `- ${r.id} (${r.title}): ${r.status === "stale" ? "its result is of older code; " : ""}${hint[r.method] ?? "give verify a check for it"}`).join("\n")}\nUntil then the page shows ${left.length === 1 ? "it" : "them"} as not shown.` : "";
+        const undecided = left.length ? `\n\nNOT DECIDED on this code:\n${left.map((r) => `- ${r.id} (${r.title}): ${r.status === "stale" ? "its result is of older code; " : ""}${sim.toLook?.includes(r.id) ? "look at the picture in this reply and record what it shows with requirement_link" : hint[r.method] ?? "give verify a check for it"}`).join("\n")}\nUntil then the page shows ${left.length === 1 ? "it" : "them"} as not shown.` : "";
         const atBoard = state.requirements.filter((r) => r.method === "manual" && pending(r));
         const byHand = atBoard.map((r) => `${r.id} (${r.title})`).join(", ");
         // With no real board named there is no firmware for the person to try: they are told what it takes, not asked what they see.
@@ -1984,7 +2000,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // Deployable's own account, whose reason comes first: that is cut at its end, never at its start.
         const shortLog = simLog.length <= 4000 ? simLog : sim.stage === "build" || sim.stage === undefined ? `…\n${endOf(simLog, 4000)}` : `${simLog.slice(0, simLog.lastIndexOf("\n", 4000))}\n… (the rest is in the evidence record)`;
         const body = sim.ok ? `${sim.message}${findings}${undecided}${handCheck}` : `${shortLog}${sim.evidence ? `\n\n[Recorded as evidence ${sim.evidence}: a simulated run that decided nothing]` : ""}`;
-        return text(`${headline}\n\n${body}${forBoard}${noBoardBuild}${late}${learned}${hand}${traced}${page ? `\n\n${page}${traced ? "\nThe trace's account is added to the page when result_page is called." : ""}` : ""}`, !sim.ok && !sim.notSupported);
+        return text(`${headline}\n\n${body}${forBoard}${noBoardBuild}${late}${learned}${hand}${traced}${page ? `\n\n${page}${traced ? "\nThe trace's account is added to the page when result_page is called." : ""}` : ""}`, !sim.ok && !sim.notSupported, sim.pictures);
       })),
   );
 

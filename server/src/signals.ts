@@ -23,7 +23,8 @@ import { librariesLacking } from "./drivers.js";
 import { undriven, whyNotBuilt } from "./linked.js";
 import { run, tail, toolEnv } from "./exec.js";
 import { NOT_SUPPORTED, PRETEND_SENSORS, hostLimits, notSupportedText, simBuildLimit, simBuildLimitText, zephyrInstallLimit } from "./support.js";
-import { LinkRefused, canvasPath, canvasPathForRead, readRegular, writeWhole } from "./safefs.js";
+import { LinkRefused, canvasPath, canvasPathForRead, readRegular, readRegularBytes, writeWhole } from "./safefs.js";
+import { SCREEN_BINDING, SCREEN_DEFAULT, SCREEN_HOST, SCREEN_LIMIT_BYTES, SCREEN_SOURCE, STRIP_BINDING, STRIP_DEFAULT, STRIP_SOURCE, parseScreen, partsDrawnOn, SCREEN_TIMES, screenLines, screenOverlay, screenRun, type Drawn, type ScreenRun, type ScreenSpec } from "./screen.js";
 
 export const SIM_BOARD = "native_sim/native/64";
 /** Inside the canvas folder, so that it is not counted among the project's sources. */
@@ -455,6 +456,16 @@ export const PROBE_KCONFIG = `config DEPLOYABLE_UART
 	depends on DT_HAS_DEPLOYABLE_UART_ENABLED && SERIAL
 	select SERIAL_HAS_DRIVER
 	select SERIAL_SUPPORT_INTERRUPT
+
+config DEPLOYABLE_SCREEN
+	bool "Deployable's pretend screen"
+	default y
+	depends on DT_HAS_DEPLOYABLE_SCREEN_ENABLED && DISPLAY
+
+config DEPLOYABLE_STRIP
+	bool "Deployable's pretend LED strip"
+	default y
+	depends on DT_HAS_DEPLOYABLE_STRIP_ENABLED && LED_STRIP
 `;
 
 /**
@@ -794,6 +805,8 @@ export interface SignalRun {
   typed?: TypedEvent[];
   /** Every pin the run could show, whether or not it changed: the board's named pins, or a recording's signals. */
   names?: string[];
+  /** What the program drew on the pretend screen and LED strip. */
+  screens?: ScreenRun[];
 }
 
 /** Colour codes a terminal reads (Zephyr's log colours its levels): not part of what was printed. */
@@ -957,6 +970,8 @@ export interface SignalCheck {
   pattern?: number[];
   /** A PWM output by name (pwm_led0…): the subject of the pwm and duty measures. */
   pwm?: string;
+  /** The pretend screen or LED strip: when the picture on it changed, not what is in it. */
+  screen?: "display" | "strip";
   /** For level and duty_at_percent: the moment asked about, in ms from the start. */
   atMs?: number;
 }
@@ -1036,6 +1051,8 @@ export function measurePwm(run: SignalRun, name: string, atMs?: number, window?:
 const PIN_MEASURES: Measure[] = ["changes", "toggle_ms", "period_ms", "high_ms", "low_ms", "duty_percent", "first_high_ms", "first_low_ms", "level", "delay_ms", "pattern_ms"];
 const LINE_MEASURES: Measure[] = ["count", "interval_ms", "first_ms"];
 const LINE_MEASURES_ALL: Measure[] = [...LINE_MEASURES, "delay_ms"];
+/** What is measured of the pretend screen or LED strip: when the picture on it changed. What it shows is looked at, not measured. */
+const SCREEN_MEASURES: Measure[] = ["changes", "first_ms", "interval_ms", "delay_ms"];
 const PWM_MEASURES: Measure[] = ["pwm_period_us", "period_ms", "pulse_us", "pulse_ms", "duty_percent", "duty_min_percent", "duty_max_percent", "duty_sweep_ms", "duty_at_percent"];
 /** Measures that belong to a PWM output alone: on a pin they are a slip in naming. The others (period_ms, duty_percent) a pin has too. */
 const PWM_ONLY: Measure[] = ["pwm_period_us", "pulse_us", "pulse_ms", "duty_min_percent", "duty_max_percent", "duty_sweep_ms", "duty_at_percent"];
@@ -1066,7 +1083,7 @@ export function checkSignals(run: SignalRun, checks: SignalCheck[]): CheckResult
   const known = runPinNames(run);
   const list = (xs: string[]) => (xs.length ? xs.join(", ") : "none");
   return checks.map((c): CheckResult => {
-    const subject = c.pwm ? `PWM ${c.pwm}` : c.pin ? `pin ${c.pin}` : c.line !== undefined ? `lines matching /${c.line}/` : "check";
+    const subject = c.screen ? (c.screen === "strip" ? "LED strip" : "screen") : c.pwm ? `PWM ${c.pwm}` : c.pin ? `pin ${c.pin}` : c.line !== undefined ? `lines matching /${c.line}/` : "check";
     const at = c.atMs !== undefined && (c.measure === "level" || c.measure === "duty_at_percent") ? ` at ${fmt(c.atMs)} ms` : "";
     // The part of the run the check is about is said with it, wherever the check is shown.
     const windowed = (c.fromMs !== undefined || c.toMs !== undefined) && !at;
@@ -1121,6 +1138,24 @@ export function checkSignals(run: SignalRun, checks: SignalCheck[]): CheckResult
       ? `the run covered only ${run.seconds} s, so ${fmt(c.atMs)} ms is past its end` : "";
     const pastFix = "run for longer with seconds, or give an atMs inside the run";
 
+    if (c.screen) {
+      const what = c.screen === "strip" ? "LED strip" : "screen";
+      if (!SCREEN_MEASURES.includes(c.measure)) return unmeasured(`${c.measure} is not a measure of the ${what} (those are ${SCREEN_MEASURES.join(", ")})`);
+      const s = (run.screens ?? []).find((x) => x.name === c.screen);
+      if (run.clock) return unmeasured(`only a simulated run (verify) sees the ${what}`);
+      // Past the moment the recorder was full nothing is known of the picture, so no count or time there is a finding.
+      const known = s?.fullMs ?? (s && s.at.length >= SCREEN_TIMES ? s.at.at(-1) : undefined);
+      if (known !== undefined && known < to - 1e-9) return notJudged(`the program drew more than the recorder keeps, and nothing after ${fmt(known)} ms is known`, `give toMs up to ${fmt(known)}, or run for less time with seconds`);
+      const times = (s?.at ?? []).filter((t) => !windowed || (t >= from && t < to));
+      if (c.measure === "changes") return judge(one(times.length), "exact", s ? "" : ` (the program drew nothing on the pretend ${what})`);
+      if (!s) return unmeasured(`the program drew nothing on the pretend ${what}`);
+      if (!s.at.length) return unmeasured(s.dark ? "the program drew, and never turned the panel on (display_blanking_off), so nothing was seen" : "nothing drawn was ever lit");
+      if (c.measure === "delay_ms") return delay(run, c, times.map((ms) => ({ ms })), judge, unmeasured, windowed ? { from, to } : undefined);
+      if (!times.length) return unmeasured(`the picture did not change from ${fmt(from)} ms to ${fmt(to)} ms`);
+      if (c.measure === "first_ms") return judge(one(times[0]! - from), "share", windowed && c.fromMs !== undefined ? ` (counted from ${fmt(from)} ms)` : "");
+      if (times.length < 2) return unmeasured("the picture changed only once, and a time between pictures needs two");
+      return judge(stats(gaps(times))!, "share");
+    }
     if (run.clock === "serial" && (c.pwm || c.pin)) return unmeasured(`lines read from a serial port show no ${c.pwm ? "PWM output" : "pin"}: that is decided by a simulated run (verify), a logic-analyser capture (recording) or the person at the board`);
     if (c.pwm) {
       if (!PWM_MEASURES.includes(c.measure)) return unmeasured(`${c.measure} is not a measure of a PWM output (those are ${PWM_MEASURES.join(", ")})`);
@@ -1267,7 +1302,7 @@ export function checkSignals(run: SignalRun, checks: SignalCheck[]): CheckResult
       if (!timed.length) return unmeasured(without);
       return unmeasured(`only one matching line was printed with a time${windowed ? " in this part of the run" : ""}, and a time between lines needs two${without ? `; ${without}` : ""}`);
     }
-    return unmeasured("name a pin (pin), a printed line (line, a regular expression) or a PWM output (pwm)");
+    return unmeasured("name a pin (pin), a printed line (line, a regular expression), a PWM output (pwm) or the screen (screen)");
   });
 }
 
@@ -1303,8 +1338,8 @@ export function crossings(points: ScriptPoint[], figure: number, way: "above" | 
 function delay(run: SignalRun, c: SignalCheck, ev: { ms: number; level?: 0 | 1 }[], judge: (m: { mean: number; min: number; max: number }, how: "share", note?: string, failAnyway?: boolean) => CheckResult, unmeasured: (why: string) => CheckResult, window?: { from: number; to: number }, whole: PinEvent[] = []): CheckResult {
   // What answers: a pin's change (to the level asked for, where one is), or for a check of printed lines, a matching line.
   const toward = c.pin && c.to !== undefined ? c.to : undefined;
-  const answer = c.pin ? (toward !== undefined ? `change of ${c.pin} to ${toward}` : `change of ${c.pin}`) : "matching line";
-  const subject = c.pin ? (toward !== undefined ? `pin ${c.pin} did not go to ${toward}` : `pin ${c.pin} did not change`) : "no matching line was printed";
+  const answer = c.pin ? (toward !== undefined ? `change of ${c.pin} to ${toward}` : `change of ${c.pin}`) : c.screen ? "new picture" : "matching line";
+  const subject = c.pin ? (toward !== undefined ? `pin ${c.pin} did not go to ${toward}` : `pin ${c.pin} did not change`) : c.screen ? "no new picture came" : "no matching line was printed";
   if (c.to !== undefined && !c.pin) return unmeasured("to (the level to go to) is for a pin's delay_ms");
   if (!c.after) return unmeasured(c.pin ? "give after: the input the delay is measured from" : "give after (an input or a pin) or afterLine (a pattern): what the delay is measured from");
   const button = run.inputs.filter((p) => p.name === c.after);
@@ -1563,11 +1598,11 @@ export function runText(run: SignalRun, maxEvents = 400): string {
   const span = (m: { min: number; max: number }) => (fmt(m.min) === fmt(m.max) ? fmt(m.min) : `${fmt(m.min)} to ${fmt(m.max)}`);
   const out: string[] = [`Simulated run of ${run.seconds} s on Zephyr's native_sim board (pretend pins; times are the simulation's own, exact to 0.1 ms; nothing electrical is modelled).`, ""];
   const names = [...new Set(run.pins.map((p) => p.name))];
-  if (!names.length) out.push("No output pin changed.");
+  if (!names.length && !run.screens?.length) out.push("No output pin changed.");
   // A program that neither printed nor drove a pin (nor a PWM output) gave the run nothing to judge. That is a fact about this run; where it
   // stopped is found by printing, since the run shows every printed line with its time. A short run may just have
   // ended before the program's first action.
-  if (!names.length && !run.lines.length && !(run.pwm ?? []).length) {
+  if (!names.length && !run.lines.length && !(run.pwm ?? []).length && !run.screens?.length) {
     const why = "it returned early, it waits for ever for something that never comes (a semaphore, an event, an input the run did not give), or a call it repeats fails each time without a word. Print the result code of each set-up call and of each read, and run again: the printed lines show where it stops.";
     out.push(run.seconds < 2
       ? `The program printed nothing and drove no output in the first ${run.seconds} s, which is all this run covered. If its first action comes later than that, run for longer (seconds). If not, ${why}`
@@ -1578,6 +1613,7 @@ export function runText(run: SignalRun, maxEvents = 400): string {
     const m = measurePwm(run, n);
     out.push(`PWM ${n}: ${run.pwm!.filter((x) => x.name === n).length} settings; period us: ${span(m.pwm_period_us!)}; pulse us: ${span(m.pulse_us!)}; duty %: from ${fmt(m.duty_min_percent!.mean)} to ${fmt(m.duty_max_percent!.mean)}${m.duty_sweep_ms ? `; one sweep every ms: ${fmt(m.duty_sweep_ms.mean)}` : ""}`);
   }
+  out.push(...screenLines(run.screens ?? []));
   for (const a of run.analog ?? []) out.push(a.rampMs ? `ANALOGUE ${a.name} moves to ${a.mv} mV over ${fmt(a.rampMs)} ms, from ${fmt(a.ms)} ms` : `ANALOGUE ${a.name} set to ${a.mv} mV at ${fmt(a.ms)} ms`);
   for (const e of run.sensors ?? []) {
     const unit = SENSOR_CHANNELS[e.channel] ? ` ${SENSOR_CHANNELS[e.channel]}` : "";
@@ -1637,6 +1673,8 @@ export interface SignalsResult {
    * is no compiler error to look for), `inputs` when the inputs asked for do not fit the board.
    */
   stage?: "build" | "run" | "inputs";
+  /** What was drawn on the pretend screen and strip, pixel by pixel, for a picture of it. */
+  drawn?: Drawn[];
 }
 
 /** Zephyr's build splits the lists it is given (extra modules, conf files, overlays) at spaces and semicolons. */
@@ -1780,7 +1818,10 @@ export function stimuliFor(board: BoardPins, dts: string, asked: Stimulus[]): Pl
   return { steps, sensors, typed, script };
 }
 
-export async function runSignals(dir: string, p: { seconds: number; inputs?: Stimulus[]; signal?: AbortSignal; onOutput?: (chunk: string) => void }): Promise<SignalsResult> {
+/** How a run is asked for. `screen`: the size of the person's own screen and LED strip, where the project's files do not say. */
+export interface RunAsk { seconds: number; inputs?: Stimulus[]; screen?: { width?: number; height?: number; colour?: boolean; leds?: number }; signal?: AbortSignal; onOutput?: (chunk: string) => void }
+
+export async function runSignals(dir: string, p: RunAsk): Promise<SignalsResult> {
   const command = `west build -b ${SIM_BOARD} + recorder; zephyr.exe -no-rt -stop_at=${p.seconds}`;
   if (!existsSync(path.join(dir, "prj.conf"))) return { ok: false, command, report: "Signals need a Zephyr project (a prj.conf beside CMakeLists.txt). For other projects use simulate or trace." };
   if (process.platform !== "linux") return { ok: false, command, report: notSupportedText(hostLimits(process.platform, process.arch)[0]!), setup: true, notSupported: true };
@@ -1815,7 +1856,7 @@ export async function runSignals(dir: string, p: { seconds: number; inputs?: Sti
 }
 
 /** The run itself, with the recorder's files in `probeDir`. */
-async function runIn(dir: string, probeDir: string, command: string, p: { seconds: number; inputs?: Stimulus[]; signal?: AbortSignal; onOutput?: (chunk: string) => void }): Promise<SignalsResult> {
+async function runIn(dir: string, probeDir: string, command: string, p: RunAsk): Promise<SignalsResult> {
   // Written whole and put in place by name (a link left at the name is replaced, not written through), and only
   // when the text differs: a file written again is new to the build, which would set itself up afresh every run.
   const put = async (rel: string[], content: string) => {
@@ -1827,17 +1868,23 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
   await put(["dts", "bindings", "deployable,pwm-recorder.yaml"], PWM_BINDING);
   await put(["dts", "bindings", "deployable,sensor.yaml"], SENSOR_BINDING);
   await put(["dts", "bindings", "deployable,uart.yaml"], UART_BINDING);
+  await put(["dts", "bindings", "deployable,screen.yaml"], SCREEN_BINDING);
+  await put(["dts", "bindings", "deployable,strip.yaml"], STRIP_BINDING);
   await put(["dts", "bindings", "vendor-prefixes.txt"], VENDOR_PREFIXES);
   // The host side is built into the simulator itself, beside the firmware (native_sim only).
-  await put(["CMakeLists.txt"], "zephyr_library_named(deployable_probe)\nzephyr_library_sources(probe.c)\nzephyr_library_sources_ifdef(CONFIG_SENSOR sensor.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_UART uart.c)\nif(TARGET native_simulator)\n  target_sources(native_simulator INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/probe_host.c)\nendif()\n");
+  await put(["CMakeLists.txt"], "zephyr_library_named(deployable_probe)\nzephyr_library_sources(probe.c)\nzephyr_library_sources_ifdef(CONFIG_SENSOR sensor.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_UART uart.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_SCREEN screen.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_STRIP strip.c)\nif(TARGET native_simulator)\n  target_sources(native_simulator INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/probe_host.c ${CMAKE_CURRENT_SOURCE_DIR}/screen_host.c)\nendif()\n");
   await put(["probe_host.c"], PROBE_HOST);
-  // The pretend board has no screen: Zephyr's simulated display and touch drivers need the SDL2 library on this
-  // computer, and are left out so that a project that turns a display on still builds here.
+  await put(["screen_host.c"], SCREEN_HOST);
+  await put(["screen.c"], SCREEN_SOURCE);
+  await put(["strip.c"], STRIP_SOURCE);
+  // The pretend screen is Deployable's own: Zephyr's simulated display and touch drivers need the SDL2 library on
+  // this computer and open a window, and are left out.
   // 10000 ticks a second, Zephyr's own for a tickless kernel and most real boards': a sleep of N ms then lasts N ms
   // and a tenth, as there, not N + 1. printk goes straight to the console, so that each line is timed when printed:
   // through a deferred log it would be printed, and timed, later.
   await put(["sim.conf"], "CONFIG_GPIO=y\nCONFIG_GPIO_EMUL=y\nCONFIG_ADC=y\nCONFIG_ADC_EMUL=y\nCONFIG_PWM=y\nCONFIG_SYS_CLOCK_TICKS_PER_SEC=10000\nCONFIG_LOG_PRINTK=n\nCONFIG_SDL_DISPLAY=n\nCONFIG_INPUT_SDL_TOUCH=n\n");
-  await put(["sim.overlay"], SIM_OVERLAY);
+  const drawnOn = await screenAsked(dir, p.screen);
+  await put(["sim.overlay"], `${SIM_OVERLAY}${screenOverlay(drawnOn.screen, drawnOn.screenLabels, drawnOn.leds, drawnOn.stripLabels)}`);
   await put(["sim-parts.conf"], SIM_PARTS_CONF);
   // Builds run code and scripts an AI model wrote: they get the environment without its secrets.
   const env = toolEnv({ ...process.env, ZEPHYR_TOOLCHAIN_VARIANT: "host" });
@@ -1965,7 +2012,8 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
   const eventsFile = path.join(probeDir, "events.txt");
   const printedFile = path.join(probeDir, "printed.txt");
   const clockFile = path.join(probeDir, "clock.txt");
-  const clear = () => Promise.all([eventsFile, printedFile, clockFile].map((f) => rm(f, { force: true })));
+  const screenFile = path.join(probeDir, "screen.bin");
+  const clear = () => Promise.all([eventsFile, printedFile, clockFile, screenFile].map((f) => rm(f, { force: true })));
   await clear();
   let rest = "";
   let restChars = 0;
@@ -1988,13 +2036,14 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
       if (Date.now() - (now === undefined ? started : lastMoved) >= STALL_MS && stalledAt === undefined && !stop.signal.aborted) { stalledAt = now ?? 0; stop.abort(); }
     });
   }, 500);
-  const r = await run(exe, ["-no-rt", `-stop_at=${p.seconds}`, `-deployable_events=${eventsFile}`, `-deployable_console=${printedFile}`, `-deployable_clock=${clockFile}`], {
+  const r = await run(exe, ["-no-rt", `-stop_at=${p.seconds}`, `-deployable_events=${eventsFile}`, `-deployable_console=${printedFile}`, `-deployable_clock=${clockFile}`, `-deployable_screen=${screenFile}`], {
     cwd: dir, timeoutMs: RUN_LIMIT_MS, signal: stop.signal,
     onOutput: (chunk) => { restChars += chunk.length; if (restChars <= REST_LIMIT_CHARS) rest += chunk; },
   }).finally(() => { clearInterval(watch); p.signal?.removeEventListener("abort", onAbort); });
   if (r.spawnError) { await clear(); return { ok: false, command, board, stage: "run", report: `The simulated program could not be started: ${r.spawnError}` }; }
   const reached = await simTime();
   const [events, printed] = await Promise.all([readRegular(eventsFile, RECORD_LIMIT_BYTES + 1024), readRegular(printedFile, RECORD_LIMIT_BYTES + 1024)]);
+  const drawn = parseScreen((await readRegularBytes(screenFile, SCREEN_LIMIT_BYTES + 1024 * 1024)) ?? Buffer.alloc(0), p.seconds);
   // Once read they are not needed: up to RECORD_LIMIT_BYTES each, they would stay behind in the project (or, for a
   // path with a space, under ~/.deployable/probe) after every run.
   await clear();
@@ -2016,7 +2065,10 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
     const mb = Math.round(RECORD_LIMIT_BYTES / (1024 * 1024));
     return { ok: false, command, board, stage: "run", report: `In ${p.seconds} s the program changed its pins or printed more than the recorder keeps (${mb} MB of pin changes, ${mb} MB of printed lines, ${Math.round(REST_LIMIT_CHARS / (1024 * 1024))} MB of other output), so the run was not judged: a part of a run judged as the whole could pass what fails. Run for fewer seconds, or print less often.` };
   }
-  const sim: SignalRun = { ...readRun(events, printed), names: board.pins.map((x) => x.name) };
+  const screens = drawn.map(screenRun).filter((s): s is ScreenRun => Boolean(s));
+  const sim: SignalRun = { ...readRun(events, printed), names: board.pins.map((x) => x.name), ...(screens.length ? { screens } : {}) };
+  if (screens.some((s) => s.name === "display") && drawnOn.screen === SCREEN_DEFAULT) notes.push(`The pretend screen's size is ${SCREEN_DEFAULT.from}. Where the person's screen is another, give verify its size (screen: { width, height, colour }).`);
+  if (screens.some((s) => s.name === "strip") && !drawnOn.stripFrom) notes.push(`The pretend LED strip has ${STRIP_DEFAULT} LEDs, Deployable's own choice, as the project's files give no chain-length. Where the person's has more or fewer, give verify the number (screen: { leds }).`);
   const words = `${notes.length ? `${notes.join("\n")}\n\n` : ""}${runText(sim)}`;
   // The simulator says "Stopped at" when the run reaches its end. A program that crashed, hit a fatal error or
   // exited ended early: what it did up to then is shown, but not judged, as checks on a program that died part way
@@ -2028,7 +2080,38 @@ async function runIn(dir: string, probeDir: string, command: string, p: { second
     const other = tail(r.output.trim(), 1500);
     return { ok: false, command, board, run: sim, stage: "run", report: `The simulated program ended before the run's ${p.seconds} s, at about ${fmt(lastMs)} ms: ${how}. A run that ended early is not judged.${said ? `\n\nIts last printed lines (${DATA_NOTE}):\n${shownData(said)}` : ""}${other ? `\n\nThe simulator's own output (${DATA_NOTE}):\n${shownData(other)}` : ""}\n\n${words}` };
   }
-  return { ok: true, command, board, run: sim, report: words };
+  return { ok: true, command, board, run: sim, report: words, ...(screens.length ? { drawn } : {}) };
+}
+
+/**
+ * The screen and strip a run pretends to have: the size the call gives, else the one the project's own devicetree
+ * files describe (its overlays for the person's board, then the board's own description as last built), else a small
+ * OLED. A program written for the person's part is then drawn at that part's size, in its pixel format.
+ */
+async function screenAsked(dir: string, asked: RunAsk["screen"]): Promise<{ screen: ScreenSpec; screenLabels: string[]; leds: number; stripFrom?: string; stripLabels: string[] }> {
+  const boards = path.join(dir, "boards");
+  const names = (existsSync(boards) ? readdirSync(boards).filter((f) => f.endsWith(".overlay") && !/^native_/.test(f)).sort().slice(0, 40) : []).map((f) => ["boards", f]);
+  const files: { name: string; text: string }[] = [];
+  for (const rel of [...names, ["build", "zephyr", "zephyr.dts"]]) {
+    const f = await canvasFreeFile(dir, rel);
+    const text = f ? await readRegular(f, 4 * 1024 * 1024) : undefined;
+    if (text) files.push({ name: rel.length > 2 ? "the board's own description" : rel.join("/"), text });
+  }
+  const said = partsDrawnOn(files);
+  const base = said.screen ?? SCREEN_DEFAULT;
+  const screen: ScreenSpec = asked?.width || asked?.height || asked?.colour !== undefined
+    ? { ...base, width: asked.width ?? base.width, height: asked.height ?? base.height, mono: asked.colour === undefined ? base.mono : !asked.colour, from: "the size given in the call" }
+    : base;
+  // One colour is packed eight rows to a byte: a height that is no multiple of 8 cannot be.
+  const whole = screen.mono && screen.height % 8 ? { ...screen, height: Math.ceil(screen.height / 8) * 8 } : screen;
+  return { screen: whole, screenLabels: said.screenLabels, leds: asked?.leds ?? said.strip?.length ?? STRIP_DEFAULT, ...(asked?.leds || said.strip ? { stripFrom: said.strip?.from ?? "the call" } : {}), stripLabels: said.stripLabels };
+}
+
+/** A file of the project by its parts, when it is a real file inside it and not reached through a link. */
+async function canvasFreeFile(dir: string, rel: string[]): Promise<string | undefined> {
+  let cur = path.resolve(dir);
+  for (const part of rel) { cur = path.join(cur, part); if ((await lstat(cur).catch(() => undefined))?.isSymbolicLink() !== false) return undefined; }
+  return cur;
 }
 
 // ── A picture of a run ──────────────────────────────────────────────────────────────────────────────────────────
