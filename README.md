@@ -6,7 +6,7 @@
 
 <sub>A real run, replayed: an Arduino sketch with Adafruit's own display library, on simulated pins. Request: "A room temperature lamp for my Arduino Uno. Show the temperature on a small OLED and as a colour on a ring of 12 LEDs, blue when cold and red when hot. A button switches between Celsius and Fahrenheit."</sub>
 
-Beta 0.7.1 · Linux, or Windows with WSL · free and open source, [Apache-2.0](LICENSE)
+Beta 0.8.0 · Linux, or Windows with WSL · free and open source, [Apache-2.0](LICENSE)
 
 ## Start
 
@@ -18,7 +18,7 @@ claude plugin install deployable --marketplace saipraveend/deployable-plugin && 
 
 **In your browser, with nothing to install.** [Open it in Claude Code on the web](https://claude.ai/code?repositories=saipraveend/Deployable-Plugin&prompt=Use%20the%20Deployable%20plugin%20from%20github.com%2Fsaipraveend%2FDeployable-Plugin.%20Write%20firmware%20that%20blinks%20an%20LED%20twice%20a%20second%20and%20prints%20a%20counter%20once%20a%20second.%20I%20don%27t%20have%20a%20board%20yet%2C%20so%20run%20it%20on%20simulated%20pins.). The first request is already typed. If the page says "Start from scratch", choose `saipraveend/Deployable-Plugin` there first, or the plugin is not loaded.
 
-You need [Claude Code](https://code.claude.com/docs/en/setup) 2.1.292 or newer, [Node.js](https://nodejs.org) 20 or newer, `git`, `curl` and a C compiler (`gcc`). No board, no Zephyr, no Arduino IDE. The first run downloads about 750 MB, once.
+You need [Claude Code](https://code.claude.com/docs/en/setup) 2.1.292 or newer, [Node.js](https://nodejs.org) 20 or newer, `git`, `curl` and a C compiler (`gcc`). No board, no Zephyr, no Arduino IDE. The first run sets up about 1 GB on your disk, once.
 
 <details>
 <summary><b>Install from inside Claude Code</b></summary>
@@ -67,7 +67,7 @@ We ran the terminal steps. The other rows follow [Claude Code's own guide](https
 
 1. **You agree on a short list.** Claude turns your words into requirements and shows which words each one came from.
 2. **It writes or changes the code**, and runs it on simulated pins with the buttons pressed, the sensors warmed and the commands typed.
-3. **You watch the run** on a page beside the chat: the board, the screen, the LEDs and the timing.
+3. **You play with it** on a page beside the chat. Your program runs there: press its buttons, move its sensors, type to it, and watch the screen, the lights and the motors answer. The measured run is there too, to play back.
 4. **Every timing is measured.** Arithmetic on the run decides what passed, not Claude's opinion of its own code. A wrong one is fixed and run again.
 5. **You take it from there.** You get the file for your board with the steps to load it, or the project set up for your editor.
 
@@ -85,7 +85,7 @@ Before it edits a project of yours, Claude runs it and keeps that run. After eac
 | **Zephyr** | ✅ With displays, LED strips and sensors | ✅ 1,191 boards from 61 chip makers, compiler included |
 | **ESP-IDF, STM32Cube, PlatformIO, MicroPython, Rust and others** | Not yet. Claude writes the code, and you check it on the board | With the tools you have installed |
 
-Name your board the way you would say it: "Pico 2", "ESP32-S3 DevKitC", "Nucleo G431RB". A board with a USB drive, such as a Pico, gets the file copied onto it. Others are programmed with their own tool, and you are asked first.
+Name your board the way you would say it: "Pico 2", "ESP32-S3 DevKitC", "Nucleo G431RB". With the file you get one web page that loads it, with the steps for your board: straight from Chrome or Edge for ESP32 boards and Arduino's GIGA, Portenta H7 and Nicla Vision, by saving it onto the board's USB drive for a Pico, a Nucleo and most boards with a built-in debugger, or with the command for the rest. On Windows, the three Arduino boards need Arduino's driver once, and the page has a button for it.
 
 **Not simulated:** Wi-Fi, Bluetooth, USB, CAN, motors under load, and anything electrical. The code for them is still written, and Claude says it was not checked.
 
@@ -130,7 +130,7 @@ You don't need a board.
 3. Then ask:               Write firmware that blinks an LED twice a second and prints a counter once a second. I don't have a board yet, so run it on simulated pins.
 
 It needs Linux, or Windows with WSL, and Node.js 20 or newer.
-The first run downloads about 750 MB, once.
+The first run sets up about 1 GB on your disk, once.
 Guide and pictures: https://github.com/saipraveend/deployable-plugin
 ```
 

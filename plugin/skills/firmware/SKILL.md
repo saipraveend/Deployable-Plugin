@@ -115,8 +115,8 @@ One call: folder, the person's words exactly, their answers, the statements, the
 
 Every reply from plan, verify, requirement_witness and result_page that writes the page gives `WORKBENCH PAGE:
 <path>` and says how to show it. The page is the person's view of the work: the request, each requirement with its
-source in their words and its result, the board drawn with its LEDs and buttons replaying the run, the timeline,
-the code and the log. Show it as soon as plan passes, before writing code, so the person can confirm the list.
+source in their words and its result, the board running their program live (they press its buttons, move its sensors
+and type to it), the checked run to play back, the code and the log. Show it as soon as plan passes, before writing code, so the person can confirm the list.
 
 - **With an artifact tool that publishes from files** (`publish_files`): read the file, then publish it as it is,
   `files: [{ "as": "index.html", "path": "<the path>" }]`, with the title the reply gives (`<project> workbench`) and
@@ -127,6 +127,12 @@ the code and the log. Show it as soon as plan passes, before writing code, so th
 - Without one: with a tool that sends a file for the person to view, send the file to be shown (rendered, not as
   a download). Otherwise give the path. If the reply says the page was opened in their browser, there is nothing to
   do: it updates when they reload it.
+- **The live board** comes with a run whose checks pass, in a file beside the page. Publish both in the same call:
+  `files: [{ "as": "index.html", "path": "<the page>" }, { "as": "live.js", "path": "<live.js>" }]`. Where you send a
+  file, send `live.html`, which has both in one. If the reply says it is still being made, call `result_page` once and
+  show the page again. Tell the person they can play with it now: it is the best way for them to see whether the
+  program does what they meant. It runs their code on a stand-in processor in the page, not on their board's chip, and
+  it decides no requirement.
 - Do not rewrite, restyle, summarise or excerpt the page. Say in one sentence what changed on it and give its link.
 
 ## 4. Write the code (Zephyr)

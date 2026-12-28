@@ -1,6 +1,6 @@
 {
   "name": "deployable",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "Write, build, run and check firmware from inside your coding agent. Requirements are held to your own words, the code is built and run on simulated pins or an emulated chip, and each requirement is reported with what showed it.",
   "author": {
     "name": "Deployable"
