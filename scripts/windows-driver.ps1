@@ -7,7 +7,7 @@ Write-Host ((Get-CimInstance Win32_OperatingSystem).Caption)
 Write-Host '--- winusb.inf, without its comments'
 $inf | Where-Object { $_ -match '\S' -and $_ -notmatch '^\s*;' } | ForEach-Object { Write-Host $_ }
 $text = $inf -join "`n"
-function Section($name) { if ($text -match "(?ims)^\[$([regex]::Escape($name))\]\s*$(.*?)(?=^\[|\z)") { $Matches[1] } else { '' } }
+function Section($name) { if ($text -match ('(?ims)^\[' + [regex]::Escape($name) + '\]\s*$(.*?)(?=^\[|\z)')) { $Matches[1] } else { '' } }
 Add-Type -Namespace Win -Name Text -MemberDefinition '[DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] public static extern int SHLoadIndirectString(string source, System.Text.StringBuilder text, int size, System.IntPtr reserved);'
 $words = New-Object System.Text.StringBuilder 260
 [void][Win.Text]::SHLoadIndirectString((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{88bae032-5a81-49f0-bc3d-a4ff138216d6}').ClassDesc, $words, 260, [IntPtr]::Zero)
