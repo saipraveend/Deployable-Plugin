@@ -574,6 +574,12 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           millivolts: z.number().min(0).max(5000).optional().describe("For an analogue input: the voltage from this moment on, 0 to 3300 (to 5000 on an Uno)"),
           value: z.number().min(-2e9).max(2e9).optional().describe("For a pretend sensor: what it reads from this moment on, in the channel's unit as Zephyr's sensor API gives it (°C, %, kPa, m/s², rad/s, lux, m). E.g. the temperature goes to 31 °C at 2 s: name ambient_temp0, atMs 2000, value 31. Give each sensor its starting value at atMs 0; a channel given none reads 0"),
           channel: z.string().max(30).optional().describe("For a pretend sensor: the channel, as Zephyr names it without SENSOR_CHAN_ (ambient_temp, humidity, press, accel_x, accel_y, accel_z, gyro_x, light, distance…). Left out: the one the name stands for (ambient_temp0: ambient_temp; accel0: accel_x). sensor0 and sensor1 always need it"),
+          x: z.number().min(0).optional().describe("For \"touch\", the touch screen: where, in the screen's pixels from its left edge. With nothing else it is a tap. A double tap is two taps 200 ms apart"),
+          y: z.number().min(0).optional().describe("For \"touch\": where, from the screen's top edge"),
+          toX: z.number().min(0).optional().describe("For \"touch\": a drag or a swipe that ends here (with toY), in a straight line over forMs (200 ms when left out; a swipe is fast, a drag slow)"),
+          toY: z.number().min(0).optional().describe("For \"touch\": see toX"),
+          forMs: z.number().min(1).max(60000).optional().describe("For \"touch\": how long the finger stays down; 1000 for a long press"),
+          finger: z.number().int().min(0).max(4).optional().describe("For \"touch\": which finger, from 0. A pinch is two moves at the same atMs, one with finger 0 and one with finger 1"),
           rampMs: z.number().min(0).max(600000).optional().describe("For a sensor value or millivolts: reach it in a straight line over this long, starting at atMs, in place of a jump"),
           text: z.string().max(200).optional().describe('For "console": the characters typed at this moment, e.g. "led on". Enter is added after them'),
           enter: z.enum(["cr", "lf", "crlf", "none"]).optional().describe('For "console": what Enter sends after the text. Default cr (carriage return), as a terminal sends; none types the text alone'),
@@ -627,7 +633,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     const direct = fw.way.kind === "usb" || fw.way.kind === "esp", setup = setupFor(fw.way);
     const needs = ([["windows", "Windows"], ["mac", "Mac"], ["linux", "Linux"]] as const).map(([o, l]) => { const f = setup[o].first; return `- ${l}: ${setup[o].say}${f ? ` ${[...(f.steps ?? []).map((x, i) => `${i + 1}. ${x}`), f.code ? `Run: ${f.code}` : "", f.after ?? ""].filter(Boolean).join(" ")}` : ""}`; }).join("\n");
     return {
-      files: `${page.one}\n(one page with everything: the live board, the firmware, and the button that ${direct ? "loads the board" : "saves the firmware file"})\nThe plain firmware file, only if they ask for it: ${fw.file}`,
+      files: `${page.one}\n(one page with everything: the program to try, the firmware, and the button that ${direct ? "loads the board" : "saves the firmware file"})\nThe plain firmware file, only if they ask for it: ${fw.file}`,
       how: `Download ${path.basename(page.one)} and open it ${direct ? "in Chrome or Edge " : ""}on the computer the board is plugged into, then press "Put it on your board". The steps for this board: ${loadSteps(fw.way).map((x) => x.title.toLowerCase()).join(", ")}. ${direct ? "Inside Claude the page cannot reach a USB port: it has to be the downloaded file. " : ""}\nWHAT EACH COMPUTER NEEDS (the page shows the right one by itself). Tell the person the line for theirs, and only that one; if you do not know whether it is a Windows PC, a Mac or Linux, ask them in one line as you send the file:\n${needs}\n${direct ? "If it stops, ask the person to press \"Copy the details for Claude\" on the page and paste them here. " : ""}By hand: ${fw.how}`,
     };
   };
@@ -642,7 +648,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     if (was?.key === key) return;
     was?.stop.abort();
     const stop = new AbortController();
-    const job = (async () => { await was?.job; return stop.signal.aborted ? "" : makeLive(dir, ask, run, checks, sources, stop.signal); })().catch((e: unknown) => `NO LIVE BOARD on the page: ${e instanceof Error ? e.message : String(e)}`);
+    const job = (async () => { await was?.job; return stop.signal.aborted ? "" : makeLive(dir, ask, run, checks, sources, stop.signal); })().catch((e: unknown) => `NOT TO BE TRIED on the page: ${e instanceof Error ? e.message : String(e)}`);
     living.set(dir, { job, key, stop });
   };
   /** The live board's line for a reply, waited for up to `ms`. */
@@ -650,7 +656,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     const entry = living.get(dir);
     if (!entry) return "";
     const done = await Promise.race([entry.job, new Promise<undefined>((r) => setTimeout(() => r(undefined), ms).unref())]);
-    return done === undefined ? "\n\nLIVE BOARD: still being made for the page (seconds, or a few minutes the first time, while its compiler is fetched: about 150 MB). Call result_page once now: it waits for it. Then show the page again." : done && `\n\n${done}`;
+    return done === undefined ? "\n\nTRY IT: still being made for the page (seconds, or a few minutes the first time, while its compiler is fetched: about 150 MB). Call result_page once now: it waits for it. Then show the page again." : done && `\n\n${done}`;
   };
   const signalsRun = async (dir: string, { seconds, inputs, checks: given, screen, board }: SignalArgs, extra: Extra & { signal?: AbortSignal }): Promise<SignalsOutcome> => {
         const toLook: string[] = [];
@@ -1706,8 +1712,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const r = await writePage(dir);
         const head = `${r.summary}\nWORKBENCH PAGE: ${r.path}`;
         // The live board's program and processor are a file of their own, so that the page stays short to read.
-        const liveFiles = r.live ? ` Publish its live board with it, in the same call: this file as index.html and ${r.live.script} as live.js (the project's program compiled, and the processor that runs it, both written by Deployable just now).` : "";
-        const liveSend = r.one ? ` Send ${r.one} for that: the same page as one file, with ${[r.live ? "its live board" : "", r.loads ? "the firmware and the button that puts it on their board" : ""].filter(Boolean).join(" and ")} inside.` : "";
+        const liveFiles = r.live ? ` Publish its program to try with it, in the same call: this file as index.html and ${r.live.script} as live.js (the project's program compiled, and the processor that runs it, both written by Deployable just now).` : "";
+        const liveSend = r.one ? ` Send ${r.one} for that: the same page as one file, with ${[r.live ? "the program to try" : "", r.loads ? "the firmware and the button that puts it on their board" : ""].filter(Boolean).join(" and ")} inside.` : "";
         if (!opts.connector) return `${head}\nIt is a complete page: publish it as it is where you can publish pages, or give the person its path.`;
         if (open !== false && !pageOpened.has(dir)) {
           const opener = openerFor(process.platform, r.path);
@@ -2169,7 +2175,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // the file goes to them, with it said that nothing was checked first.
         const fw = built?.ok && (allPass || !linux) && board && !emulated ? await firmwareFor(dir, board) : undefined;
         const way = fw ? await handOver(dir, fw) : undefined;
-        const hand = way ? `\n\nFIRMWARE FOR THE PERSON: ${way.files}\n${linux ? "" : "No simulated run was made on this computer, so nothing about this image has been checked: say that when you send it.\n"}${/being made/.test(lively) ? "First call result_page once, so that the live board is in the page too; then send" : "Send"} the person that page as an attachment in your reply, with your tool for sending files, even where the page is also published as an artifact: a path on this machine is no use to them, and on a cloud machine the file is lost when the session ends. If you have no way to send a file, say so plainly. Tell them how to put it on the board: ${way.how} Then ask what they see, and record it with requirement_witness.` : built?.ok && emulated ? `\n\n${board} is an emulated board: its image is built, and there is no board to copy it to. Do not ask the person to load it or what they see. Where Deployable has a starter for this board (starter without a board lists them), simulate runs the image in the emulator and returns what it prints.` : built?.ok && sim.notSupported ? "\n\nThe image for the board is built, and no simulated run decided anything about it (above)."
+        const hand = way ? `\n\nFIRMWARE FOR THE PERSON: ${way.files}\n${linux ? "" : "No simulated run was made on this computer, so nothing about this image has been checked: say that when you send it.\n"}${/being made/.test(lively) ? "First call result_page once, so that the program can be tried on the page too; then send" : "Send"} the person that page as an attachment in your reply, with your tool for sending files, even where the page is also published as an artifact: a path on this machine is no use to them, and on a cloud machine the file is lost when the session ends. If you have no way to send a file, say so plainly. Tell them how to put it on the board: ${way.how} Then ask what they see, and record it with requirement_witness.` : built?.ok && emulated ? `\n\n${board} is an emulated board: its image is built, and there is no board to copy it to. Do not ask the person to load it or what they see. Where Deployable has a starter for this board (starter without a board lists them), simulate runs the image in the emulator and returns what it prints.` : built?.ok && sim.notSupported ? "\n\nThe image for the board is built, and no simulated run decided anything about it (above)."
           : built?.ok && !allPass ? `\n\nThe image for the board is built, but not every check passed: ${failedHere ? "fix the code" : "fix the checks that were not judged"} and verify again before the person puts it on their board.` : "";
         const late = boardResult.late ? `\n\nBUILD for ${board}: ${boardResult.late}` : "";
         // The result comes first, in one line a reader cannot miss; the detail follows.

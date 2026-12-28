@@ -204,7 +204,7 @@ describe("a canvas that came with the folder", () => {
     const { dir } = await forged();
     const page = await writeResultPage(dir, "p", true);
     const html = await readFile(page.path, "utf8");
-    expect(page.summary).toMatch(/^0 of 1 requirements passed/);
+    expect(page.summary).toMatch(/^0 of 1 requirement passed/);
     expect(page.summary).not.toMatch(/[1-9]\d* shown on real hardware/);
     expect(html).not.toContain("You checked this at the board");
     const shared = renderSharePage("p", await canvasState(dir), new Date(0));
@@ -214,7 +214,7 @@ describe("a canvas that came with the folder", () => {
     await recordEvidence(dir, run({ kind: "flash", level: "hardware", summary: "board programmed", command: "zephyr flash" }), "ok");
     await linkEvidence(dir, { requirement: "R1", verdict: "pass", note: "the relay clicks", actor: "user" });
     const after = await writeResultPage(dir, "p", true);
-    expect(after.summary).toMatch(/^1 of 1 requirements passed; 1 shown on real hardware/);
+    expect(after.summary).toMatch(/^1 of 1 requirement passed; 1 shown on real hardware/);
     expect(await readFile(after.path, "utf8")).toContain("You checked this at the board");
   });
 

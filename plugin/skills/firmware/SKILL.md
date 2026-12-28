@@ -114,10 +114,11 @@ One call: folder, the person's words exactly, their answers, the statements, the
 ## 3. Show the workbench page, now and after every step
 
 Every reply from plan, verify, requirement_witness and result_page that writes the page gives `WORKBENCH PAGE:
-<path>` and says how to show it. The page is the person's view of the work: the request, each requirement with its
-source in their words and its result, the board running their program live (they press its buttons, move its sensors
-and type to it), the checked run to play back, and, once it is built for their board, the button that puts it there and
-how full each memory of the chip is, the code and the log. Show it as soon as plan passes, before writing code, so the person can confirm the list.
+<path>` and says how to show it. The page is the person's view of the work, one thing per tab: **Try it** (their
+program running in the page: they touch its screen, press its buttons, move its sensors, type to it), **Put it on your
+board** (once it is built for one), **Test results** (each requirement with its source in their words, and the test to
+play back), **Memory** (how full each memory of the chip is), **Code** and **History**. Call the tabs by these names
+when you speak of them. Show it as soon as plan passes, before writing code, so the person can confirm the list.
 
 - **With an artifact tool that publishes from files** (`publish_files`): read the file, then publish it as it is,
   `files: [{ "as": "index.html", "path": "<the path>" }]`, with the title the reply gives (`<project> workbench`) and
@@ -128,7 +129,7 @@ how full each memory of the chip is, the code and the log. Show it as soon as pl
 - Without one: with a tool that sends a file for the person to view, send the file to be shown (rendered, not as
   a download). Otherwise give the path. If the reply says the page was opened in their browser, there is nothing to
   do: it updates when they reload it.
-- **The live board** comes with a run whose checks pass, in a file beside the page. Publish both in the same call:
+- **Try it** comes with a run whose checks pass, in a file beside the page. Publish both in the same call:
   `files: [{ "as": "index.html", "path": "<the page>" }, { "as": "live.js", "path": "<live.js>" }]`. Where you send a
   file, send `<project>.html`, which has everything in one. If the reply says it is still being made, call `result_page` once and
   show the page again. Tell the person they can play with it now: it is the best way for them to see whether the
@@ -168,6 +169,15 @@ In the project folder: `CMakeLists.txt`, `prj.conf`, `src/main.c`.
   verify's `screen` gives another. An addressable LED strip (WS2812, SK6812, APA102): `DEVICE_DT_GET(DT_ALIAS(led_strip))` with
   `led_strip_update_rgb` (`CONFIG_LED_STRIP=y`). On the person's board the project's overlay names the real part
   (`part_driver` gives it).
+- A touch screen: listen to `DEVICE_DT_GET(DT_CHOSEN(zephyr_touch))` with `INPUT_CALLBACK_DEFINE` (`CONFIG_INPUT=y`).
+  A finger's place comes as `INPUT_ABS_X` and `INPUT_ABS_Y`, in the screen's own pixels, then `INPUT_BTN_TOUCH`, 1 at
+  every point while it is down and 0 as it lifts; handle `INPUT_ABS_MT_SLOT` (which finger, sent first) only when the
+  request needs two fingers. Or let LVGL do it: with `CONFIG_INPUT=y` its buttons, sliders, scrolling and
+  `LV_EVENT_GESTURE` work from the same panel with nothing more to write. Work a gesture out from the points and
+  their times, with named limits (a swipe's shortest distance, a long press's time, a double tap's gap), and draw on a
+  thread, not in the callback. Where the person says "tap the screen" on a board whose screen has a touch panel, use
+  the panel, and a button only if they ask for one. The real panel must be the board's or shield's `zephyr,touch`: the
+  GIGA display shield's is. Arduino touch libraries are not run on the pretend pins.
 - Typed commands: read the console, `DEVICE_DT_GET(DT_CHOSEN(zephyr_console))`, with the interrupt-driven calls
   (`uart_irq_callback_user_data_set`, `uart_irq_rx_enable`, `uart_fifo_read`; `CONFIG_SERIAL=y`,
   `CONFIG_UART_INTERRUPT_DRIVEN=y`) or by polling `uart_poll_in`, or use Zephyr's shell (`CONFIG_SHELL=y`). Take a
@@ -264,6 +274,19 @@ analysis and writes the page. Give **every `simulate` requirement at least one c
 - Buttons and analogue inputs: `inputs: [{ "name": "sw0", "atMs": 1000, "active": true }, { "name": "sw0", "atMs":
   1200, "active": false }]`, `{ "name": "ain0", "atMs": 0, "millivolts": 1650 }` (with `rampMs`, the voltage is
   reached in a straight line over that long). Run long enough to see each behaviour more than once.
+- Fingers on the screen, in the screen's own pixels, for a program that listens to a touch panel:
+
+  | What the person does | The input |
+  | --- | --- |
+  | a tap | `{ "name": "touch", "atMs": 1000, "x": 240, "y": 400 }` (down for 80 ms) |
+  | a double tap | two taps, 200 ms apart |
+  | a long press | the tap with `"forMs": 1000` |
+  | a swipe or a drag | `{ "name": "touch", "atMs": 1000, "x": 400, "y": 400, "toX": 80, "toY": 400, "forMs": 200 }` (a slider: 600 ms) |
+  | a pinch | two of those at the same `atMs`, with `"finger": 0` and `"finger": 1`, moving apart or together |
+
+  `after: "touch"` runs from the moment the finger goes down. Give each gesture the program knows, and one it must
+  not take for another (a swipe that is too short, a slow double tap). The person does the same on the page with the
+  mouse or their fingers.
 - Sensor readings, in the unit Zephyr's sensor API uses (°C, %, kPa, lux, m, m/s², rad/s, gauss): `{ "name":
   "ambient_temp0", "atMs": 0, "value": 25 }`, `{ "name": "ambient_temp0", "atMs": 2000, "value": 31 }` (a step),
   `{ "name": "ambient_temp0", "atMs": 4000, "value": 20, "rampMs": 2000 }` (a ramp). Give every sensor the program
@@ -302,7 +325,7 @@ Read the reply:
 ## 6. The person's board
 
 When the board build succeeded and every check passed, the reply gives **FIRMWARE FOR THE PERSON**: one page,
-`<project>.html`, with everything in it: the live board, the firmware, the button that puts it on their board and how
+`<project>.html`, with everything in it: the program to try, the firmware, the button that puts it on their board and how
 full each memory of the chip is. Send that file as an attachment with your tool for sending files, also where you
 published the page: inside Claude a page cannot reach a USB port, so it is the downloaded file that loads the board.
 
@@ -372,7 +395,7 @@ problems where such a source is set up: check them before choosing a peripheral'
 
 Deployable runs and checks Zephyr applications and Arduino sketches on Linux. On pretend pins it models LEDs and other outputs (led0 to
 led3), buttons (sw0, sw1), analogue inputs (ain0, ain1), PWM outputs (pwm_led0 to pwm_led3), sensors read through
-Zephyr's sensor API (ambient_temp0, accel0 and the others of section 4, with the readings a run gives them), a screen and an addressable LED strip, a
+Zephyr's sensor API (ambient_temp0, accel0 and the others of section 4, with the readings a run gives them), a screen, a touch panel over it and an addressable LED strip, a
 console that prints and can be typed into, and printed lines. A pretend sensor shows what the program does with a
 reading, and a pretend screen what it draws; the chip, its driver and its bus are not modelled, so say that the
 wiring and the chip are checked only on the board. It builds for any board Zephyr knows. Whatever it cannot do, a reply says in a line that starts with

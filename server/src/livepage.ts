@@ -4,13 +4,11 @@
  * parts, their controls and this script. Without live.js, or in a browser that cannot run it, the page shows the
  * recorded run as before.
  */
-import { readdir } from "node:fs/promises";
-import path from "node:path";
 import { deflateSync } from "node:zlib";
 import { LIVE_CPU } from "./livecpu.js";
 import { LIVE_MACHINE_JS, buildLive, playLive, type LiveAsk } from "./live.js";
-import { canvasPath, readRegular, writeWhole } from "./safefs.js";
-import { SENSOR_CHANNELS, checkSignals, type CheckResult, type SignalRun } from "./signals.js";
+import { canvasPath, writeWhole } from "./safefs.js";
+import { SENSOR_CHANNELS, TOUCH, checkSignals, projectCode, type CheckResult, type SignalRun } from "./signals.js";
 import { toSketchNames } from "./sketch.js";
 
 export type LiveIn =
@@ -26,6 +24,8 @@ export interface LiveParts {
   /** The level each input rests at: device, pin, level. */
   rest: [string, number, number][];
   screens: { part: 0 | 1; w: number; h: number }[];
+  /** The screen can be touched, with one finger or with several. */
+  touch?: "finger" | "fingers";
   /** The program reads what is typed. */
   typed: boolean;
 }
@@ -45,7 +45,7 @@ export function livePartsOf(a: LiveAsk, run: SignalRun, code: string): LiveParts
   for (let ch = 0; ch < (a.made ? 64 : 4); ch++) names[`pwm ${ch}`] = pwmName(ch);
   const said = (n: string) => new RegExp(`\\b${n}\\b`).test(code);
   const pressed = new Set(run.inputs.filter((p) => p.ms > 1).map((p) => p.name));
-  for (const p of a.board.pins) if (pressed.has(p.name) || (!a.made && /^sw\d$/.test(p.name) && said(p.name))) ins.push({ k: "btn", n: p.name, dev: p.device, pin: p.pin, low: p.activeLow });
+  for (const p of a.board.pins) if (p.device !== TOUCH) if (pressed.has(p.name) || (!a.made && /^sw\d$/.test(p.name) && said(p.name))) ins.push({ k: "btn", n: p.name, dev: p.device, pin: p.pin, low: p.activeLow });
   const volts = new Map<number, number[]>();
   for (const s of a.played.steps) if (s.kind === 1 || s.kind === 3) volts.set(s.pin, [...(volts.get(s.pin) ?? []), s.value]);
   if (!a.made && /\bzephyr_user\b/.test(code)) for (const m of code.matchAll(/zephyr_user\)?\s*\)?\s*,\s*([01])\b/g)) if (!volts.has(Number(m[1]))) volts.set(Number(m[1]), [0]);
@@ -67,6 +67,7 @@ export function livePartsOf(a: LiveAsk, run: SignalRun, code: string): LiveParts
     ins: ins.slice(0, 12), outs, names,
     rest: a.played.steps.filter((s) => s.kind === 0 && s.atMs === 0).map((s) => [s.device, s.pin, s.value]),
     screens: (run.screens ?? []).map((s) => ({ part: s.name === "strip" ? 1 : 0, w: s.width, h: s.height })),
+    ...(a.touch ? { touch: a.touch } : {}),
     typed: Boolean(a.board.typing) && (Boolean(run.typed?.length) || /\buart_(?:irq_rx_enable|poll_in|fifo_read)\b|\bCONFIG_SHELL=y|\bSerial\s*\.\s*(?:read|available|parse|peek)|\bconsole_get/.test(code)),
   };
 }
@@ -112,6 +113,7 @@ onmessage = async ({ data: d }) => {
   try {
     if (d.boot) { chip = await open(d.boot.cpu); program = await open(d.boot.image); rest = d.boot.rest; await boot(); on = d.boot.on; postMessage({ ready: 1 }); tick(); }
     else if (d.pin) m.pin(...d.pin);
+    else if (d.touch) m.touch(...d.touch);
     else if (d.mv) volts[d.mv[0]] = d.mv[1];
     else if (d.sen) sens[d.sen[0]] = d.sen[1];
     else if (d.type) m.type(d.type);
@@ -135,12 +137,12 @@ globalThis.DEPLOYABLE_LIVE = {
 
 /** The page's side: draws what the board does and passes on what the person does. Needs $, $$ and E of the page's script. */
 export const LIVE_PAGE_JS = String.raw`
-const lbox=$('#live'),LD=globalThis.DEPLOYABLE_LIVE,sw=$('#which');
+const lbox=$('#live'),LD=globalThis.DEPLOYABLE_LIVE;
 if(lbox&&LD&&typeof DecompressionStream==='function'&&typeof WebAssembly==='object'&&typeof Worker==='function'){
 const P=JSON.parse($('#liveparts').textContent),seen=new Map(),SPAN=8000,calm=matchMedia('(prefers-reduced-motion: reduce)').matches;
 let T=0,at=performance.now(),on=!calm,line='',shown=[],busy=0,w=null;
 const con=$('#lcon'),sc=$('#lscope'),g=sc.getContext('2d'),go=$('#lgo'),say=$('#lsay'),lines=[];
-const part=(id,k)=>{let p=seen.get(id);if(p)return p;const n=P.names[id]||id;let el=$$('.part',lbox).find(e=>e.dataset.id===id);
+const part=(id,k)=>{let p=seen.get(id);if(p)return p;const n=P.names[id]||id;let el=$$('.part',lbox).find(e=>e.dataset.id===id);if(!el&&/deployable_touch/.test(id)){el=document.createElement('div');p={n,k,el,tr:null,v:null,h:[[0,0]],c:'#7cc4ff',now:0,edges:0};seen.set(id,p);return p}
 if(!el){const d=document.createElement('div');d.className='lane';d.innerHTML='<span class="tr"></span><div class="part '+k+'"><i></i><small></small><b class="v"></b></div>';$('small',d).textContent=n;$('.louts',lbox).append(d);el=$('.part',d)}
 p={n,k,el,tr:el.closest('.lane').querySelector('.tr'),v:$('.v',el),h:[[0,0]],c:getComputedStyle(el).getPropertyValue('--c').trim()||'#ffc83d',now:0,edges:0};seen.set(id,p);return p};
 const put=(p,t,v,word)=>{p.h.push([t,v]);p.now=v;p.word=word;p.edges++;if(p.h.length>4000)p.h.splice(0,1500)};
@@ -149,10 +151,11 @@ function event(s){const e=s.trim().split(' '),t=+e[3]/1000;
 if(e[0]==='@pin'){const p=part('pin '+e[1]+' '+e[2],'led'),v=+e[4];put(p,t,v,v?'on':'off')}
 else if(e[0]==='@pwm'){const p=part('pwm '+e[2],'pwm'),per=+e[4],pul=+e[5]||0,d=per?pul/per:0,servo=per>=15000&&per<=25000&&pul>=400&&pul<=2600;p.el.classList.toggle('servo',servo);if(servo)p.el.style.setProperty('--turn',((pul-1500)*.09).toFixed(1)+'deg');put(p,t,servo?(pul-400)/2200:d,servo?(pul/1000).toFixed(2)+' ms':Math.round(d*100)+' %')}}
 function print(s){for(const c of s.replace(/\x1b\[[0-9;]*[A-Za-z]/g,'')){if(c==='\r')continue;if(c==='\n'){if(line.trim()&&!/^\*\*\* Booting/.test(line)){lines.push([T,line]);if(lines.length>200)lines.shift()}line=''}else if(line.length<400)line+=c}
-con.innerHTML=lines.slice(-9).map(l=>(l[2]?'<i>typed ›</i> ':'')+E(l[1])).concat(line?[E(line)]:[]).join('\n')||'<i>nothing printed yet</i>'}
+con.innerHTML=lines.slice(-Math.max(9,Math.floor((con.clientHeight-16)/21))).map(l=>(l[2]?'<i>typed ›</i> ':'')+E(l[1])).concat(line?[E(line)]:[]).join('\n')||'<i>nothing printed yet</i>'}
 const cans={};for(const c of $$('canvas[data-part]',lbox))cans[c.dataset.part]=c;
 const strips={};
-function size(p,W,H){const c=cans[p];if(!c)return;if(H===1){strips[p]=new Uint32Array(W);c.width=720;c.height=Math.max(24,Math.min(60,720/W));}else{c.width=W;c.height=H}}
+const dims={};
+function size(p,W,H){const c=cans[p];if(!c)return;if(H!==1){dims[p]=[W,H];fit(c,W,H)}if(H===1){strips[p]=new Uint32Array(W);c.width=720;c.height=Math.max(24,Math.min(60,720/W));}else{c.width=W;c.height=H}}
 function shot([p,x,y,W,H,b]){const c=cans[p];if(!c)return;const q=c.getContext('2d');if(!strips[p]){q.putImageData(new ImageData(new Uint8ClampedArray(b),W,H),x,y);return}
 strips[p].set(new Uint32Array(b),x);const n=strips[p].length,z=c.width/n;q.clearRect(0,0,c.width,c.height);strips[p].forEach((v,i)=>{q.beginPath();q.arc((i+.5)*z,c.height/2,Math.min(z,c.height)*.4,0,7);q.fillStyle='rgb('+(v&255)+','+(v>>8&255)+','+(v>>16&255)+')';q.fill();q.strokeStyle='#ffffff40';q.stroke()})}
 function scope(){const dpr=Math.min(2,devicePixelRatio||1),W=sc.clientWidth,rows=[...seen.values()].slice(0,10),H=Math.max(60,rows.length*34+24);if(sc.width!==Math.round(W*dpr)||sc.height!==Math.round(H*dpr)){sc.width=Math.round(W*dpr);sc.height=Math.round(H*dpr);sc.style.height=H+'px'}
@@ -160,23 +163,34 @@ g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,W,H);g.font='12px "JetBrains Mon
 g.fillStyle='#8fa3cc';g.strokeStyle='#22315a';g.lineWidth=1;for(let s=Math.ceil((now-SPAN)/1000);s*1000<=now;s++){if(s<0)continue;const x=X(s*1000);g.beginPath();g.moveTo(x,0);g.lineTo(x,H-20);g.stroke();if(x<W-26&&(W>480||s%2===0))g.fillText(s+' s',x+3,H-6)}
 rows.forEach((p,i)=>{const lo=i*34+28,hi=lo-20;g.fillStyle=p.c;g.fillText(p.n.slice(0,14),0,lo-5);g.strokeStyle=p.c;g.lineWidth=2;g.beginPath();let k=p.h.length-1;while(k>0&&p.h[k][0]>now-SPAN)k--;let y=lo-(lo-hi)*p.h[k][1];g.moveTo(L,y);let px=-1;for(k++;k<p.h.length;k++){const x=Math.max(L,X(p.h[k][0])),y2=lo-(lo-hi)*p.h[k][1];if(x-px>.4||k===p.h.length-1){g.lineTo(x,y);px=x}g.lineTo(x,y2);y=y2}g.lineTo(W-4,y);g.stroke()});
 g.fillStyle='#ffc83d';for(const l of lines)if(l[0]>now-SPAN)g.fillRect(X(l[0]),H-20,2,5)}
-function frame(){if(!lbox.hidden){seen.forEach(paint);scope()}requestAnimationFrame(frame)}
+function frame(){if(!hid()){seen.forEach(paint);scope()}requestAnimationFrame(frame)}
+const hid=()=>$('#v-try').hidden;
 const run=v=>{on=v;w.postMessage({run:v});go.textContent=v?'Pause':'Go on'};
 const inputs=()=>{for(const i of P.ins){if(i.k==='ain')w.postMessage({mv:[i.ch,i.v]});if(i.k==='sen')w.postMessage({sen:[i.dev+' '+i.chan,i.v]})}};
-const fail=why=>{lbox.hidden=true;sw.hidden=true;const r=$('#replay');if(r)r.hidden=false;const n=$('#lwhy');if(n){n.hidden=false;n.textContent='The live board could not run in this browser ('+why+'). The checked run plays below.'}};
-const show=live=>{lbox.hidden=!live;const r=$('#replay');if(r)r.hidden=live;for(const b of $$('button',sw))b.setAttribute('aria-pressed',(b.dataset.w==='live')===live);if(w&&!document.hidden){if(live&&go.dataset.was!=='no')run(true);else if(!live){go.dataset.was=on?'':'no';run(false)}}};
+const fail=why=>{$('#t-try').hidden=true;if(!hid())openTab('reqs');const n=$('#lwhy');if(n){n.hidden=false;n.textContent='Your program could not run in this browser ('+why+'), so there is nothing to try here. The test plays below.'}};
+const rest=()=>{if(go.dataset.was===undefined){go.dataset.was=on?'':'no';if(on)run(false)}},back=()=>{const w0=go.dataset.was;delete go.dataset.was;if(w0==='')run(true)};
+const look=()=>{if(!lbox.dataset.ready)return;if(document.hidden||hid())rest();else if(go.dataset.was!==undefined)back()};
 try{w=new Worker(URL.createObjectURL(new Blob([LD.worker],{type:'text/javascript'})))}catch(e){fail(e.message)}
 if(w){
 w.onerror=e=>fail(e.message||'its worker did not start');
 w.onmessage=({data:d})=>{if(d.failed)return fail(d.failed);if(d.size)return size(...d.size);
-if(d.ready){sw.hidden=false;show(true);if(calm)run(false);requestAnimationFrame(frame);lbox.dataset.ready='1';return}
+if(d.ready){if(calm)run(false);requestAnimationFrame(frame);lbox.dataset.ready='1';look();return}
 if(d.fresh){seen.forEach(p=>{p.h=[[0,0]];p.now=0;p.word=''});lines.length=0;line='';T=0;print('');return}
 if(d.t===undefined)return;T=d.t;at=performance.now();for(const s of d.evs)event(s);if(d.text)print(d.text);for(const s of d.shots)shot(s);
 busy=busy*.95+(d.skipped>0?.05:0);say.textContent=d.halt?'The program stopped itself. Start it again to go on.':busy>.3?'It draws faster than this computer can follow, so some pictures are skipped. Its clock keeps real time.':'';if(d.halt)run(false)};
 inputs();w.postMessage({boot:{cpu:LD.cpu,image:LD.image,rest:P.rest,on}});print('');
 go.addEventListener('click',()=>run(!on));$('#lagain').addEventListener('click',()=>{on=true;go.textContent='Pause';w.postMessage({again:1})});
-document.addEventListener('visibilitychange',()=>{if(lbox.hidden)return;if(document.hidden){go.dataset.was=on?'':'no';if(on)run(false)}else if(go.dataset.was==='')run(true)});
-for(const b of $$('button',sw))b.addEventListener('click',()=>show(b.dataset.w==='live'));
+document.addEventListener('visibilitychange',look);document.addEventListener('tab',look);
+/* The touch screen: every finger that is put on it, or the mouse. With Shift, the mouse is two fingers, the second opposite the first about the screen's middle. */
+if(P.touch&&cans[0]){const c=cans[0],p=part('pin deployable_touch 0','btn'),many=P.touch==='fingers',down=new Map();p.n='touch';
+const place=e=>{const b=c.getBoundingClientRect(),d=dims[0]||[1,1],f=c.clientLeft;return[Math.max(0,Math.min(.9999,(e.clientX-b.left-f)/c.clientWidth)),Math.max(0,Math.min(.9999,(e.clientY-b.top-f)/c.clientHeight)),d]};
+const tell=(n,x,y,d,v)=>{w.postMessage({touch:[n,Math.floor(x*d[0]),Math.floor(y*d[1]),v]});finger(c,n,v?x:null,y)};
+const put1=(e,v)=>{const s=down.get(e.pointerId);if(!s)return;const[x,y,d]=place(e);tell(s.n,x,y,d,v);if(s.two!==undefined)tell(s.two,.9999-x,.9999-y,d,v)};
+c.classList.add('touch');c.tabIndex=0;c.addEventListener('contextmenu',e=>e.preventDefault());
+c.addEventListener('pointerdown',e=>{if(e.button)return;if(!many&&down.size)return;const used=new Set([...down.values()].flatMap(s=>[s.n,s.two]));let n=0;while(used.has(n))n++;if(n>4)return;try{c.setPointerCapture(e.pointerId)}catch(x){}down.set(e.pointerId,{n,...(many&&e.shiftKey?{two:n+1}:{})});if(down.size===1)put(p,T,1,'touched');put1(e,1)});
+c.addEventListener('pointermove',e=>{const s=down.get(e.pointerId);if(!s)return;const now=performance.now();if(now-(s.at||0)<8)return;s.at=now;put1(e,1)});
+for(const x of['pointerup','pointercancel','lostpointercapture'])c.addEventListener(x,e=>{if(!down.has(e.pointerId))return;put1(e,0);down.delete(e.pointerId);if(!down.size)put(p,T,0,'')});
+c.addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&!e.repeat){e.preventDefault();const d=dims[0]||[1,1];tell(0,.5,.5,d,1);put(p,T,1,'touched');setTimeout(()=>{tell(0,.5,.5,d,0);put(p,T,0,'')},80)}})}
 for(const el of $$('.btn[data-i]',lbox)){const i=P.ins[+el.dataset.i],id='pin '+i.dev+' '+i.pin,p=part(id,'btn');p.word='released';let down=false;
 const set=v=>{if(v===down)return;down=v;el.classList.toggle('on',v);put(p,T,v?1:0,v?'pressed':'released');w.postMessage({pin:[i.dev,i.pin,v!==i.low?1:0]})};
 el.addEventListener('pointerdown',e=>{try{el.setPointerCapture(e.pointerId)}catch(x){}set(true)});for(const x of['pointerup','pointercancel','lostpointercapture','blur'])el.addEventListener(x,()=>set(false));
@@ -188,9 +202,7 @@ const f=$('#ltype');if(f)f.addEventListener('submit',e=>{e.preventDefault();cons
 
 /** The live board's own styles; the parts, screen and console look as they do in the recorded run. */
 export const LIVE_CSS = `
-.which{max-width:1180px;margin:0 auto 14px;padding-inline:max(16px,4vw);display:flex;gap:8px;flex-wrap:wrap}
-.which button,.lbar button,#ltype button{font:600 15px var(--sans);min-height:44px;padding:8px 18px;border-radius:999px;border:1.5px solid var(--deskink);background:transparent;color:var(--deskink);cursor:pointer}
-.which button[aria-pressed=true]{background:var(--deskink);color:var(--desk)}
+.lbar button,#ltype button{font:600 15px var(--sans);min-height:44px;padding:8px 18px;border-radius:999px;border:1.5px solid var(--deskink);background:transparent;color:var(--deskink);cursor:pointer}
 .lbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.lbar button{border-color:#5b74b5;color:#fff}.lbar h2{margin:0;flex:1;font-size:16px;color:#fff;min-width:9em}
 button.part{font:inherit;color:inherit;background:none;border:0;padding:6px 0;cursor:pointer;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;min-height:44px}
 button.part:hover i{box-shadow:inset 0 0 0 2px #ffc83d}
@@ -198,8 +210,9 @@ button.part:hover i{box-shadow:inset 0 0 0 2px #ffc83d}
 .servo i{border-radius:5px;width:34px;height:26px;margin-top:10px;background:#0f1a33}.servo i::after{inset:auto;left:50%;top:50%;width:6px;height:28px;margin:-24px 0 0 -3px;border-radius:4px;background:#fff;opacity:1;transform-origin:50% 24px;transform:rotate(var(--turn,0deg));transition:transform .08s linear}.servo i::before{display:none}
 #ltype{display:flex;gap:8px;padding:8px 10px;background:#17244a}#ltype input{flex:1;min-height:44px;font:16px var(--mono);border:1px solid #3b5394;border-radius:8px;background:#0e1730;color:#fff;padding:0 12px}#ltype button{border-color:#5b74b5;color:#fff}
 #lscope{display:block;width:100%}#lcon{min-height:9em}#lsay{min-height:1.4em}
-.which button:focus-visible,.lbar button:focus-visible,#ltype :focus-visible,button.part:focus-visible,.slide input:focus-visible{outline:3px solid #ffc83d;outline-offset:2px}
-#live .lcd canvas{max-height:78vh;width:auto!important}#live .board:has(.strip){padding-bottom:32px}
+.lbar button:focus-visible,#ltype :focus-visible,button.part:focus-visible,.slide input:focus-visible{outline:3px solid #ffc83d;outline-offset:2px}
+#live{align-items:stretch}#live .scope{display:flex;flex-direction:column}#live .term{flex:1;display:flex;flex-direction:column}#live .con{flex:1 1 0;min-height:200px;overflow-y:hidden}
+canvas.touch{cursor:pointer;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}canvas.touch:focus-visible{outline:3px solid #ffc83d;outline-offset:2px}.ways{margin:0;font-size:14px;color:#c9d6ff}#live .board:has(.strip){padding-bottom:32px}
 @media (max-width:540px){.lbar h2{flex-basis:100%}.slide{max-width:none;padding-right:0}#live .col{grid-auto-flow:row;grid-template-columns:repeat(auto-fit,minmax(68px,1fr));justify-items:center;grid-auto-columns:auto}#live .lane.wide{grid-column:1/-1;width:100%}}
 `;
 
@@ -219,40 +232,31 @@ export const isLiveRecord = (x: unknown): x is LiveRecord => {
 };
 
 /** The live board's part of the page. `chip`: what the drawing is called; `own`: the person's board's own chip, where it is known. */
-export function liveView(r: LiveRecord & { parts: LiveParts }, o: { chip: string; board?: string; own?: string; colours: Map<string, string>; ring: (n: number) => boolean }, esc: (s: string) => string): string {
+export function liveView(r: LiveRecord & { parts: LiveParts }, o: { chip: string; board?: string; own?: string; colours: Map<string, string> }, esc: (s: string) => string): string {
   const p = r.parts;
   const c = (n: string) => { const v = o.colours.get(n); return v ? ` style="--c:${v}"` : ""; };
   const ins = p.ins.map((i, k) => i.k === "btn"
     ? `<div class="lane"><button type="button" class="part btn" data-i="${k}" data-id="${esc(`pin ${i.dev} ${i.pin}`)}" aria-label="Press ${esc(i.n)}"><i></i><small>${esc(i.n)}</small><b class="v">released</b></button><span class="tr"></span></div>`
     : `<div class="lane wide"><label class="slide"><span>${esc(i.n)}</span><output>${i.k === "ain" ? `${Math.round(i.v)} mV` : `${+i.v.toFixed(2)}${i.u ? ` ${esc(i.u)}` : ""}`}</output><input type="range" data-i="${k}" min="${i.k === "ain" ? 0 : i.lo}" max="${i.k === "ain" ? i.max : i.hi}" step="${i.k === "ain" ? 10 : +((i.hi - i.lo) / 200).toPrecision(1)}" value="${i.v}"></label></div>`).join("");
   const outs = p.outs.map((x) => `<div class="lane"><span class="tr"></span><div class="part ${x.k}" data-id="${esc(x.id)}"${c(x.n)}><i></i><small>${esc(x.n)}</small><b class="v"></b></div></div>`).join("");
-  const screens = p.screens.map((s) => `<figure class="${s.h !== 1 ? "lcd" : "strip"}"><canvas data-part="${s.part}" width="${s.h === 1 ? 720 : s.w}" height="${s.h === 1 ? 40 : s.h}"${s.h !== 1 ? ` style="width:${s.w * Math.max(1, Math.min(3, Math.floor(384 / s.w)))}px"` : ""} role="img" aria-label="${s.h === 1 ? `The LED strip of ${s.w}` : `The ${s.w} by ${s.h} screen`}, live"></canvas></figure>`).join("");
+  const screens = p.screens.map((s) => `<figure class="${s.h !== 1 ? "lcd" : "strip"}"><span class="glass"><canvas data-part="${s.part}" width="${s.h === 1 ? 720 : s.w}" height="${s.h === 1 ? 40 : s.h}"${" "}role="img" aria-label="${s.h === 1 ? `The LED strip of ${s.w}` : `The ${s.w} by ${s.h} screen`}, as your program draws it now${p.touch && s.h !== 1 ? ". Touch it with a finger or the mouse; Enter taps its middle" : ""}"></canvas></span></figure>`).join("");
   const many = (k: "btn" | "dial", words: string) => { const n = p.ins.filter((i) => (i.k === "btn") === (k === "btn")).length; return n ? `${words}${n > 1 ? "s" : ""}` : ""; };
-  const does = [many("btn", "press the button"), many("dial", "move the slider"), p.typed ? "type a command" : ""].filter(Boolean);
-  const hint = does.length ? `${does.length > 1 ? `${does.slice(0, -1).join(", ")} and ${does.at(-1)}` : does[0]}.` : "";
-  const same = r.again?.of ? (r.again.failed.length ? `Given the checked run's inputs, ${r.again.passed} of its ${r.again.of} checks pass here too. Not here: ${r.again.failed.join("; ")}.` : `Given the checked run's inputs, ${r.again.of === 1 ? "its check passes" : `all ${r.again.of} of its checks pass`} here too.`) : "";
-  return `<div class="which" id="which" hidden role="group" aria-label="What the board shows"><button type="button" data-w="live" aria-pressed="true">Live board</button><button type="button" data-w="run" aria-pressed="false">Checked run</button></div>
-<div class="bench" id="live" hidden>
-<div class="board"><span class="silk">running now, in this page</span>
-<div class="pcb${ins ? "" : " noin"}">${ins ? `<div class="col">${ins}</div>` : ""}<div class="mcu"><div class="chip"><b>${esc(o.chip)}</b><small>live</small></div></div><div class="col louts">${outs}</div></div>
+  const does = [p.touch && p.screens.some((s) => s.h !== 1) ? "touch the screen" : "", many("btn", "press the button"), many("dial", "move the slider"), p.typed ? "type a command" : ""].filter(Boolean);
+  const hint = does.length ? `${does.length > 1 ? `${does.slice(0, -1).join(", ")} and ${does.at(-1)}` : does[0]}` : "";
+  const same = r.again?.of ? (r.again.failed.length ? `Given the test's inputs, ${r.again.passed} of its ${r.again.of} checks pass here too. Not here: ${r.again.failed.join("; ")}.` : `Given the test's inputs, ${r.again.of === 1 ? "its check passes" : `${r.again.of === 2 ? "both" : `all ${r.again.of}`} of its checks pass`} here too.`) : "";
+  const ways = p.touch ? `<p class="ways">The screen feels your finger or your mouse: tap, hold, drag or swipe, as on the real one.${p.touch === "fingers" ? " For a pinch, use two fingers, or hold Shift and drag." : ""}</p>` : "";
+  return `<div class="pcbband band"><div class="bench" id="live">
+<div class="board${p.screens.some((s) => s.h > s.w) ? " side" : ""}">
+<div class="pcb${ins ? "" : " noin"}">${ins ? `<div class="col">${ins}</div>` : ""}<div class="mcu"><div class="chip"><b>${esc(o.chip)}</b><small>running</small></div></div><div class="col louts">${outs}</div></div>
 ${screens}
 </div>
-<div class="scope"><div class="lbar"><h2>${hint ? esc(hint.charAt(0).toUpperCase() + hint.slice(1)) : "Your program, running"}</h2><button type="button" id="lgo">Pause</button><button type="button" id="lagain">Restart</button></div>
+<div class="scope"><div class="lbar"><h2>${hint ? esc(hint.charAt(0).toUpperCase() + hint.slice(1)) : "Your program, running"}</h2><button type="button" id="lgo">Pause</button><button type="button" id="lagain">Restart</button></div>${ways}
 <canvas id="lscope" height="60" role="img" aria-label="The last 8 seconds of the pins"></canvas>
 <div class="term"><div class="termhead"><span>Serial console</span></div><pre class="con" id="lcon" aria-live="off"></pre>${p.typed ? `<form id="ltype"><input type="text" id="ltext" maxlength="200" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Type to the program" placeholder="Type a command"><button type="submit">Send</button></form>` : ""}</div>
 <p class="note" id="lsay" role="status"></p>
-<p class="note">Your code, running on a stand-in processor. ${o.board ? `The file for your board is built separately${o.own ? ` for its ${esc(o.own)}` : ", for its own chip"}. ` : ""}${esc(same)}</p></div>
+<p class="note">This is your own code, running in the page on a stand-in processor. ${o.board ? `Your board gets a build of its own${o.own ? `, for its ${esc(o.own)}` : ""}. ` : ""}${esc(same)}</p></div>
 <script type="application/json" id="liveparts">${JSON.stringify(p).replace(/[<>&\u2028\u2029]/g, (x) => `\\u${x.charCodeAt(0).toString(16).padStart(4, "0")}`)}</script>
-</div>`;
-}
-
-/** The project's own sources, as text to find the names of parts in. */
-async function sourcesOf(dir: string): Promise<string> {
-  let out = "";
-  for (const at of [dir, path.join(dir, "src")]) for (const e of await readdir(at, { withFileTypes: true }).catch(() => [])) {
-    if (e.isFile() && /\.(?:c|cc|cpp|h|hpp|ino|conf)$/i.test(e.name) && out.length < 2_000_000) out += `${await readRegular(path.join(at, e.name), 1024 * 1024).catch(() => "")}\n`;
-  }
-  return out;
+</div></div>`;
 }
 
 /**
@@ -262,7 +266,7 @@ async function sourcesOf(dir: string): Promise<string> {
  */
 export async function makeLive(dir: string, a: LiveAsk, run: SignalRun, checks: CheckResult[], fingerprint: string, signal: AbortSignal): Promise<string> {
   const keep = async (r: LiveRecord) => { if (!signal.aborted) await writeWhole(await canvasPath(dir, "live.json"), JSON.stringify(r)); };
-  const none = async (why: string) => { await keep({ fingerprint, why }); return signal.aborted ? "" : `NO LIVE BOARD on the page: ${why}. The recorded run is there as always; nothing in the code needs changing for it.`; };
+  const none = async (why: string) => { await keep({ fingerprint, why }); return signal.aborted ? "" : `NOT TO BE TRIED on the page: ${why}. The test is there to play back as always; nothing in the code needs changing for it.`; };
   const image = await buildLive(a, undefined, signal).catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
   if (signal.aborted) return "";
   if (typeof image === "string") return none(image);
@@ -273,6 +277,7 @@ export async function makeLive(dir: string, a: LiveAsk, run: SignalRun, checks: 
   const again = own.map((c) => checkSignals(played.run, [c.check])[0]!);
   const failed = again.filter((c) => !c.pass).map((c) => c.text.replace(/^(?:FAIL|NOT JUDGED) /, ""));
   await writeWhole(await canvasPath(dir, "live.js"), liveScript(image));
-  await keep({ fingerprint, parts: livePartsOf(a, run, await sourcesOf(dir)), ...(own.length ? { again: { passed: again.length - failed.length, of: again.length, failed } } : {}) });
-  return `LIVE BOARD: the page now runs the program itself: the person can press its buttons, move its sensors and watch it answer. It runs on a stand-in processor in the page, not on their board's chip.${failed.length ? ` Given the run's inputs, ${failed.length} of its ${again.length} checks came out differently there (${failed.join("; ")}): the result above is the checked run's, and this says nothing against it. Tell the person the live board differs in that.` : ""}`;
+  const parts = livePartsOf(a, run, await projectCode(dir));
+  await keep({ fingerprint, parts, ...(own.length ? { again: { passed: again.length - failed.length, of: again.length, failed } } : {}) });
+  return `TRY IT: the page now runs the program itself, in its tab "Try it": the person can ${[parts.touch ? `touch its screen (tap, hold, drag, swipe${parts.touch === "fingers" ? ", pinch" : ""})` : "", "press its buttons", "move its sensors"].filter(Boolean).join(", ")} and watch it answer. It runs on a stand-in processor in the page, not on their board's chip.${failed.length ? ` Given the run's inputs, ${failed.length} of its ${again.length} checks came out differently there (${failed.join("; ")}): the result above is the test's, and this says nothing against it. Tell the person the program on the page differs in that.` : ""}`;
 }

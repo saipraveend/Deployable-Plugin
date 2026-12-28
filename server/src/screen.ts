@@ -125,15 +125,66 @@ properties:
     required: true
 `;
 
+export const TOUCH_BINDING = `description: Deployable's pretend touch panel, over the pretend screen. It reports where the run, or the person, touches.
+compatible: "deployable,touch"
+include: [base.yaml]
+`;
+
+/** The most fingers the pretend panel follows, as common touch controllers do. */
+export const FINGERS = 5;
+
+/**
+ * The pretend touch panel: says each touch as a touch controller's driver does (Zephyr's for the GT911): which finger,
+ * where a program follows more than one, then where it is, then that it is down or up. From a thread that may wait.
+ */
+export const TOUCH_SOURCE = `/* Written by Deployable. A pretend touch panel. Not part of the firmware. */
+#define DT_DRV_COMPAT deployable_touch
+#include <zephyr/device.h>
+#include <zephyr/input/input.h>
+#include <zephyr/kernel.h>
+struct touch { int16_t x, y; uint8_t finger, down; };
+K_MSGQ_DEFINE(deployable_touches, sizeof(struct touch), 64, 2);
+static void tell(struct k_work *w)
+{
+	const struct device *dev = DEVICE_DT_INST_GET(0);
+	struct touch t;
+	while (k_msgq_get(&deployable_touches, &t, K_NO_WAIT) == 0) {
+		if (IS_ENABLED(CONFIG_DEPLOYABLE_FINGERS)) input_report_abs(dev, INPUT_ABS_MT_SLOT, t.finger, true, K_FOREVER);
+		else if (t.finger != 0) continue;
+		input_report_abs(dev, INPUT_ABS_X, t.x, false, K_FOREVER);
+		input_report_abs(dev, INPUT_ABS_Y, t.y, false, K_FOREVER);
+		input_report_key(dev, INPUT_BTN_TOUCH, t.down, true, K_FOREVER);
+	}
+}
+static K_WORK_DEFINE(tell_work, tell);
+void deployable_touch(int finger, int x, int y, int down)
+{
+	struct touch t = { x, y, finger, down != 0 };
+	k_msgq_put(&deployable_touches, &t, K_NO_WAIT);
+	k_work_submit(&tell_work);
+}
+DEVICE_DT_INST_DEFINE(0, NULL, NULL, NULL, NULL, POST_KERNEL, CONFIG_INPUT_INIT_PRIORITY, NULL);
+`;
+
+/** The settings a program made to be touched is built with. Following more than one finger is its own to ask for, by the event that names them. */
+export const touchConf = (fingers: boolean): string => `CONFIG_INPUT=y\n${fingers ? "CONFIG_DEPLOYABLE_FINGERS=y\n" : ""}`;
+export const followsFingers = (code: string): boolean => /\bINPUT_ABS_MT_SLOT\b/.test(code);
+
+/** Whether a program is made to be touched: it listens to the touch panel itself, or draws LVGL controls that are pressed (LVGL listens to the board's touch panel by itself). */
+export const usesTouch = (code: string, conf: string): boolean =>
+  /\bzephyr_touch\b|\bINPUT_BTN_TOUCH\b|\bINPUT_ABS_(?:[XY]|MT_SLOT)\b/.test(code)
+  || (/^\s*CONFIG_LVGL=y/m.test(conf) && /\bLV_EVENT_(?:ALL|PRESS\w*|CLICKED|SHORT_CLICKED|SINGLE_CLICKED|LONG_PRESS\w*|RELEASED|VALUE_CHANGED|GESTURE)\b|\blv_(?:button|btn|slider|switch|checkbox|dropdown|roller|buttonmatrix|btnmatrix|keyboard|arc|spinbox|list|menu|tabview|tileview|calendar)_create\b|\blv_indev_/.test(code));
+
 /** The overlay's nodes for them. Labels are the project's own for its real part, so that code naming it by label builds. */
-export function screenOverlay(screen: ScreenSpec, screenLabels: string[], strip: number, stripLabels: string[]): string {
+export function screenOverlay(screen: ScreenSpec, screenLabels: string[], strip: number, stripLabels: string[], touch = false): string {
   const labels = (xs: string[]) => xs.map((l) => `${l}: `).join("");
   return `/* Written by Deployable: a pretend screen (${screen.width}x${screen.height}) and a pretend LED strip (${strip}). */
 / {
-	chosen { zephyr,display = &deployable_screen; };
+	chosen { zephyr,display = &deployable_screen;${touch ? " zephyr,touch = &deployable_touch;" : ""} };
 	aliases { led-strip = &deployable_strip; };
 	${labels(screenLabels)}deployable_screen: deployable_screen { compatible = "deployable,screen"; width = <${screen.width}>; height = <${screen.height}>;${screen.mono ? " mono;" : ""}${screen.lit ? " starts-on;" : ""} status = "okay"; };
-	${labels(stripLabels)}deployable_strip: deployable_strip { compatible = "deployable,strip"; chain-length = <${strip}>; status = "okay"; };
+	${labels(stripLabels)}deployable_strip: deployable_strip { compatible = "deployable,strip"; chain-length = <${strip}>; status = "okay"; };${touch ? `
+	deployable_touch: deployable_touch { compatible = "deployable,touch"; status = "okay"; };` : ""}
 };
 `;
 }

@@ -67,9 +67,11 @@ We ran the terminal steps. The other rows follow [Claude Code's own guide](https
 
 1. **You agree on a short list.** Claude turns your words into requirements and shows which words each one came from.
 2. **It writes or changes the code**, and runs it on simulated pins with the buttons pressed, the sensors warmed and the commands typed.
-3. **You play with it** on a page beside the chat. Your program runs there: press its buttons, move its sensors, type to it, and watch the screen, the lights and the motors answer. The measured run is there too, to play back.
+3. **You play with it** on a page beside the chat. Your program runs there: touch its screen (tap, swipe, pinch), press its buttons, move its sensors, type to it, and watch the screen, the lights and the motors answer. What was tested is there too, to play back.
 4. **Every timing is measured.** Arithmetic on the run decides what passed, not Claude's opinion of its own code. A wrong one is fixed and run again.
 5. **You take it from there.** You get a page that puts it on your board and shows how full its memory is, or the project set up for your editor.
+
+![The page beside the chat: a thermostat running on the drawing of an Arduino GIGA. A finger drags the slider on its screen to 25 C, the heater button is on, and the LED and the printed lines follow.](docs/images/try-it.png)
 
 ### It shows what a change did to your code
 

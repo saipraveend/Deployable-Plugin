@@ -58,10 +58,11 @@ describe("the live board", () => {
   it("says what runs it, and what differed there", () => {
     const parts: LiveParts = { ins: [{ k: "btn", n: "<b>", dev: "d", pin: 1, low: false }], outs: [], names: {}, rest: [], screens: [], typed: false };
     const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
-    const html = liveView({ fingerprint: "f", parts, again: { passed: 1, of: 2, failed: ["pin led0 period_ms: measured 600"] } }, { chip: "giga", board: "giga", own: "STM32H747", colours: new Map(), ring: () => false }, esc);
-    expect(html).toContain("Your code, running on a stand-in processor. The file for your board is built separately for its STM32H747.");
+    const html = liveView({ fingerprint: "f", parts, again: { passed: 1, of: 2, failed: ["pin led0 period_ms: measured 600"] } }, { chip: "giga", board: "giga", own: "STM32H747", colours: new Map() }, esc);
+    expect(html).toContain("This is your own code, running in the page on a stand-in processor. Your board gets a build of its own, for its STM32H747.");
     expect(html).toContain("1 of its 2 checks pass here too. Not here: pin led0 period_ms: measured 600.");
-    expect(html).toContain("Press the button.");
+    expect(html).toContain("<h2>Press the button</h2>");
+    expect(html).not.toContain("swipe");
     expect(html).not.toContain("<b><");
   });
 
@@ -82,9 +83,10 @@ describe("the live board", () => {
     const r = await writeResultPage(dir, "p", true);
     const html = await readFile(r.path, "utf8");
     expect(html).toContain('<script src="live.js"></script>');
-    // The recorded run stays on the page, and is what shows where the live board cannot run.
-    expect(html).toContain('<div class="bench" id="live" hidden>');
-    expect(html).toContain('<div class="bench" id="replay">');
+    // What can be tried is what the page opens on; the test's own run stays under its results, and is what shows where the program cannot run.
+    expect(html).toContain('<div class="bench" id="live">');
+    expect(html).toMatch(/id="t-try"[^>]* aria-selected="true"/);
+    expect(html).toMatch(/<section class="view" id="v-reqs"[^>]* hidden>[\s\S]*Watch the test[\s\S]*<div class="bench">/);
     const one = await readFile(r.one!, "utf8");
     expect(one).not.toContain('src="live.js"');
     expect(one).toContain("globalThis.DEPLOYABLE_LIVE = {");
@@ -95,6 +97,6 @@ describe("the live board", () => {
     expect(await readFile(later.path, "utf8")).not.toContain("live.js");
     // One that could not be made is said, with why.
     await writeFile(path.join(dir, ".deployable", "live.json"), JSON.stringify({ fingerprint: await fingerprint(dir), why: "no <room>" }));
-    expect(await readFile((await writeResultPage(dir, "p", true)).path, "utf8")).toContain("No live board on this page: no &lt;room&gt;.");
+    expect(await readFile((await writeResultPage(dir, "p", true)).path, "utf8")).toContain("This one cannot be tried on the page: no &lt;room&gt;.");
   });
 });

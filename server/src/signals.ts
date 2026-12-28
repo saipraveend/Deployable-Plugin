@@ -13,7 +13,7 @@
  */
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readlink, rm, symlink } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readlink, rm, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { boundedTest } from "./bounded.js";
@@ -24,7 +24,7 @@ import { undriven, whyNotBuilt } from "./linked.js";
 import { run, tail, toolEnv } from "./exec.js";
 import { NOT_SUPPORTED, PRETEND_SENSORS, hostLimits, notSupportedText, simBuildLimit, simBuildLimitText, zephyrInstallLimit } from "./support.js";
 import { LinkRefused, canvasPath, canvasPathForRead, readRegular, readRegularBytes, writeWhole } from "./safefs.js";
-import { SCREEN_BINDING, SCREEN_DEFAULT, SCREEN_HOST, SCREEN_LIMIT_BYTES, SCREEN_LVGL, SCREEN_SOURCE, STRIP_BINDING, STRIP_DEFAULT, STRIP_SOURCE, lvglInColour, parseScreen, partsDrawnOn, shieldInTheWay, shieldsNamed, SCREEN_TIMES, screenLines, screenOverlay, screenRun, type Drawn, type ScreenRun, type ScreenSpec } from "./screen.js";
+import { SCREEN_BINDING, SCREEN_DEFAULT, SCREEN_HOST, SCREEN_LIMIT_BYTES, SCREEN_LVGL, SCREEN_SOURCE, STRIP_BINDING, STRIP_DEFAULT, STRIP_SOURCE, FINGERS, TOUCH_BINDING, TOUCH_SOURCE, followsFingers, touchConf, usesTouch, lvglInColour, parseScreen, partsDrawnOn, shieldInTheWay, shieldsNamed, SCREEN_TIMES, screenLines, screenOverlay, screenRun, type Drawn, type ScreenRun, type ScreenSpec } from "./screen.js";
 import { makeSketch, sketchOf, toChannels, toSketchNames, type MadeSketch } from "./sketch.js";
 
 export const SIM_BOARD = "native_sim/native/64";
@@ -45,7 +45,12 @@ export interface NamedPin {
   device: string;
   pin: number;
   activeLow: boolean;
+  /** For the touch screen: its size, in which a touch's place is given. */
+  over?: [number, number];
 }
+
+/** The pretend touch panel's name in the program. */
+export const TOUCH = "deployable_touch";
 
 export interface BoardPins {
   pins: NamedPin[];
@@ -97,6 +102,11 @@ export function pinsOfDts(dts: string): BoardPins {
   }
   const uart = console ? new RegExp(`\\b${console}: [\\w@,.+-]+ \\{([^{}]*)\\}`).exec(dts)?.[1] : undefined;
   const typing = uart !== undefined && /\bcompatible = "deployable,uart";/.test(uart) && /\bstatus = "okay";/.test(uart);
+  // Deployable's pretend touch panel: to a run it is one more thing that is pressed and let go, somewhere on the screen.
+  if (/\bcompatible = "deployable,touch";/.test(dts)) {
+    const screen = /\bcompatible = "deployable,screen";[^{}]*/.exec(dts)?.[0] ?? "", side = (n: string) => Number(new RegExp(`\\b${n} = < (0x[0-9a-f]+|\\d+) >`).exec(screen)?.[1] ?? 0);
+    pins.push({ name: "touch", also: ["screen"], label: "the touch screen", port: TOUCH, device: TOUCH, pin: 0, activeLow: false, over: [side("width"), side("height")] });
+  }
   return { pins, buses, ...(console ? { console } : {}), ...(sensors.length ? { sensors } : {}), ...(typing ? { typing } : {}) };
 }
 
@@ -126,6 +136,16 @@ export interface Stimulus {
   channel?: string;
   /** For a sensor or an analogue input: the value is reached in a straight line over this long, starting at atMs, not at once. */
   rampMs?: number;
+  /** For the touch screen ("touch"): where, in the screen's own pixels. Left out: where it was last touched, at first its middle. */
+  x?: number;
+  y?: number;
+  /** For a drag or a swipe: where the finger ends, reached in a straight line over forMs. */
+  toX?: number;
+  toY?: number;
+  /** For a touch: how long the finger stays down. */
+  forMs?: number;
+  /** For a gesture of more than one finger: which one, from 0. */
+  finger?: number;
   /** For the console: the characters typed at this moment. */
   text?: string;
   /** For the console: what Enter sends after the text. cr (the default) is what a terminal sends; none types the text alone. */
@@ -135,9 +155,10 @@ export interface Stimulus {
 /**
  * One row of the recorder's schedule: a pin level (kind 0), an analogue input's voltage in mV (kind 1), a voltage
  * set on the way along a ramp, not reported (kind 3), or the report of a ramp's start, which sets nothing (kind 4:
- * value is where it ends, extra how long it takes in ms).
+ * value is where it ends, extra how long it takes in ms), or a touch of the screen (kind 5: value is 1 down or 0 up,
+ * extra where: x * 65536 + y; pin is the finger).
  */
-export interface ProbeStep { kind: 0 | 1 | 3 | 4; device: string; pin: number; atMs: number; value: number; extra?: number }
+export interface ProbeStep { kind: 0 | 1 | 3 | 4 | 5; device: string; pin: number; atMs: number; value: number; extra?: number }
 
 /** One row of a pretend sensor's script: from atMs the channel reads `value`, reached at once or over rampMs. */
 export interface SensorStep { device: string; channel: string; atMs: number; value: number; rampMs: number }
@@ -186,6 +207,9 @@ export function probeSource(steps: ProbeStep[]): string {
 
 /* In probe_host.c, on the host side of the simulator. */
 extern void deployable_probe_event(const char *text);
+#ifdef CONFIG_DEPLOYABLE_TOUCH
+extern void deployable_touch(int finger, int x, int y, int down);
+#endif
 
 #define PORT(n) DEVICE_DT_GET(n),
 static const struct device *const ports[] = { DT_FOREACH_STATUS_OKAY(zephyr_gpio_emul, PORT) };
@@ -263,6 +287,11 @@ static void play(struct k_work *w)
 			/* The last figure: whether the program could read it then (the pin is its input), or only once it makes it one. */
 			gpio_emul_flags_get(port, stim[stim_next].pin, &flags);
 			event("@in %s %d %llu %d %d\\n", stim[stim_next].port, stim[stim_next].pin, now_us(), stim[stim_next].value, (flags & GPIO_INPUT) ? 1 : 0);
+		} else if (stim[stim_next].kind == 5) {
+#ifdef CONFIG_DEPLOYABLE_TOUCH
+			deployable_touch(stim[stim_next].pin, stim[stim_next].extra >> 16, stim[stim_next].extra & 0xffff, stim[stim_next].value);
+			event("@in %s %d %llu %d 1 %d %d\\n", stim[stim_next].port, stim[stim_next].pin, now_us(), stim[stim_next].value, stim[stim_next].extra >> 16, stim[stim_next].extra & 0xffff);
+#endif
 		} else if (port != NULL && stim[stim_next].kind == 4) {
 			/* A ramp starts: where it ends and how long it takes. The steps along it follow, unreported. */
 			event("@ain %s %d %llu %d %d\\n", stim[stim_next].port, stim[stim_next].pin, now_us(), stim[stim_next].value, stim[stim_next].extra);
@@ -476,6 +505,15 @@ config DEPLOYABLE_STRIP
 	bool "Deployable's pretend LED strip"
 	default y
 	depends on DT_HAS_DEPLOYABLE_STRIP_ENABLED && LED_STRIP
+
+config DEPLOYABLE_TOUCH
+	bool "Deployable's pretend touch panel"
+	default y
+	depends on DT_HAS_DEPLOYABLE_TOUCH_ENABLED && INPUT
+
+config DEPLOYABLE_FINGERS
+	bool "The pretend touch panel follows more than one finger"
+	depends on DEPLOYABLE_TOUCH
 `;
 
 /**
@@ -741,6 +779,7 @@ export const VENDOR_PREFIXES = "deployable\tDeployable (pretend parts of the sim
  */
 const simOverlay = (named: boolean) => `/* Written by Deployable: more pretend LEDs and buttons than the simulated board has by itself, two analogue inputs, four PWM outputs, pretend sensors and a console that can be typed into. */
 #include <zephyr/dt-bindings/adc/adc.h>
+#include <zephyr/dt-bindings/input/input-event-codes.h>
 #include <zephyr/dt-bindings/pwm/pwm.h>
 / {
 	zephyr,user { io-channels = <&adc0 0>, <&adc0 1>; };
@@ -775,8 +814,8 @@ ${named ? `	deployable_leds {
 	};
 	deployable_keys {
 		compatible = "gpio-keys";
-		deployable_sw0: button_0 { gpios = <&gpio0 8 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; label = "Button 0"; };
-		deployable_sw1: button_1 { gpios = <&gpio0 9 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; label = "Button 1"; };
+		deployable_sw0: button_0 { gpios = <&gpio0 8 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; label = "Button 0"; zephyr,code = <INPUT_KEY_0>; };
+		deployable_sw1: button_1 { gpios = <&gpio0 9 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; label = "Button 1"; zephyr,code = <INPUT_KEY_1>; };
 	};
 ` : ""}};
 &adc0 {
@@ -814,6 +853,8 @@ export interface SensorEvent { name: string; channel: string; ms: number; value:
 /** A line the run typed on the console. `lost`: characters of it the program's serial port had no room left for. */
 export interface TypedEvent { ms: number; text: string; lost?: number }
 export interface SignalRun {
+  /** What the fingers on the touch screen did: when, which finger, down or up, x, y. */
+  touches?: [number, number, 0 | 1, number, number][];
   /**
    * Where the times come from. Left out: the run's own clock (a simulated run, a recording). "serial": lines read
    * from a real board's serial port, each timed when it reached this computer, counted from when the port was opened.
@@ -858,7 +899,7 @@ export { DATA_MARK, DATA_NOTE, shownData };
  * is only ever a printed line: a program that prints "@pin …" does not make a pin change.
  */
 export function parseRun(output: string, board: BoardPins, seconds: number, untimed = "", typed: string[] = []): SignalRun {
-  const nameOf = (device: string, pin: number) => board.pins.find((p) => p.device === device && p.pin === pin)?.name ?? `${device}.${pin}`;
+  const nameOf = (device: string, pin: number) => device === TOUCH && pin > 0 ? `touch${pin + 1}` : board.pins.find((p) => p.device === device && p.pin === pin)?.name ?? `${device}.${pin}`;
   const r: SignalRun = { seconds, pins: [], inputs: [], lines: [] };
   const raws = output.split("\n");
   const printedFrom = raws.length;
@@ -892,7 +933,7 @@ export function parseRun(output: string, board: BoardPins, seconds: number, unti
       if (ms < seconds * 1000) (r.sensorReads ??= []).push({ name: board.sensors?.find((x) => x.device === read[1])?.name ?? read[1]!, channel: read[2]!, ms });
       continue;
     }
-    const ev = recorder ? /^@(pin|in) (\S+) (\d+) (\d+) ([01])(?: ([01]))?$/.exec(body.trim()) : null;
+    const ev = recorder ? /^@(pin|in) (\S+) (\d+) (\d+) ([01])(?: ([01]))?(?: (\d+) (\d+))?$/.exec(body.trim()) : null;
     if (ev) {
       // What happens at the instant the run is stopped is not part of it: a count over 5 s covers 0 up to, not including, 5 s.
       const ms = Number(ev[4]) / 1000;
@@ -902,6 +943,12 @@ export function parseRun(output: string, board: BoardPins, seconds: number, unti
       else {
         // An input is kept as the person thinks of it: 1 is pressed (active), whichever electrical level that is.
         const pin = board.pins.find((p) => p.device === ev[2] && p.pin === Number(ev[3]));
+        if (ev[8] !== undefined) {
+          const finger = Number(ev[3]), before = r.touches?.findLast((t) => t[1] === finger);
+          (r.touches ??= []).push([ms, finger, level, Number(ev[7]), Number(ev[8])]);
+          // A finger that only moves is still the one press.
+          if ((before?.[2] ?? 0) === level) continue;
+        }
         // What the recorder sets at start-up (atMs 0) is the start, even if start-up took a moment; an input asked
         // for at 1 ms or later is played then, and is a change.
         r.inputs.push({ name: nameOf(ev[2]!, Number(ev[3])), ms: ms < 1 ? 0 : ms, level: (pin?.activeLow ? 1 - level : level) as 0 | 1, ...(ev[6] === "0" ? { waiting: true } : {}) });
@@ -1774,6 +1821,8 @@ const SIM_BOARD_OVERLAYS = ["native_sim_native_64.overlay", "native_sim_64.overl
 const ENTER = { cr: "\r", lf: "\n", crlf: "\r\n", none: "" } as const;
 /** How many steps a ramp of an analogue input is played in, at most (one a millisecond when it is shorter). */
 const RAMP_STEPS = 100;
+/** How long a tap on the touch screen lasts, how long a finger that moves is down, and how often the panel says where it is. */
+const TAP_MS = 80, SWIPE_MS = 200, TOUCH_EVERY_MS = 10;
 
 /** What a run plays: the recorder's steps, the sensors' script and the typed lines. */
 export interface Played { steps: ProbeStep[]; sensors: SensorStep[]; typed: TypedStep[]; script: SensorEvent[] }
@@ -1798,6 +1847,7 @@ export function stimuliFor(board: BoardPins, dts: string, asked: Stimulus[]): Pl
   }
   // Where an analogue input stands before each of its changes: a ramp starts from there.
   const level = new Map<string, number>();
+  const fingers = new Map<number, { x: number; y: number; until: number }>();
   for (const s of [...asked].sort((x, y) => x.atMs - y.atMs)) {
     if (s.rampMs !== undefined && !(s.rampMs >= 0)) return { problem: `rampMs for ${s.name} must be 0 or more.` };
     if (/^(?:console|uart|serial|stdin)\d*$/i.test(s.name)) {
@@ -1836,7 +1886,26 @@ export function stimuliFor(board: BoardPins, dts: string, asked: Stimulus[]): Pl
     }
     if (PRETEND_SENSORS.some(([a]) => a === base)) return { problem: `${NOT_SUPPORTED} (simulated run): the pretend sensor ${base} in this run. This project's simulated board does not have Deployable's pretend parts (the project describes the simulated board itself, in app.overlay or boards/${SIM_BOARD_OVERLAYS[0]}, or its devicetree did not build with them). Nothing was run, so nothing was decided.\nCARRY ON: remove that input and the checks that need it from this verify call and call it again for the rest. Record no result for the requirement about it, and tell the person Deployable did not check it.` };
     const pin = board.pins.find((x) => x.name === s.name || x.also.includes(s.name));
+    if (!pin && /^(?:touch|screen)$/i.test(s.name)) return { problem: `This program does not listen to a touch panel, so there is nothing for the touch at ${s.atMs} ms to reach. A Zephyr program does by INPUT_CALLBACK_DEFINE(DEVICE_DT_GET(DT_CHOSEN(zephyr_touch)), ...) and the events INPUT_ABS_X, INPUT_ABS_Y and INPUT_BTN_TOUCH (INPUT_ABS_MT_SLOT too, for more than one finger), or by LVGL controls with event callbacks. An Arduino sketch's touch library is not run here: leave the touch out for one, and have the person check it at the board.` };
     if (!pin) return { problem: `The simulated board has no input called "${s.name}". Its pins:\n${pinsText(board)}\nAnalogue inputs are ain0 and ain1.${sensorNames.length ? ` Pretend sensors: ${sensorNames.join(", ")}.` : ""}${board.typing ? ' Typed input: "console".' : ""}` };
+    if (pin.device === TOUCH) {
+      const [w, h] = pin.over ?? [0, 0], n = s.finger ?? 0, was = fingers.get(n);
+      if (!Number.isInteger(n) || n < 0 || n >= FINGERS) return { problem: `The touch screen follows fingers 0 to ${FINGERS - 1}.` };
+      const x = s.x ?? was?.x ?? w >> 1, y = s.y ?? was?.y ?? h >> 1, moves = s.toX !== undefined || s.toY !== undefined, toX = s.toX ?? x, toY = s.toY ?? y;
+      if (![x, toX].every((v) => v >= 0 && v < w) || ![y, toY].every((v) => v >= 0 && v < h)) return { problem: `The touch at ${s.atMs} ms is off the screen: x goes from 0 to ${w - 1} and y from 0 to ${h - 1}.` };
+      if (s.active !== undefined && (moves || s.forMs !== undefined)) return { problem: `For the touch at ${s.atMs} ms give either active (the finger goes down, or up, and stays so) or a whole gesture: forMs, and toX and toY for one that moves.` };
+      if (was && was.until > s.atMs) return { problem: `Finger ${n} is still down from an earlier gesture at ${s.atMs} ms (until ${was.until} ms). Start the next one after that, or give it another finger.` };
+      const touch = (atMs: number, value: number, px: number, py: number) => steps.push({ kind: 5, device: TOUCH, pin: n, atMs, value, extra: Math.round(px) * 65536 + Math.round(py) });
+      const lasts = s.active !== undefined ? 0 : Math.max(TOUCH_EVERY_MS, s.forMs ?? (moves ? SWIPE_MS : TAP_MS));
+      touch(s.atMs, s.active === false ? 0 : 1, x, y);
+      if (lasts) {
+        const parts = moves ? Math.min(500, Math.floor(lasts / TOUCH_EVERY_MS)) : 0;
+        for (let k = 1; k <= parts; k++) touch(s.atMs + (lasts * k) / (parts + 1), 1, x + ((toX - x) * k) / parts, y + ((toY - y) * k) / parts);
+        touch(s.atMs + lasts, 0, toX, toY);
+      }
+      fingers.set(n, { x: toX, y: toY, until: s.atMs + lasts });
+      continue;
+    }
     // Left out, `active` would have to mean one or the other; a press meant as a release (or the reverse) would go unseen.
     if (s.active === undefined) return { problem: `Say for ${s.name} at ${s.atMs} ms whether it is pressed (active: true) or released (active: false).` };
     steps.push({ kind: 0, device: pin.device, pin: pin.pin, atMs: s.atMs, value: s.active !== pin.activeLow ? 1 : 0 });
@@ -1914,13 +1983,15 @@ async function runIn(dir: string, probeDir: string, command: string, p: RunAsk):
   await put(["dts", "bindings", "deployable,uart.yaml"], UART_BINDING);
   await put(["dts", "bindings", "deployable,screen.yaml"], SCREEN_BINDING);
   await put(["dts", "bindings", "deployable,strip.yaml"], STRIP_BINDING);
+  await put(["dts", "bindings", "deployable,touch.yaml"], TOUCH_BINDING);
   await put(["dts", "bindings", "vendor-prefixes.txt"], VENDOR_PREFIXES);
   // The host side is built into the simulator itself, beside the firmware (native_sim only).
-  await put(["CMakeLists.txt"], "zephyr_library_named(deployable_probe)\nzephyr_library_sources(probe.c)\nzephyr_library_sources_ifdef(CONFIG_SENSOR sensor.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_UART uart.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_SCREEN screen.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_STRIP strip.c)\nif(TARGET native_simulator)\n  target_sources(native_simulator INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/probe_host.c ${CMAKE_CURRENT_SOURCE_DIR}/screen_host.c)\nendif()\n");
+  await put(["CMakeLists.txt"], "zephyr_library_named(deployable_probe)\nzephyr_library_sources(probe.c)\nzephyr_library_sources_ifdef(CONFIG_SENSOR sensor.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_UART uart.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_SCREEN screen.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_STRIP strip.c)\nzephyr_library_sources_ifdef(CONFIG_DEPLOYABLE_TOUCH touch.c)\nif(TARGET native_simulator)\n  target_sources(native_simulator INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/probe_host.c ${CMAKE_CURRENT_SOURCE_DIR}/screen_host.c)\nendif()\n");
   await put(["probe_host.c"], PROBE_HOST);
   await put(["screen_host.c"], SCREEN_HOST);
   await put(["screen.c"], SCREEN_SOURCE);
   await put(["strip.c"], STRIP_SOURCE);
+  await put(["touch.c"], TOUCH_SOURCE);
   // The pretend screen is Deployable's own: Zephyr's simulated display and touch drivers need the SDL2 library on
   // this computer and open a window, and are left out.
   // 10000 ticks a second, Zephyr's own for a tickless kernel and most real boards': a sleep of N ms then lasts N ms
@@ -1928,9 +1999,11 @@ async function runIn(dir: string, probeDir: string, command: string, p: RunAsk):
   // through a deferred log it would be printed, and timed, later.
   await put(["sim.conf"], "CONFIG_GPIO=y\nCONFIG_GPIO_EMUL=y\nCONFIG_ADC=y\nCONFIG_ADC_EMUL=y\nCONFIG_PWM=y\nCONFIG_SYS_CLOCK_TICKS_PER_SEC=10000\nCONFIG_LOG_PRINTK=n\nCONFIG_SDL_DISPLAY=n\nCONFIG_INPUT_SDL_TOUCH=n\n");
   const drawnOn = await screenAsked(dir, p.screen);
-  const overlay = `${simOverlay(!p.made)}${p.made?.overlay ?? ""}${screenOverlay(drawnOn.screen, drawnOn.screenLabels, drawnOn.leds, drawnOn.stripLabels)}`;
+  const settings = (await readRegular(path.join(dir, "prj.conf"), 1024 * 1024).catch(() => undefined)) ?? "";
+  const code = p.made ? "" : await projectCode(dir), touch = !p.made && usesTouch(code, settings), fingers = touch && followsFingers(code);
+  const overlay = `${simOverlay(!p.made)}${p.made?.overlay ?? ""}${screenOverlay(drawnOn.screen, drawnOn.screenLabels, drawnOn.leds, drawnOn.stripLabels, touch)}`;
   await put(["sim.overlay"], overlay);
-  await put(["sim-parts.conf"], SIM_PARTS_CONF);
+  await put(["sim-parts.conf"], `${SIM_PARTS_CONF}${touch ? touchConf(fingers) : ""}`);
   // Builds run code and scripts an AI model wrote: they get the environment without its secrets.
   const env = toolEnv({ ...process.env, ZEPHYR_TOOLCHAIN_VARIANT: "host" });
   // An earlier version kept a marker here that, once set by any failed build, left Deployable's pins out for good.
@@ -2125,7 +2198,21 @@ async function runIn(dir: string, probeDir: string, command: string, p: RunAsk):
     const other = tail(r.output.trim(), 1500);
     return { ok: false, command, board, run: sim, stage: "run", report: `The simulated program ended before the run's ${p.seconds} s, at about ${fmt(lastMs)} ms: ${how}. A run that ended early is not judged.${said ? `\n\nIts last printed lines (${DATA_NOTE}):\n${shownData(said)}` : ""}${other ? `\n\nThe simulator's own output (${DATA_NOTE}):\n${shownData(other)}` : ""}\n\n${words}` };
   }
-  return { ok: true, command, board, run: sim, report: words, ...(screens.length ? { drawn } : {}), live: { app: dir, ...(withPins ? { overlay } : {}), board, played, seconds: p.seconds, ...(p.made ? { made: p.made } : {}) } };
+  return { ok: true, command, board, run: sim, report: words, ...(screens.length ? { drawn } : {}), live: { app: dir, ...(withPins ? { overlay, ...(touch ? { touch: fingers ? "fingers" as const : "finger" as const } : {}) } : {}), board, played, seconds: p.seconds, ...(p.made ? { made: p.made } : {}) } };
+}
+
+/** The project's own sources as one text, to see what it uses. */
+export async function projectCode(dir: string): Promise<string> {
+  let out = "";
+  const walk = async (at: string, deep: number): Promise<void> => {
+    for (const e of await readdir(at, { withFileTypes: true }).catch(() => [])) {
+      if (out.length > 2_000_000) return;
+      if (e.isDirectory() && deep < 4 && !/^(?:\.|build|node_modules|boards$)/.test(e.name)) await walk(path.join(at, e.name), deep + 1);
+      else if (e.isFile() && /\.(?:c|cc|cpp|h|hpp|ino|conf)$/i.test(e.name)) out += `${await readRegular(path.join(at, e.name), 1024 * 1024).catch(() => "")}\n`;
+    }
+  };
+  await walk(dir, 0);
+  return out;
 }
 
 /**

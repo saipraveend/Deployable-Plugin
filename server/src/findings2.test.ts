@@ -315,15 +315,15 @@ describe("F9 and F8: what the page's run panel plays", () => {
   it("F9: after a later run that hung, says the panel plays an older run and draws no tick on its checks", async () => {
     const b = await shown();
     const before = await b.page();
-    expect(before).toMatch(/<ul class="checks measured"><li class="ok">/);
+    expect(before).toMatch(/<ul class="checks measured"><li class="ok"/);
     // The code is changed, and the run of the new code hangs.
     await b.put({ "src/main.c": "int main(void) { for (;;) { } }\n" });
     await recordEvidence(b.dir, { kind: "simulate", level: "simulated", ok: false, summary: "native_sim: the program built, but its simulated run hung: simulated time stopped advancing at 0 ms", command: "sim", actor: "agent", detail: { engine: "native_sim", stage: "run" } }, "hung");
     const html = await b.page();
     expect(html).toContain("<b>This is an older run (E1), not the latest.</b> The latest attempt (E2) did not finish, so what plays here, and the checks under it, are of earlier code and say nothing about the code as it is now.");
     expect(html).toContain("older run (E1) · the latest attempt (E2) did not finish");
-    expect(html).toMatch(/<ul class="checks measured old"><li class="">/);
-    expect(html).not.toMatch(/<ul class="checks measured[^"]*"><li class="ok">/);
+    expect(html).toMatch(/<ul class="checks measured old"><li class=""/);
+    expect(html).not.toMatch(/<ul class="checks measured[^"]*"><li class="ok"/);
     expect(html).toContain("The simulated run did not finish, so nothing is decided yet (E2:");
     await rm(b.root, { recursive: true, force: true });
   });
