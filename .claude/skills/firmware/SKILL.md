@@ -294,10 +294,14 @@ Read the reply:
 
 ## 6. The person's board
 
-When the board build succeeded and every check passed, the reply gives **FIRMWARE FOR THE PERSON**: send that file
-as an attachment with your tool for sending files, and tell them how to put it on the board in the reply's own
-words (a drive to copy it onto, or the board's bootloader). Where the board is plugged into this machine, `flash`
-programs it instead; the person is asked to allow that every time. Then ask what they see, requirement by
+When the board build succeeded and every check passed, the reply gives **FIRMWARE FOR THE PERSON**: a page named
+`load-<project>.html` with the firmware in it. Send that page as an attachment with your tool for sending files, and
+tell them its steps in the reply's own words. For an ESP32, and for an STM32 or Arduino board loaded over USB, the page
+loads the board itself from Chrome or Edge, with nothing to install (on Windows some boards need their maker's driver
+once; the page offers it). For a board that shows up as a USB drive it saves the file to copy there. If loading stops,
+ask them to press "Copy the details for Claude" on the page and paste them, and go by those: they say how far it came.
+Where the board is plugged into this machine, `flash` programs it instead; the person is asked to allow that every
+time. Then ask what they see, requirement by
 requirement, and record each answer with `requirement_witness` (`verdict` as they said it, `note` in their words);
 the person is asked to confirm each one. If they do not confirm, nothing is recorded: ask them again what they
 saw. Where the client cannot ask them, the reply says `SAID BY THE AGENT, NOT CONFIRMED BY THE PERSON`: it is kept

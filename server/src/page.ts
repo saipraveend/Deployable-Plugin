@@ -18,7 +18,8 @@ import { cleanDeep, cleanOutput, hasHidden, revealHidden } from "./clean.js";
 import { parseStated, refsOf, type Stated } from "./rules.js";
 import { canvasPath, canvasPathForRead, readRegular, writeWhole } from "./safefs.js";
 import { hideSecretValues } from "./experience.js";
-import { readTarget } from "./target.js";
+import { firmwareFor, readTarget } from "./target.js";
+import { loadSteps } from "./loader.js";
 import type { BoardPins, CheckResult, SignalRun } from "./signals.js";
 import { SENSOR_CHANNELS, lineText } from "./signals.js";
 
@@ -580,6 +581,12 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     : "";
   const summary = `${passed} of ${total} requirements passed${total ? `; ${onHardware} shown on real hardware` : ""}.`;
 
+  // ── Putting it on the board ──
+  // Once the image is built from this code and nothing failed: how it gets onto their board, step by step.
+  const fw = firmware && boardName && !failed && !stale && ran ? await firmwareFor(dir, boardName).catch(() => undefined) : undefined;
+  const steps = !fw ? [] : [{ title: "Open the page Claude gives you", text: `Its name starts with “load-”. Open it ${fw.way.kind === "usb" || fw.way.kind === "esp" ? "in Chrome or Edge " : ""}on the computer your board is plugged into. The firmware is inside it.` }, ...loadSteps(fw.way)];
+  const loadView = steps.length ? `<section class="load"><h2>Put it on your board</h2><ol>${steps.map((s, i) => `<li><b>${i + 1}</b><p><strong>${show(s.title)}.</strong> ${show(s.text)}</p></li>`).join("")}</ol><p class="quiet">Then tell Claude what you see. Only that shows it works on the real board.</p></section>` : "";
+
   // ── The requirements view ──
   // What Claude said you saw at the board, where Deployable could not ask you yourself: shown as that, and not counted.
   const toldLine = (r: RequirementView): string => {
@@ -794,6 +801,7 @@ p{margin:0}
 .checks li{padding-left:1.4em;text-indent:-1.4em}.checks li::before{content:"·";display:inline-block;width:1.4em;text-indent:0;font-weight:700}
 .checks .ok::before{content:"✓";color:var(--ok)}.checks .bad{color:var(--bad)}.checks .bad::before{content:"✗"}
 .measured .ok::before{color:#5fd394}.measured .bad{color:#ff8a80}.measured{color:#d6efe2}
+.load ol{list-style:none;margin:0 0 10px;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:12px}.load li{background:var(--soft);border-radius:12px;padding:14px 16px;display:flex;gap:12px}.load li b{flex:none;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;background:var(--acc);color:var(--bg);font-size:14px}.load p+p{margin-top:4px}.load code{font:13px var(--mono);overflow-wrap:anywhere}
 .tabs{display:flex;gap:2px;border-bottom:1px solid var(--line);margin-top:26px;overflow-x:auto}
 [role=tab]{font:600 15px var(--sans);color:var(--mute);background:none;border:0;border-bottom:3px solid transparent;padding:10px 14px;min-height:46px;cursor:pointer;white-space:nowrap}
 [role=tab][aria-selected=true]{color:var(--ink);border-color:var(--acc)}
@@ -840,7 +848,7 @@ ${next ? `<p class="next"><b>Next</b> · ${show(next)}</p>` : ""}
 </header>
 ${bench}${boardSent}
 <main class="wrap">
-${beforeAfter}
+${beforeAfter}${loadView}
 <div class="tabs" role="tablist">${tab("reqs", "Requirements", total + notChecked.length, true)}${tab("code", "Code", files.length, false)}${tab("log", "Log", state.evidence.length, false)}</div>
 <section class="view" id="v-reqs" role="tabpanel" aria-labelledby="t-reqs">${reqView}</section>
 <section class="view" id="v-code" role="tabpanel" aria-labelledby="t-code" hidden>${codeView}</section>

@@ -15,6 +15,9 @@ for (const input of Object.keys(meta.inputs)) {
   packages.set(name, path.join(input.slice(0, at), "node_modules", name));
 }
 
+// The page that loads an ESP32 carries these, packed into server/src/espjs.ts by `npm run load-esp`.
+for (const name of JSON.parse(readFileSync(path.join(root, "server", "browser", "packages.json"), "utf8"))) packages.set(name, path.join("node_modules", name));
+
 const out = [
   "# Third-party notices",
   "",
@@ -25,7 +28,7 @@ const out = [
 for (const name of [...packages.keys()].sort()) {
   const dir = path.resolve(root, packages.get(name));
   const pkg = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"));
-  const file = readdirSync(dir).find((f) => /^(licen[cs]e|copying)(\.(md|txt))?$/i.test(f));
+  const file = readdirSync(dir).find((f) => /^(licen[cs]e|copying)(-MIT)?(\.(md|txt))?$/i.test(f));
   if (!file) throw new Error(`${name} has no licence file: add its notice by hand before shipping`);
   const text = readFileSync(path.join(dir, file), "utf8").trim();
   out.push(`## ${name} ${pkg.version} (${pkg.license})`, "", "```", text, "```", "");

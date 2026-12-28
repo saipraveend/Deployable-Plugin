@@ -5,7 +5,7 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, findZephyr, prepareZephyr, renodeOnPath, toolchainEnv, toolchainProblem, which, zephyrBoard, zephyrBoardNames, zephyrRoot, zephyrVersion } from "./build.js";
+import { boardFullName, BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, findZephyr, prepareZephyr, renodeOnPath, toolchainEnv, toolchainProblem, which, zephyrBoard, zephyrBoardNames, zephyrRoot, zephyrVersion } from "./build.js";
 import { Devices, type DeviceFacts } from "./device.js";
 import { findExamples, recordExamples, scoreExamples } from "./examples.js";
 import { STEP_NAME, stepName, addRequirement, canvasState, clearChecked, fingerprint, linkEvidence, readChecked, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeCanvasFile, removeRequirement, replaceRequirements, sameRequest, writeCanvasText, writeChecked, writeReport, writeRequest, type Link } from "./canvas.js";
@@ -18,7 +18,8 @@ import { compareRuns, differencesText, existingText, isProject, memoryOf, memory
 import { isEmulatedBoard, writeResultPage, writeSignals } from "./page.js";
 import { RecordingRefused, channelName, readRecording, recordingSignals } from "./recording.js";
 import { declines, partsReadable, personsWords, unaskedKinds } from "./parts.js";
-import { boardAbout, buildSignature, firmwareFor, lessonOfBuild, noteBuildFailure, overlayFile, readTarget, traceText, writeTarget } from "./target.js";
+import { loadSteps, loaderPage } from "./loader.js";
+import { boardAbout, buildSignature, firmwareFor, type Firmware, lessonOfBuild, noteBuildFailure, overlayFile, readTarget, traceText, writeTarget } from "./target.js";
 import { Engine, safeArg, type ActionResult } from "./engine.js";
 import { BOARD_PACKS, otherStarterFiles, starterList, starterReply, unknownStarterReply } from "./packs.js";
 import { run } from "./exec.js";
@@ -612,6 +613,17 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
    */
   const asChecks = (given: GivenCheck[] | undefined): SignalCheck[] | undefined =>
     given?.map((c) => ({ ...c, expect: c.measure === "as_before" ? 0 : c.expect ?? (c.min !== undefined && c.max !== undefined ? (c.min + c.max) / 2 : c.min ?? c.max ?? Number.NaN) }) as SignalCheck);
+  /**
+   * The words that hand the board's firmware to the person. For a board loaded over USB DFU there is a page with the
+   * firmware in it, which loads the board from Chrome or Edge with nothing installed: that is the first thing they get.
+   */
+  const handOver = async (dir: string, board: string, fw: Firmware): Promise<{ files: string; how: string }> => {
+    const name = path.basename(dir);
+    const page = await writeCanvasText(dir, [`load-${name.replace(/[^\w.-]+/g, "-")}.html`], loaderPage({ name, board: boardFullName(board) ?? board, file: `${name.replace(/[^\w.-]+/g, "-")}${path.extname(fw.file)}`, image: await readFile(fw.file), way: fw.way, ...(fw.command ? { command: fw.command.replace(/zephyr\.bin$/, `${name.replace(/[^\w.-]+/g, "-")}.bin`) } : {}) })).catch(() => undefined);
+    if (!page) return { files: fw.file, how: fw.how };
+    const direct = fw.way.kind === "usb" || fw.way.kind === "esp";
+    return { files: `${page}\n(the page that loads the board: the firmware is in it)\nand ${fw.file}\n(the plain file)`, how: `Download ${path.basename(page)} and open it ${direct ? "in Chrome or Edge " : ""}on the computer the board is plugged into. It shows the steps for this board: ${loadSteps(fw.way).map((s) => s.title.toLowerCase()).join(", ")}.${fw.way.kind === "usb" ? " On Windows it needs the board maker's driver once; the page says how." : ""}${direct ? " If it stops, ask the person to press \"Copy the details for Claude\" on it and paste them here." : ""} By hand: ${fw.how}` };
+  };
   const SKETCH_HINT = `\n\nFor the code (Arduino): one folder with a .ino file of the folder's own name, setup() and loop(). verify compiles the sketch itself for this computer and runs it on pretend pins. Name pins by constants (const int ledPin = 13;): checks and inputs take the pin (D13, A0) or that name. Buttons with INPUT_PULLUP: input { name: "D2", active: true } presses it. analogRead: input { name: "A0", millivolts, atMs }. analogWrite, tone and Servo: checks with pwm: "D9" (duty_percent, pwm_period_us, pulse_us). Serial is the console: line checks, and typed input. Screens: Adafruit_SSD1306, LiquidCrystal and LiquidCrystal_I2C; LED strips: Adafruit_NeoPixel, FastLED; DHT reads ambient_temp0 and humidity0; pulseIn gives the echo of distance0 (metres). Other libraries: put them in the project's lib folder. Not run here: Wi-Fi, Bluetooth, other I2C and SPI devices. Keep time with millis(), not long delays, where a button must be answered.`;
   type SignalArgs = { seconds?: number; inputs?: Stimulus[]; checks?: GivenCheck[]; screen?: RunAsk["screen"]; board?: string };
   type SignalsOutcome = { ok: boolean; message: string; results: CheckResult[]; evidence?: string; setup?: boolean; stage?: "build" | "run" | "inputs"; notSupported?: boolean; pictures?: Picture[]; /** Requirements whose times passed and whose picture is still to be looked at. */ toLook?: string[]; run?: SignalRun; board?: BoardPins; differences?: Difference[] };
@@ -975,7 +987,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         if (!r.ok && opts.connector && !r.report.startsWith(NOT_SUPPORTED)) {
           const board = (await readTarget(dir)).board;
           const fw = board ? await firmwareFor(dir, board).catch(() => undefined) : undefined;
-          return text(`${r.report}\n\nNothing was flashed. If no board is connected to this machine, the person does this step: ${fw ? `send them ${fw.file} as an attachment, and tell them: ${fw.how}` : "build for their board first (plan with board, then verify), then send them the firmware file"} Record what they then see with requirement_witness.`, true);
+          const way = fw && board ? await handOver(dir, board, fw) : undefined;
+          return text(`${r.report}\n\nNothing was flashed. If no board is connected to this machine, the person does this step: ${way ? `send them ${way.files} as an attachment, and tell them: ${way.how}` : "build for their board first (plan with board, then verify), then send them the firmware file"} Record what they then see with requirement_witness.`, true);
         }
         return fromAction(r);
       }),
@@ -2121,7 +2134,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // Where this computer cannot make a simulated run at all, the person's board is the only place the code runs:
         // the file goes to them, with it said that nothing was checked first.
         const fw = built?.ok && (allPass || !linux) && board && !emulated ? await firmwareFor(dir, board) : undefined;
-        const hand = fw ? `\n\nFIRMWARE FOR THE PERSON: ${fw.file}\n${linux ? "" : "No simulated run was made on this computer, so nothing about this image has been checked: say that when you send it.\n"}Send this file to the person as an attachment in your reply now, with your tool for sending files: a path on this machine is no use to them, and on a cloud machine the file is lost when the session ends. If you have no way to send a file, say so plainly. Tell them how to put it on the board: ${fw.how} Then ask what they see, and record it with requirement_witness.` : built?.ok && emulated ? `\n\n${board} is an emulated board: its image is built, and there is no board to copy it to. Do not ask the person to load it or what they see. Where Deployable has a starter for this board (starter without a board lists them), simulate runs the image in the emulator and returns what it prints.` : built?.ok && sim.notSupported ? "\n\nThe image for the board is built, and no simulated run decided anything about it (above)."
+        const way = fw && board ? await handOver(dir, board, fw) : undefined;
+        const hand = way ? `\n\nFIRMWARE FOR THE PERSON: ${way.files}\n${linux ? "" : "No simulated run was made on this computer, so nothing about this image has been checked: say that when you send it.\n"}Send the person the page (the first file; the plain file too if they ask for it) as an attachment in your reply now, with your tool for sending files: a path on this machine is no use to them, and on a cloud machine the file is lost when the session ends. If you have no way to send a file, say so plainly. Tell them how to put it on the board: ${way.how} Then ask what they see, and record it with requirement_witness.` : built?.ok && emulated ? `\n\n${board} is an emulated board: its image is built, and there is no board to copy it to. Do not ask the person to load it or what they see. Where Deployable has a starter for this board (starter without a board lists them), simulate runs the image in the emulator and returns what it prints.` : built?.ok && sim.notSupported ? "\n\nThe image for the board is built, and no simulated run decided anything about it (above)."
           : built?.ok && !allPass ? `\n\nThe image for the board is built, but not every check passed: ${failedHere ? "fix the code" : "fix the checks that were not judged"} and verify again before the person puts it on their board.` : "";
         const late = boardResult.late ? `\n\nBUILD for ${board}: ${boardResult.late}` : "";
         // The result comes first, in one line a reader cannot miss; the detail follows.

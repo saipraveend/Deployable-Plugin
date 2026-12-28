@@ -15,6 +15,7 @@
  * a link and only in the shape Deployable writes; and what a build fix teaches is worked out from a record this
  * computer keeps in the person's home, never from a file the folder brought with it.
  */
+import { dfuTarget, espChip, espTarget, type LoadWay } from "./loader.js";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { lstat, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
@@ -363,6 +364,9 @@ export async function lessonOfBuild(dir: string, board: string, root: string = s
 
 /* ───── the firmware file for the person ───── */
 
+/** `how`: the way onto the board, in a paragraph. `way`: the same as the page that loads the board takes it (loader.ts). `command`: what does it by hand. */
+export interface Firmware { file: string; how: string; way: LoadWay; command?: string }
+
 /** Flash runners that program the board through its own USB bootloader, with no drive to copy a file onto. */
 const BOOTLOADER: Record<string, { ext: string[]; how: string }> = {
   esp32: { ext: ["bin"], how: "This board has no USB drive to copy firmware onto. Program it over its USB serial port with Deployable's flash tool, or west flash, on a computer it is plugged into: they run esptool with the flash address this chip's image goes at. esptool by hand (pip install esptool) needs that address too; it differs between ESP32 chips, and a wrong one leaves the board not starting." },
@@ -389,7 +393,7 @@ export function startOfHex(hex: string): number | undefined {
  * a wrong address writes over the bootloader. Arduino's boards enter theirs by a double tap of reset; holding BOOT0
  * starts the chip maker's own instead, which can erase Arduino's.
  */
-export function dfuHow(args: string[], start: number | undefined): string | undefined {
+export function dfuHow(args: string[], start: number | undefined): { how: string; enter: string; command: string } | undefined {
   const arg = (name: string) => args.map((a) => new RegExp(`^--${name}=([\\w:,]+)$`).exec(a)?.[1]).find(Boolean);
   const id = /^[0-9a-f]{4}:[0-9a-f]{4}$/i.exec(arg("pid") ?? "")?.[0], alt = arg("alt");
   const dfuse = args.includes("--dfuse");
@@ -397,19 +401,20 @@ export function dfuHow(args: string[], start: number | undefined): string | unde
   const enter = id.startsWith("2341:")
     ? "Double-tap the board's RST button, so that it waits in Arduino's bootloader (its LED fades in and out). Do not hold BOOT0: that starts the chip's own bootloader, which can overwrite Arduino's."
     : "Put it in its USB bootloader (on most boards: hold BOOT0 or BOOT while pressing reset).";
-  return `This board has no USB drive to copy firmware onto. ${enter} Then, in the folder with this file, run: dfu-util -d ${id} -a ${alt}${dfuse ? ` -s 0x${start!.toString(16).padStart(8, "0")}:leave` : ""} -D zephyr.bin (install dfu-util with brew install dfu-util or apt install dfu-util). Or use Deployable's flash tool on a computer it is plugged into.`;
+  const command = `dfu-util -d ${id} -a ${alt}${dfuse ? ` -s 0x${start!.toString(16).padStart(8, "0")}:leave` : ""} -D zephyr.bin`;
+  return { enter, command, how: `This board has no USB drive to copy firmware onto. ${enter} Then, in the folder with this file, run: ${command} (install dfu-util with brew install dfu-util or apt install dfu-util). Or use Deployable's flash tool on a computer it is plugged into.` };
 }
 
 /** The runners a build of the board can use, the default one, and the name of its UF2 drive: from the build's runners.yaml, else the board's board.cmake. */
-export async function runnersOf(dir: string, board: string): Promise<{ runners: string[]; flash?: string; drive?: string; dfu?: string[] }> {
+export async function runnersOf(dir: string, board: string): Promise<{ runners: string[]; flash?: string; drive?: string; dfu?: string[]; esp?: string[] }> {
   const yaml = await readFile(path.join(dir, "build", "zephyr", "runners.yaml"), "utf8").catch(() => "");
   if (yaml) {
     const y = parseYaml(yaml) as Record<string, Yaml>;
     const runners = (Array.isArray(y.runners) ? y.runners : []).filter((r): r is string => typeof r === "string");
     const uf2 = (y.args as Record<string, Yaml> | undefined)?.uf2;
     const drive = (Array.isArray(uf2) ? uf2 : []).map((a) => /--board-id=(\S+)/.exec(String(a))?.[1]).find(Boolean);
-    const dfu = (y.args as Record<string, Yaml> | undefined)?.["dfu-util"];
-    return { runners, ...(Array.isArray(dfu) ? { dfu: dfu.map(String) } : {}), ...(typeof y["flash-runner"] === "string" ? { flash: y["flash-runner"] } : {}), ...(drive ? { drive } : {}) };
+    const [dfu, esp] = ["dfu-util", "esp32"].map((k) => (y.args as Record<string, Yaml> | undefined)?.[k]);
+    return { runners, ...(Array.isArray(dfu) ? { dfu: dfu.map(String) } : {}), ...(Array.isArray(esp) ? { esp: esp.map(String) } : {}), ...(typeof y["flash-runner"] === "string" ? { flash: y["flash-runner"] } : {}), ...(drive ? { drive } : {}) };
   }
   const base = findZephyr();
   const where = base ? zephyrBoard(base, board)?.dir : undefined;
@@ -427,7 +432,7 @@ export async function runnersOf(dir: string, board: string): Promise<{ runners: 
  * for the board has produced one.
  */
 /** The file an Arduino build left (arduino-cli's build/<board>, PlatformIO's .pio/build), the newest first, and how it gets onto the board. */
-async function sketchFirmware(dir: string): Promise<{ file: string; how: string } | undefined> {
+async function sketchFirmware(dir: string): Promise<Firmware | undefined> {
   const files: { file: string; at: number }[] = [];
   for (const root of [path.join(dir, "build"), path.join(dir, ".pio", "build")]) {
     for (const d of await readdir(root).catch(() => [])) for (const n of await readdir(path.join(root, d)).catch(() => [])) {
@@ -440,26 +445,39 @@ async function sketchFirmware(dir: string): Promise<{ file: string; how: string 
   const rank = (f: string) => (/\.uf2$/.test(f) ? 0 : /\.merged\.bin$/.test(f) ? 1 : /\.hex$/.test(f) ? 2 : 3);
   const best = files.filter((f) => newest - f.at < 60_000).sort((a, b) => rank(a.file) - rank(b.file))[0]?.file;
   if (!best) return undefined;
-  return { file: best, how: /\.uf2$/.test(best)
-    ? "Hold the board's BOOT (or BOOTSEL) button while plugging it in; a USB drive appears. Copy this file onto it, and the board restarts with it."
-    : "The simplest way: open the sketch in the Arduino IDE (or the project in VS Code with PlatformIO), choose the board and its port, and press Upload. With this file alone: arduino-cli upload with --input-file, the board's name and its port." };
+  if (/\.uf2$/.test(best)) return { file: best, way: { kind: "drive" }, how: "Hold the board's BOOT (or BOOTSEL) button while plugging it in; a USB drive appears. Copy this file onto it, and the board restarts with it." };
+  const how = "The simplest way: open the sketch in the Arduino IDE (or the project in VS Code with PlatformIO), choose the board and its port, and press Upload. With this file alone: arduino-cli upload with --input-file, the board's name and its port.";
+  // arduino-cli names the folder for the board: the GIGA is loaded where Arduino's boards.txt puts a sketch.
+  if (/^arduino\.mbed_giga\.giga(?:$|[.\b])/.test(path.basename(path.dirname(best))) && /\.bin$/.test(best)) return { file: best, how, way: { kind: "usb", vendor: 0x2341, product: 0x0366, start: 0x08040000 }, command: `dfu-util -d 2341:0366 -a 0 -s 0x08040000:leave -D ${path.basename(best)}` };
+  // The whole flash of an ESP32 in one file. Its parts alone need addresses the file does not give.
+  const chip = /\.merged\.bin$/.test(best) ? espChip(await readFile(best).catch(() => Buffer.alloc(0))) : undefined;
+  if (chip) return { file: best, how, way: { kind: "esp", chip, at: 0, baud: 460800, mode: "keep", freq: "keep", size: "keep" }, command: `esptool write-flash 0x0 ${path.basename(best)}` };
+  return { file: best, how, way: { kind: "tool", steps: ["Open the sketch in the Arduino IDE (or the project in VS Code with PlatformIO), choose the board and its port, and press Upload."] } };
 }
 
-export async function firmwareFor(dir: string, board: string): Promise<{ file: string; how: string } | undefined> {
+export async function firmwareFor(dir: string, board: string): Promise<Firmware | undefined> {
   const sketch = await sketchFirmware(dir);
   if (sketch) return sketch;
   const out = path.join(dir, "build", "zephyr");
   const exists = async (name: string) => (await stat(path.join(out, name)).catch(() => undefined))?.isFile() ?? false;
-  const { runners, flash, drive, dfu } = await runnersOf(dir, board);
+  const { runners, flash, drive, dfu, esp } = await runnersOf(dir, board);
   if ((await exists("zephyr.uf2")) && (runners.includes("uf2") || !runners.length)) {
-    return { file: path.join(out, "zephyr.uf2"), how: `Put the board in its USB bootloader: unplug it, then hold its BOOT (or BOOTSEL) button while plugging it back in; a board with no such button takes a quick double press of its reset button. A USB drive${drive ? ` named ${drive}` : ""} appears: copy this .uf2 file onto it. The board restarts with the new firmware by itself.` };
+    return { file: path.join(out, "zephyr.uf2"), way: { kind: "drive", ...(drive ? { name: drive } : {}) }, how: `Put the board in its USB bootloader: unplug it, then hold its BOOT (or BOOTSEL) button while plugging it back in; a board with no such button takes a quick double press of its reset button. A USB drive${drive ? ` named ${drive}` : ""} appears: copy this .uf2 file onto it. The board restarts with the new firmware by itself.` };
   }
   const own = flash ? BOOTLOADER[flash] : undefined;
   for (const ext of own?.ext ?? ["hex", "bin"]) {
     if (!(await exists(`zephyr.${ext}`))) continue;
-    const exact = flash === "dfu-util" && dfu ? dfuHow(dfu, startOfHex(await readFile(path.join(out, "zephyr.hex"), "utf8").catch(() => ""))) : undefined;
-    if (own) return { file: path.join(out, `zephyr.${ext}`), how: exact ?? own.how };
-    return { file: path.join(out, `zephyr.${ext}`), how: `If the board shows up as a USB drive when it is plugged in (a debugger built into the board, such as ST-LINK, DAPLink or J-Link OB, does), copy this file onto that drive; the board restarts with it. Otherwise program it with a debug probe${flash ? ` (Zephyr uses ${flash} for this board)` : ""}, or with Deployable's flash tool on a computer it is plugged into.` };
+    const file = path.join(out, `zephyr.${ext}`);
+    if (flash === "esp32") {
+      const target = espTarget(esp, await readFile(file));
+      if (target) return { file, how: own!.how, way: { kind: "esp", ...target }, command: `esptool --chip ${target.chip.toLowerCase().replace("-", "")} write-flash 0x${target.at.toString(16)} zephyr.bin` };
+    }
+    const start = startOfHex(await readFile(path.join(out, "zephyr.hex"), "utf8").catch(() => ""));
+    const exact = flash === "dfu-util" && dfu ? dfuHow(dfu, start) : undefined;
+    const target = exact ? dfuTarget(dfu, start) : undefined;
+    if (exact) return { file, how: exact.how, command: exact.command, way: target ? { kind: "usb", ...target } : { kind: "tool", steps: [`${exact.enter} Then, in the folder with the file, run: ${exact.command}`] } };
+    if (own) return { file, how: own.how, way: { kind: "tool", steps: [own.how.replace(/^This board has no USB drive to copy firmware onto\. /, "")] } };
+    return { file, way: { kind: "drive", probe: true }, command: `No drive: a debug probe is needed. In the project's folder: west flash${flash ? ` (with ${flash})` : ""}`, how: `If the board shows up as a USB drive when it is plugged in (a debugger built into the board, such as ST-LINK, DAPLink or J-Link OB, does), copy this file onto that drive; the board restarts with it. Otherwise program it with a debug probe${flash ? ` (Zephyr uses ${flash} for this board)` : ""}, or with Deployable's flash tool on a computer it is plugged into.` };
   }
   return undefined;
 }

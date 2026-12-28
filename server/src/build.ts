@@ -452,6 +452,11 @@ export function zephyrBoardNames(base: string): string[] {
   return [...boardIndex(base).keys()];
 }
 
+/** The board's name as its maker writes it ("Arduino Giga R1"), where the tree has it. */
+export function boardFullName(board: string, base = findZephyr()): string | undefined {
+  return base ? boardIndex(base).get(board.split(/[/@]/)[0]!)?.full : undefined;
+}
+
 /** A board of the tree: Zephyr's name and its maker's, its versions, and the names a build can be made as. */
 export interface BoardRow { name: string; full: string; maker: string; revisions: string[]; targets: string[] }
 
