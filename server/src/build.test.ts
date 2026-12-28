@@ -956,6 +956,21 @@ describe.skipIf(!hasBash)("the libraries a build went without", () => {
     expect(await buildWithLibraries({ ok: false as boolean }, async () => ({ ok: true }), () => ["NO_SUCH_LIBRARY"])).toEqual({ result: { ok: false }, fetched: [], files: [] });
     expect(z.runs()).toEqual(["hal_st"]);
   });
+  it("are counted as fetched where the build beside this one fetched them after it began", async () => {
+    // The simulated build and the board's start together, and both go without the library; one fetches it.
+    const z = zephyr();
+    const began = performance.now();
+    const sim = build(["LVGL"]), board = build(["LVGL"]);
+    const [a, b] = [await sim.next(), await board.next()];
+    const both = await Promise.all([buildWithLibraries(a, sim.next, (f) => f.needs, undefined, undefined, undefined, began), buildWithLibraries(b, board.next, (f) => f.needs, undefined, undefined, undefined, began)]);
+    expect(both.map((g) => g.result.ok)).toEqual([true, true]);
+    // One that fails only once the library is there already is made again too, and one begun after that is not.
+    const late = build(["LVGL"]);
+    expect(await buildWithLibraries(await late.next(), late.next, (f) => f.needs, undefined, undefined, undefined, began)).toMatchObject({ result: { ok: true }, fetched: ["lvgl"] });
+    const wrong = build(["LVGL"]);
+    expect(await buildWithLibraries(await wrong.next(), wrong.next, (f) => f.needs, undefined, undefined, undefined, performance.now())).toMatchObject({ result: { ok: false }, fetched: [] });
+    expect(z.runs()).toEqual(["lvgl"]);
+  });
   it("say why where one could not be fetched, and leave the failed build as it was", async () => {
     zephyr(`echo "fatal: unable to access 'https://github.com/zephyrproject-rtos/lvgl/': The requested URL returned error: 403"; exit 1`);
     const b = build(["LVGL"], []);

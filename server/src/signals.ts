@@ -2046,11 +2046,12 @@ async function runIn(dir: string, probeDir: string, command: string, p: RunAsk):
   const configure = (pins: boolean, afresh = false) => run("west", ["build", "-p", afresh || boardFilesChanged(src, SIM_BOARD, path.join(src, SIM_BUILD)) ? "always" : "auto", "-b", SIM_BOARD, "-d", path.join(src, SIM_BUILD), src, "--", `-DZEPHYR_EXTRA_MODULES=${probeDir}`, `-DEXTRA_CONF_FILE=${path.join(probeDir, "sim.conf")}${pins ? `;${path.join(probeDir, "sim-parts.conf")}` : ""}`, `-DEXTRA_DTC_OVERLAY_FILE=${pins ? path.join(probeDir, "sim.overlay") : ""}`], { cwd: process.env.ZEPHYR_BASE ?? probeDir, timeoutMs: 10 * 60_000, signal: p.signal, env, onOutput: p.onOutput });
   const build = async () => {
     const base = process.env.ZEPHYR_BASE;
+    const began = performance.now();
     let b = await configure(withPins);
     if (b.exitCode !== 0 && base) {
       // A library the code uses that is not on this computer yet (LVGL, a file system) is fetched, and the build made again.
       const asked = async (afresh: boolean) => { const run = await configure(withPins, afresh); return { ok: run.exitCode === 0, run }; };
-      const got = await buildWithLibraries({ ok: false, run: b }, () => asked(true), (failed) => librariesLacking(base, failed.run.output, path.join(src, SIM_BUILD)), p.onOutput, p.signal);
+      const got = await buildWithLibraries({ ok: false, run: b }, () => asked(true), (failed) => librariesLacking(base, failed.run.output, path.join(src, SIM_BUILD)), p.onOutput, p.signal, undefined, began);
       b = got.result.run;
       if (got.fetched.length) notes.push(`The code uses ${got.fetched.join(", ")}, which was fetched for it (once for this computer).`);
       if (got.problem) notes.push(got.problem);

@@ -887,23 +887,35 @@ export async function ensureZephyr(board?: string, onOutput?: (chunk: string) =>
   return r.exitCode === 0 && missing.every((m) => moduleFetched(base!, m, paths)) ? undefined : `The Zephyr modules this board needs (${missing.join(", ")}) could not be fetched. They come from github.com, so this machine must be able to reach it; a build for the board tries again${r.earlier === undefined ? " (not within the next 10 minutes)" : ""}.\nWhy: ${installFailure(r.output)}.${notRetried(r)}`;
 }
 
+/** When a library being fetched came to be there (performance.now), by its folder; 0 while it is still on its way. */
+const arrivals = new Map<string, number>();
+
 /**
  * Fetches libraries Zephyr keeps outside its own tree (LVGL, a file system, the sensor code of a chip maker), each
  * under the name Zephyr's settings know it by (HAL_ST). Only those its own list has, into Deployable's own Zephyr:
  * a tree the person set up is never changed, and the command is given instead. Nothing is fetched that is there.
+ * `since`: when the build that went without them began. One that another build (the simulated run's, made beside the
+ * board's) fetched after that is there now and was not then: it is counted as fetched, so that the build is made again.
  */
-export async function ensureLibraries(symbols: string[], onOutput?: (chunk: string) => void, signal?: AbortSignal, waitMs?: number): Promise<{ fetched: string[]; problem?: string }> {
+export async function ensureLibraries(symbols: string[], onOutput?: (chunk: string) => void, signal?: AbortSignal, waitMs?: number, since = Infinity): Promise<{ fetched: string[]; problem?: string }> {
   const base = findZephyr();
   if (!base || !symbols.length) return { fetched: [] };
   const paths = modulePaths(base);
-  const names = [...paths.keys()].filter((n) => symbols.includes(n.toUpperCase().replace(/[^A-Z0-9]+/g, "_")) && !moduleFetched(base, n, paths));
-  if (!names.length) return { fetched: [] };
+  const asked = [...paths.keys()].filter((n) => symbols.includes(n.toUpperCase().replace(/[^A-Z0-9]+/g, "_")));
+  const arrival = (n: string) => arrivals.get(path.join(base, "..", paths.get(n)!));
+  // The folder of one still being fetched is there before its files are.
+  const names = asked.filter((n) => !moduleFetched(base, n, paths) || arrival(n) === 0);
+  const arrived = asked.filter((n) => !names.includes(n) && (arrival(n) ?? -1) >= since);
+  if (!names.length) return { fetched: arrived };
   const script = installer();
   if (!script || path.resolve(base) !== path.join(zephyrRoot(), "ws", "zephyr")) return { fetched: [], problem: `The code needs ${names.join(", ")}, which the Zephyr in ${base} does not have yet. It is the person's own Zephyr, so nothing was changed in it: \`west update ${names.join(" ")}\`, run there, fetches ${names.length === 1 ? "it" : "them"}.` };
   onOutput?.(`The code uses ${names.join(", ")}: fetching ${names.length === 1 ? "it" : "them"} from github.com (once)…\n`);
+  const at = (n: string) => path.join(base, "..", paths.get(n)!);
+  for (const n of names) arrivals.set(at(n), 0);
   const r = await installOnce(script, names, 30 * 60_000, onOutput, signal, waitMs);
   if ("waiting" in r) return { fetched: [], problem: stillInstalling(names.join(", "), r.waiting) };
-  if (r.exitCode === 0 && names.every((n) => moduleFetched(base, n, paths))) return { fetched: names };
+  for (const n of names) if (r.exitCode === 0 && moduleFetched(base, n, paths)) arrivals.set(at(n), performance.now()); else arrivals.delete(at(n));
+  if (r.exitCode === 0 && names.every((n) => moduleFetched(base, n, paths))) return { fetched: [...arrived, ...names] };
   return { fetched: [], problem: `The code needs ${names.join(", ")}, which could not be fetched from github.com: ${installFailure(r.output)}.${notRetried(r)}` };
 }
 
@@ -936,14 +948,14 @@ const LIBRARY_ROUNDS = 4;
  * Makes a failed build again with the libraries it went without, as often as it names others. `build` is the build,
  * always from a fresh folder; `lacking` reads what one that failed went without, and `closed` fetches the maker's
  * compiled files one stopped for. Returns the last build, the libraries fetched for it, what is said of the maker's
- * files, and what could not be fetched.
+ * files, and what could not be fetched. `began`: when the first build was started (see ensureLibraries).
  */
-export async function buildWithLibraries<T extends { ok: boolean }>(first: T, build: () => Promise<T>, lacking: (failed: T) => string[], onOutput?: (chunk: string) => void, signal?: AbortSignal, closed?: (failed: T) => Promise<{ fetched?: string; problem?: string }>): Promise<{ result: T; fetched: string[]; files: string[]; problem?: string }> {
+export async function buildWithLibraries<T extends { ok: boolean }>(first: T, build: () => Promise<T>, lacking: (failed: T) => string[], onOutput?: (chunk: string) => void, signal?: AbortSignal, closed?: (failed: T) => Promise<{ fetched?: string; problem?: string }>, began = Infinity): Promise<{ result: T; fetched: string[]; files: string[]; problem?: string }> {
   let result = first;
   const fetched: string[] = [];
   const files: string[] = [];
   for (let round = 0; round < (closed ? 2 : 1) * LIBRARY_ROUNDS && !result.ok && !signal?.aborted; round++) {
-    const got = await ensureLibraries(lacking(result), onOutput, signal);
+    const got = await ensureLibraries(lacking(result), onOutput, signal, undefined, began);
     if (got.problem) return { result, fetched, files, problem: got.problem };
     if (got.fetched.length) fetched.push(...got.fetched);
     else {
@@ -952,6 +964,7 @@ export async function buildWithLibraries<T extends { ok: boolean }>(first: T, bu
       if (!more?.fetched) break;
       if (!files.includes(more.fetched)) files.push(more.fetched);
     }
+    began = performance.now();
     result = await build();
   }
   return { result, fetched, files };

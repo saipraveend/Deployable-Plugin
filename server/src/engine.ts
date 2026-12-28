@@ -346,6 +346,7 @@ export class Engine {
     // and that is said: it is no result about the code, so it is not recorded.
     const noTest = action === "test" ? hostTestProblem({ system, environment: p.environment }, dir) : undefined;
     if (noTest) return { ok: false, report: noTest };
+    const began = performance.now();
     let result = await runSteps(planBuild(action, { system, board, environment: p.environment, ...(pristine ? { pristine } : {}) }, dir), dir, ctx.signal, undefined, ctx.onOutput);
     // A library the code uses that is not on this computer yet (LVGL, a file system, a sensor maker's code) is fetched,
     // and the build made again: nothing in the code was at fault.
@@ -355,7 +356,7 @@ export class Engine {
       const got = await buildWithLibraries(result,
         () => runSteps(planBuild(action, { system, board, environment: p.environment, pristine: true }, dir), dir, ctx.signal, undefined, ctx.onOutput),
         (failed) => librariesLacking(base, failed.report, path.join(dir, "build")), ctx.onOutput, ctx.signal,
-        (failed) => ensureClosedFiles(base, failed.report, p.makerFiles, ctx.onOutput, ctx.signal));
+        (failed) => ensureClosedFiles(base, failed.report, p.makerFiles, ctx.onOutput, ctx.signal), began);
       result = got.result;
       library = got.files.map((f) => `\n\n${f}`).join("");
       if (got.fetched.length) library += `\n\nLIBRARY: the code uses ${got.fetched.join(", ")}, which was fetched for it (once for this computer).`;
