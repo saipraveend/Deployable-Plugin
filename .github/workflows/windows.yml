@@ -1,7 +1,7 @@
 name: Windows driver
 
-# The loading page offers people on Windows the board maker's own driver. This installs each one on a real Windows
-# machine with the very script the page hands out.
+# The loading page sends people on Windows to the USB driver that is part of Windows. This checks, on a real Windows
+# machine, that it is there under the names the page gives.
 on:
   push:
     paths:
@@ -21,10 +21,5 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
       - run: ./scripts/windows-driver.ps1
         shell: pwsh
