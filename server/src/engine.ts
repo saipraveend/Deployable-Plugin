@@ -15,7 +15,8 @@ import { scpiExchange, type Instrument } from "./scpi.js";
 import { captureSerial, timedLines } from "./serial.js";
 import { DATA_NOTE, SERIAL_TIME_NOTE, checkSignals, serialRun, shownData, type CheckResult, type SignalCheck } from "./signals.js";
 import { simulate, zephyrClockHz, type SimEngine } from "./simulate.js";
-import { readTarget } from "./target.js";
+import { copyToDrive } from "./editor.js";
+import { firmwareFor, readTarget, runnersOf } from "./target.js";
 import { artifactsIn, insideProject } from "./workspace.js";
 
 /**
@@ -439,6 +440,14 @@ export class Engine {
     if (system === "arduino-cli") {
       const limit = await this.arduinoLimit(dir, board, "uploading", ctx);
       if (limit) return { ok: false, report: limit };
+    }
+    // A board waiting in its USB bootloader is a drive on this computer: the file is copied onto it, with no tool at all.
+    const made = p.runner || p.probeId ? undefined : await firmwareFor(dir, p.board ?? target.board ?? "").catch(() => undefined);
+    if (made && /\.uf2$/.test(made.file)) {
+      const expected = system === "zephyr" && target.board ? (await runnersOf(dir, target.board).catch(() => undefined))?.drive : undefined;
+      const put = await copyToDrive(made.file, expected).catch((e: Error) => `The firmware could not be copied onto the board's drive: ${e.message}`);
+      if (typeof put === "string") return { ok: false, report: put };
+      if (put) return this.finish(dir, ctx, "flash", "hardware", { ok: true, report: `Copied ${path.relative(dir, made.file)} onto ${put.at} (${put.id}). The board restarts with it by itself.` }, `USB drive ${put.id}: board programmed`, `copy ${path.relative(dir, made.file)} ${put.at}`, { system, drive: put.id });
     }
     const result = await runSteps(planFlash({ system, port: p.port, environment: p.environment, runner: p.runner, probeId: p.probeId, ...(board ? { board } : {}) }, dir), dir, ctx.signal, 5 * 60_000, ctx.onOutput);
     if (system === "arduino-cli" && !result.ok && saysCoreMissing(result.report)) return { ok: false, report: `${arduinoMissing("core", arduinoBoard(board), "uploading")}\n\n${result.brief}` };

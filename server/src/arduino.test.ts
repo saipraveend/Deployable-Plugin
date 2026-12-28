@@ -229,7 +229,7 @@ describe("through the plugin's tools", () => {
     const { dir, call } = await bench();
     const p = await call("plan", PLAN);
     expect(p.isError, p.text).toBe(false);
-    expect(p.text).toMatch(/builds the project with arduino-cli when it and the board's core are installed \(build, system arduino-cli/);
+    expect(p.text).toMatch(/verify runs the sketch on pretend pins, with this board's pin numbers, and builds it for the board where its Arduino tools are installed/);
     writeFileSync(path.join(dir, "blink.ino"), "void setup() {}\nvoid loop() {}\n");
     const none = await call("build", {});
     expect(none.isError, none.text).toBe(false);

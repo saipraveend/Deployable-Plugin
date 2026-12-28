@@ -46,7 +46,7 @@ export const saysNotSupported = (reply: string) => /^NOT SUPPORTED BY DEPLOYABLE
 // ── What the simulated run has, and the kinds of part it does not ───────────────────────────────────────────────
 
 /** The parts of the pretend board, as a reply names them. */
-export const PRETEND_PARTS = "led0 to led3, sw0 and sw1, pwm_led0 to pwm_led3, ain0 and ain1, pretend sensors read through Zephyr's sensor API (ambient_temp0, accel0 and others), a console that prints and can be typed into, and printed lines";
+export const PRETEND_PARTS = "led0 to led3, sw0 and sw1, pwm_led0 to pwm_led3, ain0 and ain1, pretend sensors read through Zephyr's sensor API (ambient_temp0, accel0 and others), a screen (zephyr,display) and an addressable LED strip (led-strip) drawn on through Zephyr's display and LED strip APIs, a console that prints and can be typed into, and printed lines";
 
 /**
  * The pretend sensors of the simulated board, by the name a program reaches each through (DT_ALIAS(ambient_temp0)),
@@ -60,18 +60,20 @@ export const PRETEND_SENSORS: [alias: string, channel: string][] = [
 export const PRETEND_SENSOR_NAMES = PRETEND_SENSORS.map(([a]) => a).join(", ");
 
 /** The kinds of part (as parts.ts names them) whose behaviour a simulated run sees. */
-const MODELLED = new Set(["a button", "a light or LED", "printed output", "an analogue input or sensor", "a PWM output"]);
+const MODELLED = new Set(["a button", "a light or LED", "printed output", "an analogue input or sensor", "a PWM output", "a display"]);
 
 /**
- * Kinds of part no simulated run sees, beside the ones parts.ts already names (a display, sound, a radio or network
+ * Kinds of part no simulated run sees, beside the ones parts.ts already names (sound, a radio or network
  * link, stored settings, a motor, a watchdog, a low-power mode). Names of things only, in the words a request or a
  * requirement uses.
  */
+const SEGMENTS = "a segment or character display";
 const BEYOND: [name: string, words: RegExp][] = [
-  ["a device on an I2C or SPI bus", /\b(?:i2c|i²c|iic|twi|spi|1-?wire|onewire|ds3231|mcp\d{4}\w*|ads1\d{3}\w*|max\d{4,5}\w*|ssd13\d\d|sh110\d|st77\d\d\w*|ili9\d+\w*|sd cards?|rfid|nfc)\b/i],
+  ["a device on an I2C or SPI bus", /\b(?:i2c|i²c|iic|twi|spi|1-?wire|onewire|ds3231|mcp\d{4}\w*|ads1\d{3}\w*|max\d{4,5}\w*|sd cards?|rfid|nfc)\b/i],
   ["a CAN bus", /\b(?:can[- ]?bus|can[- ]?fd|canopen|j1939|twai|can (?:frames?|messages?|ids?|transceiver|interface|network|nodes?))\b/i],
   ["USB", /\b(?:usb|hid|cdc[- ]acm|mass storage)\b/i],
-  ["an addressable LED strip", /\b(?:led strips?|neopixels?|ws281\d\w*|sk68\d\d\w*|apa102\w*|dotstars?|addressable leds?|rgb strips?)\b/i],
+  [SEGMENTS, /\b(?:(?:7|seven|14|fourteen)[- ]?segment|tm163\d|max7219|ht16k33|hd44780|pcf8574|character lcds?|(?:16|20) ?x ?[24](?: (?:lcd|display|characters?))?|(?:1602|2004)(?: ?lcd)?)\b/i],
+  ["touch input", /\b(?:touch ?screens?|touch ?pads?|touch (?:panel|input|controller|sensor)s?|gt911|ft[56]\d{3}|cst8\d\d\w*|xpt2046|swipes?|taps? (?:on )?the screen)\b/i],
   ["an encoder", /\b(?:encoders?|quadrature|qdec)\b/i],
   ["a real-time clock", /\b(?:rtc|real[- ]time clock|wall[- ]clock|time of day|calendar (?:time|date)|alarm at \d)\b/i],
   ["audio or a DAC", /\b(?:dac|i2s|audio|microphones?|codec)\b/i],
@@ -83,6 +85,13 @@ const BEYOND: [name: string, words: RegExp][] = [
  * the chip itself and the bus it sits on are not modelled, and need not be for that.
  */
 const SENSOR_WORDS = /\b(?:bm[epi]\d{3}\w*|sht\d+\w*|sh[t]c\d\w*|aht\d+\w*|hdc\d+\w*|hts\d+\w*|lps\d+\w*|lis\d\w+|lsm\d\w+|mpu-?\d+\w*|icm-?\d+\w*|bno\d+\w*|adxl\d+\w*|ina\d{3}\w*|tmp1\d\d\w*|lm75\w*|ds18b20|vl53\w+|dht\d+\w*|imus?|accelerometers?|gyro(?:scope)?s?|magnetometers?|barometers?|(?:temperature|humidity|pressure|light|distance|proximity|motion) sensors?)\b/i;
+/**
+ * A screen or an LED strip by its chip or its everyday name. The simulated board has one of each, drawn on through
+ * Zephyr's display and LED strip APIs; as for a sensor, the chip and the bus it sits on are not modelled.
+ */
+const SCREEN_WORDS = /\b(?:ssd1[36]\d\d\w*|sh110\d|st77\d\d\w*|ili9\d+\w*|gc9a01\w*|lvgl)\b/i;
+const STRIP_WORDS = /\b(?:led strips?|led rings?|neopixels?|ws281\d\w*|sk68\d\d\w*|apa102\w*|dotstars?|addressable leds?|rgb strips?)\b/i;
+const STRIP_KIND = "an addressable LED strip";
 /** The kind of part a sensor is, in parts.ts's words. */
 const SENSOR_KIND = "an analogue input or sensor";
 
@@ -99,15 +108,20 @@ export interface Reach {
 /**
  * The kinds of part a text speaks of, split by whether a simulated run sees them. A sensor read over a bus is one
  * part, the sensor, which the run models with a pretend one: "read the temperature from a BME280 over I2C" names no
- * second, unmodelled part. A bus named with no sensor (an EEPROM, a display's chip, raw transfers) is not modelled.
+ * second, unmodelled part; so with a screen or an LED strip. A bus named with none (an EEPROM, raw transfers) is not modelled.
  */
 export function reachOf(text: string): Reach {
   const sensor = SENSOR_WORDS.test(text);
-  const beyond = BEYOND.filter(([n, w]) => w.test(text) && !(sensor && n === "a device on an I2C or SPI bus" && !/\b(?:ds3231|mcp\d{4}\w*|ssd13\d\d|sh110\d|st77\d\d\w*|ili9\d+\w*|sd cards?|rfid|nfc)\b/i.test(text))).map(([n]) => n);
-  const known = kindsIn(text);
-  // A screen named by its chip on a bus (an SSD1306 OLED) is the display, said once.
+  const kinds = kindsIn(text);
+  const strip = STRIP_WORDS.test(text);
+  const segments = BEYOND.some(([n, w]) => n === SEGMENTS && w.test(text));
+  // A display of segments or fixed characters is a part of its own, and not the screen of pixels the run has.
+  const screen = SCREEN_WORDS.test(text) || (kinds.includes("a display") && !segments);
+  const known = [...kinds.filter((k) => k !== "a display"), ...(screen ? ["a display"] : [])];
+  // A part named with its bus (an SSD1306 on I2C, a BME280 on SPI) is that part, said once.
+  const beyond = BEYOND.filter(([n, w]) => w.test(text) && !((sensor || screen || strip) && n === "a device on an I2C or SPI bus" && !/\b(?:ds3231|mcp\d{4}\w*|sd cards?|rfid|nfc|eeprom)\b/i.test(text))).map(([n]) => n);
   const unmodelled = [...known.filter((k) => !MODELLED.has(k)), ...beyond];
-  const modelled = [...new Set([...known.filter((k) => MODELLED.has(k)), ...(sensor ? [SENSOR_KIND] : [])])];
+  const modelled = [...new Set([...known.filter((k) => MODELLED.has(k)), ...(sensor ? [SENSOR_KIND] : []), ...(strip ? [STRIP_KIND] : [])])];
   return { modelled, unmodelled: [...new Set(unmodelled)] };
 }
 
@@ -138,7 +152,7 @@ export function outsideRun(value: string, unit?: string): string | undefined {
 export interface RequirementReach {
   /** "unsupported": no simulated run can decide it. "modelled": a run can. "mixed": it speaks of both kinds. "none": it names no part. */
   verdict: "unsupported" | "modelled" | "mixed" | "none";
-  /** For the page and the reply: "speaks of a display, and the pretend board has no such part". */
+  /** For the page and the reply: "speaks of a CAN bus, and the pretend board has no such part". */
   why?: string;
   reach: Reach;
 }
@@ -170,8 +184,12 @@ const DOING = /\b(?:shows?|showing|displays?|displaying|draws?|scrolls?|sends?|s
  * name no doing and stay context.
  */
 export function contextAsks(quote: string): string[] {
-  const { unmodelled } = reachOf(quote);
-  return unmodelled.length && DOING.test(quote) ? unmodelled : [];
+  const { modelled, unmodelled } = reachOf(quote);
+  // A screen and a strip are modelled, and as easily left out of the list by calling them context.
+  const parts = [...unmodelled, ...modelled.filter((k) => k === "a display" || k === STRIP_KIND)];
+  // "A 128x64 OLED display" is a thing, not something to do.
+  const words = quote.replace(/\b(a|an|the|my|its|oled|lcd|tft|i2c|spi|colou?r|small|ssd1\w+|sh110\d|st77\w+|ili9\w+|\d+ ?x ?\d+)\s+displays?\b/gi, "$1");
+  return parts.length && DOING.test(words) ? parts : [];
 }
 
 // ── The board ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -374,7 +392,7 @@ export function noCompiler(board: string, reason: string): Unsupported {
  * Names a program may reach on the pretend board, and names of the same families beyond the ones it has (led5, sw2):
  * such a name is a slip in the program, to be put right there, and never a part the run "does not support".
  */
-const PRETEND_NAME = new RegExp(`^(?:led\\d+|sw\\d+|pwm_?led\\d+|zephyr_user|zephyr_console|zephyr_shell_uart|${PRETEND_SENSORS.map(([a]) => a).join("|")})$`);
+const PRETEND_NAME = new RegExp(`^(?:led\\d+|sw\\d+|pwm_?led\\d+|zephyr_user|zephyr_console|zephyr_shell_uart|zephyr_display|led_strip|${PRETEND_SENSORS.map(([a]) => a).join("|")})$`);
 
 export interface SimBuildLimit {
   /** device: a devicetree device the pretend board lacks. console: console or UART input. hostlib: a library this computer lacks. compiler: no C compiler here. */
@@ -411,13 +429,13 @@ export function simBuildLimitText(l: SimBuildLimit): string {
   const head = `${NOT_SUPPORTED} (simulated run)`;
   if (l.kind === "device") {
     const guard = l.as?.startsWith("DT_CHOSEN") ? `#if DT_HAS_CHOSEN(${l.name})` : l.as?.startsWith("DT_NODELABEL") ? `#if DT_NODE_EXISTS(DT_NODELABEL(${l.name}))` : `#if DT_HAS_ALIAS(${l.name})`;
-    return `${head}: the device ${l.name} (${l.as}).\nThe pretend board has only ${PRETEND_PARTS}; it has no I2C or SPI devices, display, CAN or other parts. The program is not at fault, and nothing was decided.\nCARRY ON: if ${l.name} is a sensor the program reads through Zephyr's sensor API, reach it through one of the pretend sensors' names instead (${PRETEND_SENSOR_NAMES}; the person's board then needs that alias in its devicetree or the project's overlay for it), and give the run its values as inputs. Otherwise keep the code that uses ${l.name} inside ${guard} … #endif. It is then compiled in on the person's board and left out on the pretend one, so the rest runs and is checked. Call verify again, with no check for the requirement about ${l.name}: give that requirement the method unsupported in plan (or manual, if the person will check it at the board). ${NO_RESULT}`;
+    return `${head}: the device ${l.name} (${l.as}).\nThe pretend board has only ${PRETEND_PARTS}; it has no other I2C or SPI devices, CAN or other parts. The program is not at fault, and nothing was decided.\nCARRY ON: if ${l.name} is a sensor the program reads through Zephyr's sensor API, reach it through one of the pretend sensors' names instead (${PRETEND_SENSOR_NAMES}; the person's board then needs that alias in its devicetree or the project's overlay for it), and give the run its values as inputs. Otherwise keep the code that uses ${l.name} inside ${guard} … #endif. It is then compiled in on the person's board and left out on the pretend one, so the rest runs and is checked. Call verify again, with no check for the requirement about ${l.name}: give that requirement the method unsupported in plan (or manual, if the person will check it at the board). ${NO_RESULT}`;
   }
   if (l.kind === "console") {
     return `${head}: a device the pretend board describes but has no driver for (the build could not link ${l.name}; this is what a bus, a second serial port or another device without a simulated driver gives, or a console read in a project that describes the simulated board itself).\nThe pretend board has only ${PRETEND_PARTS}. The program is not at fault, and nothing was decided.\nCARRY ON: keep the code that uses that device out of the simulated build (#if DT_HAS_CHOSEN(name) or #if DT_HAS_ALIAS(name) for a device named in the devicetree; #ifndef CONFIG_BOARD_NATIVE_SIM otherwise), and call verify again with no check for the requirement about it: give that requirement the method unsupported in plan (or manual). ${NO_RESULT}`;
   }
   if (l.kind === "hostlib") {
-    return `${NOT_SUPPORTED} ON THIS MACHINE (simulated run): a simulated driver that needs the library ${l.name} on this computer, which is not installed.\nThe program is not at fault, and nothing was decided. The pretend board has only ${PRETEND_PARTS}.\nCARRY ON: keep the setting that brings the driver in (a display, touch input) out of the simulated build: put it in the board's own settings file (boards/<board>.conf) and not in prj.conf, and call verify again. Give the requirement about that part the method unsupported in plan (or manual). ${NO_RESULT}`;
+    return `${NOT_SUPPORTED} ON THIS MACHINE (simulated run): a simulated driver that needs the library ${l.name} on this computer, which is not installed.\nThe program is not at fault, and nothing was decided. The pretend board has only ${PRETEND_PARTS}.\nCARRY ON: keep the setting that brings the driver in (touch input, a simulated sound card) out of the simulated build: put it in the board's own settings file (boards/<board>.conf) and not in prj.conf, and call verify again. Give the requirement about that part the method unsupported in plan (or manual). ${NO_RESULT}`;
   }
   return `${NOT_SUPPORTED} ON THIS MACHINE YET (simulated run): building a program for this computer, which has no C compiler (${l.name}).\nThe program is not at fault, and nothing was run, decided or recorded.\nCARRY ON: write the code as planned. Tell the person a C compiler must be installed on this computer (on Ubuntu: apt install build-essential), and call verify again once it is. ${NO_RESULT}`;
 }
@@ -426,8 +444,8 @@ export function simBuildLimitText(l: SimBuildLimit): string {
 const UNSEEN_SETTINGS: [setting: RegExp, what: string][] = [
   [/^BT(?:_|$)/, "Bluetooth"], [/^(?:NETWORKING|NET_\w+|WIFI\w*|MQTT_LIB|LWM2M|HTTP_CLIENT)$/, "networking or Wi-Fi"], [/^CAN(?:_|$)/, "CAN"],
   [/^USB_DEVICE_STACK\w*$|^USBD_\w+$/, "USB"], [/^(?:NVS|SETTINGS|FLASH|FLASH_MAP|ZMS)$/, "memory kept across resets"], [/^(?:WATCHDOG|WDT_\w+)$/, "the watchdog"],
-  [/^PM(?:_DEVICE)?$/, "sleep modes"], [/^RTC$/, "the real-time clock"], [/^DAC$/, "a DAC"], [/^I2S$|^AUDIO\w*$/, "audio"], [/^LED_STRIP$/, "an LED strip"],
-  [/^STEPPER$/, "a stepper motor"], [/^I2C$/, "I2C devices"], [/^SPI$/, "SPI devices"], [/^(?:DISPLAY|LVGL)$/, "a display"],
+  [/^PM(?:_DEVICE)?$/, "sleep modes"], [/^RTC$/, "the real-time clock"], [/^DAC$/, "a DAC"], [/^I2S$|^AUDIO\w*$/, "audio"],
+  [/^STEPPER$/, "a stepper motor"], [/^I2C$/, "I2C devices"], [/^SPI$/, "SPI devices"], [/^INPUT_(?:GT911|FT5336|CST8\w*|XPT2046)$/, "touch input"],
   [/^UART_ASYNC_API$/, "the serial port's async calls (the pretend console answers polling and interrupt-driven reads only)"], [/^EEPROM$/, "an EEPROM"],
 ];
 

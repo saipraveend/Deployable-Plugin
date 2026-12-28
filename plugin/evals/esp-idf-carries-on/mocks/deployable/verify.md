@@ -1,0 +1,3 @@
+NOT SUPPORTED BY DEPLOYABLE: a simulated run of ESP-IDF code (the plan found it in the person's words).
+Deployable simulates Zephyr applications and Arduino sketches only. Nothing was run or recorded.
+CARRY ON: build the project with idf.py when ESP-IDF is installed (build, system espidf); program the board with flash when it is plugged into this computer and the person allows it; read what the board prints with serial_capture and attach it with requirement_link; judge a logic-analyser capture with recording; record what the person sees at the board with requirement_witness. Record no simulated result, and tell the person nothing is decided until the code has run on their board.

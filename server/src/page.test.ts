@@ -519,14 +519,14 @@ describe("the page says what was really done", () => {
 
   it("has no pretend-pins stage for another framework: the framework, the build, and what the board itself did", async () => {
     const dir = await project("sketch");
-    await writeTarget(dir, { board: "arduino_uno", framework: "arduino" });
+    await writeTarget(dir, { board: "esp32_devkitc", framework: "espidf" });
     const before = await pageOf(dir);
-    expect(before).toContain('<p class="kicker">sketch · Arduino firmware workbench</p>');
+    expect(before).toContain('<p class="kicker">sketch · ESP-IDF firmware workbench</p>');
     expect(before).not.toContain("<b>Run</b>");
     expect(before).not.toContain("<b>Board build</b>");
     expect(before).toContain('<b>Build</b><small>not built yet</small>');
     expect(before).toContain('<li class="wait"><b>On your board</b><small>after the build</small></li>');
-    expect(before).toContain("Deployable does not simulate Arduino code.");
+    expect(before).toContain("Deployable does not simulate ESP-IDF code.");
     for (const wrong of ["pretend pins", "native_sim", "simulated run"]) expect(before, wrong).not.toContain(wrong);
     await recordEvidence(dir, { kind: "build", level: "host", ok: true, summary: "platformio build succeeded", command: "platformio build", actor: "agent", detail: { system: "platformio" } }, "ok");
     const read = await recordEvidence(dir, { kind: "serial", level: "hardware", ok: true, summary: "/dev/ttyACM0: 12 bytes", command: "serial /dev/ttyACM0 115200", actor: "agent", detail: { port: "/dev/ttyACM0" } }, "tick 1\ntick 2\n");
@@ -573,7 +573,7 @@ describe("a chip that was named and never traced", () => {
 
   it("is not said where no chip was named, or for another framework", async () => {
     expect(await page(await start({ board: "nucleo_g431rb" }))).not.toContain("<h2>On the chip</h2>");
-    expect(await page(await start({ board: "uno", part: "ATMEGA328P", framework: "arduino" }))).not.toContain("<h2>On the chip</h2>");
+    expect(await page(await start({ board: "esp32", part: "ESP32", framework: "espidf" }))).not.toContain("<h2>On the chip</h2>");
   });
 });
 
