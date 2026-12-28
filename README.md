@@ -102,7 +102,7 @@ The page sees which computer it is on and shows the steps for that one.
 
 **Not simulated:** Wi-Fi, Bluetooth, USB, CAN, motors under load, and anything electrical. The code for them is still written, and Claude says it was not checked.
 
-**Tried on a real board so far:** one, an Arduino GIGA R1 WiFi with its Display Shield, loaded from the page on a Windows computer. **Not tried by us yet:** any other physical board, macOS, and Windows without WSL. macOS has no simulated run. A pass in simulation is not a pass on hardware, so do not rely on it alone for a device that can hurt someone. [How far each part was tested](docs/DETAILS.md#what-is-supported).
+**Tried on a real board so far:** one, an Arduino GIGA R1 WiFi with its Display Shield, loaded from the page on a Windows computer, a tap on its screen included. **Not tried by us yet:** any other physical board, macOS, and Windows without WSL. macOS has no simulated run. A pass in simulation is not a pass on hardware, so do not rely on it alone for a device that can hurt someone. [How far each part was tested](docs/DETAILS.md#what-is-supported).
 
 ## Good to know
 
