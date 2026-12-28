@@ -55,6 +55,8 @@ export function frameworkOf(texts: string[]): Framework | undefined {
   if (WANTS_ZEPHYR.test(all)) return undefined;
   for (const row of TABLE) {
     const m = row.words.exec(all);
+    // "Arduino in PlatformIO" is an Arduino program, whichever tool builds it.
+    if (m && row.id === "platformio" && /\barduino\b/i.test(all)) continue;
     if (m) return { id: row.id, name: row.name, builds: row.builds, words: m[0].trim().slice(0, 60) };
   }
   return undefined;
@@ -107,7 +109,10 @@ export async function frameworkOfFolder(dir: string): Promise<{ starter?: string
   const inFolders = await Promise.all(folders.map(async (f) => (await names(path.join(dir, f))).map((n) => `${f}/${n}`)));
   const src = [...top, ...inFolders.flat()];
   const by = (id: string, words: string): { framework: Framework } => ({ framework: { ...frameworkNamed(id)!, words, fromFiles: true } });
-  if (has("platformio.ini")) return by("platformio", "platformio.ini");
+  if (has("platformio.ini")) {
+    const ini = (await readRegular(path.join(dir, "platformio.ini"), 256 * 1024).catch(() => undefined)) ?? "";
+    return /^\s*framework\s*=.*\barduino\b/m.test(ini) ? by("arduino", "platformio.ini, framework arduino") : by("platformio", "platformio.ini");
+  }
   const ino = src.find((n) => /\.ino$/i.test(n));
   if (ino) return by("arduino", ino);
   const mainCmake = src.includes("main/CMakeLists.txt") ? ((await readRegular(path.join(dir, "main", "CMakeLists.txt"), 1024 * 1024)) ?? "").slice(0, SCAN_BYTES) : "";
@@ -147,6 +152,8 @@ export function buildClause(f: Framework, verb: "builds" | "build" = "builds"): 
   if (!f.builds) return `${verb === "builds" ? "has" : "there is"} nothing to build (a ${f.name} program is copied to the board as it is)`;
   return `${verb} the project ${f.builds}`;
 }
+/** Whether the simulated run can run code of the framework: Zephyr (none given) and Arduino sketches. */
+export const runsHere = (f: Framework | undefined): boolean => !f || f.id === "arduino";
 /** The framework as the code is written in it: "in Arduino", "as a Linux program". */
 export const written = (f: Framework) => (f.id === "linux" ? "as a Linux program" : f.id === "hdl" ? "in Verilog or VHDL" : `in ${f.name}`);
 /** The framework's code, as a simulated run would be of it: "Arduino code", "a Linux program". */
@@ -169,7 +176,7 @@ export function carryOnLines(f: Framework): string {
     ].join("\n");
   }
   return [
-    `NOT SUPPORTED BY DEPLOYABLE: a simulated run of ${codeOf(f)}${said}. Deployable simulates Zephyr applications only.`,
+    `NOT SUPPORTED BY DEPLOYABLE: a simulated run of ${codeOf(f)}${said}. Deployable simulates Zephyr applications and Arduino sketches only.`,
     `WHAT DEPLOYABLE STILL DOES HERE: holds the requirements to the person's words (the list is on the page); ${buildClause(f)}; programs the board when it is plugged into this computer and the person allows it (flash); reads the board's serial port and decides printed-line requirements from what the board really printed (serial_capture); decides pin timing from a logic-analyser capture (recording); records what the person sees at the board (requirement_witness).`,
     `CARRY ON: write the code ${written(f)}, ${f.fromFiles ? "as this project already is" : "as the person asked"}; do not convert it to Zephyr unless they ask. Give each requirement the method serial (decided by what the board prints), measure (by a capture) or manual (the person at the board). Nothing is decided until the code has run on their board.`,
   ].join("\n");

@@ -396,7 +396,28 @@ async function runnersOf(dir: string, board: string): Promise<{ runners: string[
  * the .hex (else .bin) that a debugger on the board that shows up as a USB drive takes. Undefined before a build
  * for the board has produced one.
  */
+/** The file an Arduino build left (arduino-cli's build/<board>, PlatformIO's .pio/build), the newest first, and how it gets onto the board. */
+async function sketchFirmware(dir: string): Promise<{ file: string; how: string } | undefined> {
+  const files: { file: string; at: number }[] = [];
+  for (const root of [path.join(dir, "build"), path.join(dir, ".pio", "build")]) {
+    for (const d of await readdir(root).catch(() => [])) for (const n of await readdir(path.join(root, d)).catch(() => [])) {
+      if (!/^(?:.+\.ino(?:\.merged)?|firmware)\.(?:uf2|hex|bin)$/.test(n)) continue;
+      const st = await stat(path.join(root, d, n)).catch(() => undefined);
+      if (st?.isFile()) files.push({ file: path.join(root, d, n), at: st.mtimeMs });
+    }
+  }
+  const newest = Math.max(...files.map((f) => f.at));
+  const rank = (f: string) => (/\.uf2$/.test(f) ? 0 : /\.merged\.bin$/.test(f) ? 1 : /\.hex$/.test(f) ? 2 : 3);
+  const best = files.filter((f) => newest - f.at < 60_000).sort((a, b) => rank(a.file) - rank(b.file))[0]?.file;
+  if (!best) return undefined;
+  return { file: best, how: /\.uf2$/.test(best)
+    ? "Hold the board's BOOT (or BOOTSEL) button while plugging it in; a USB drive appears. Copy this file onto it, and the board restarts with it."
+    : "The simplest way: open the sketch in the Arduino IDE (or the project in VS Code with PlatformIO), choose the board and its port, and press Upload. With this file alone: arduino-cli upload with --input-file, the board's name and its port." };
+}
+
 export async function firmwareFor(dir: string, board: string): Promise<{ file: string; how: string } | undefined> {
+  const sketch = await sketchFirmware(dir);
+  if (sketch) return sketch;
   const out = path.join(dir, "build", "zephyr");
   const exists = async (name: string) => (await stat(path.join(out, name)).catch(() => undefined))?.isFile() ?? false;
   const { runners, flash, drive } = await runnersOf(dir, board);

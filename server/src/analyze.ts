@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { run, tail, type RunOptions } from "./exec.js";
 
@@ -43,6 +43,8 @@ export async function analyze(dir: string, analyzer: Analyzer, opts: Pick<RunOpt
     const db = zephyr ? undefined : ["build/compile_commands.json", "compile_commands.json"].find((p) => existsSync(path.join(dir, p)));
     // The macros the project's compiler defines by itself, where the build wrote them down. Without them the
     // vendor's headers stop at "#error Unknown compiler" and the file that includes them is not analysed at all.
+    // cppcheck does not take a .ino file for C++ by itself: a sketch's files are named one by one.
+    const sketch = db || zephyr ? [] : readdirSync(dir).some((n) => /\.ino$/i.test(n)) ? readdirSync(dir).filter((n) => /\.(?:ino|c|cc|cpp|cxx)$/i.test(n)).map((n) => `./${n}`) : [];
     const predefined = db && existsSync(path.join(dir, PREDEFINED)) ? [`--include=${PREDEFINED}`] : [];
     args = [
       "--enable=warning,style,performance,portability",
@@ -55,7 +57,7 @@ export async function analyze(dir: string, analyzer: Analyzer, opts: Pick<RunOpt
       ...VENDOR_HEADERS.map((glob) => `--suppress=*:${glob}`),
       ...predefined,
       "--template={file}:{line}: {severity}: {message} [{id}]",
-      ...(db ? [`--project=${db}`] : ["-i", ".deployable", "-i", "build", "-i", ".pio", "-i", "target", "-i", "managed_components", "."]),
+      ...(db ? [`--project=${db}`] : ["-i", ".deployable", "-i", "build", "-i", ".pio", "-i", "target", "-i", "managed_components", ...(sketch.length ? ["--language=c++", ...sketch] : ["."])]),
     ];
   }
   const r = await run(cmd, args, { cwd: dir, timeoutMs: 10 * 60_000, ...opts });

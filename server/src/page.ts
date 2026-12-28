@@ -441,6 +441,8 @@ export interface PageFacts { boardBuildBlocked?: string }
 /** Whether the build left a file a person can put on a board (not only the .elf an emulator or a debugger takes). */
 async function hasFirmware(dir: string): Promise<boolean> {
   for (const ext of ["uf2", "hex", "bin"]) if ((await lstat(path.join(dir, "build", "zephyr", `zephyr.${ext}`)).catch(() => undefined))?.isFile()) return true;
+  // What arduino-cli and PlatformIO leave.
+  for (const root of [path.join(dir, "build"), path.join(dir, ".pio", "build")]) for (const d of await readdir(root).catch(() => [])) for (const n of await readdir(path.join(root, d)).catch(() => [])) if (/^(?:.+\.ino|firmware)\.(?:uf2|hex|bin)$/.test(n)) return true;
   return false;
 }
 
@@ -483,7 +485,9 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   const mainFile = files.find((f) => MAIN_FILE.test(f.rel));
   const manualOpen = reqs.filter((r) => r.method === "manual" && r.status !== "verified" && r.status !== "failing");
   // Another framework than Zephyr: nothing is simulated, so there is no pretend-pins stage and no pretend bench.
-  const framework = target.framework && target.framework !== "zephyr" ? (FRAMEWORK_NAME[target.framework] ?? target.framework) : undefined;
+  // An Arduino sketch is: it runs on pretend pins like a Zephyr program.
+  const sketch = target.framework === "arduino";
+  const framework = target.framework && target.framework !== "zephyr" && !sketch ? (FRAMEWORK_NAME[target.framework] ?? target.framework) : undefined;
   // A program run on an emulated chip (QEMU, Renode) prints, and that is all that is read from it: no pin is seen.
   const lastSim = here.findLast((e) => e.kind === "simulate");
   const emuRun = !saved && emulatorOf(lastSim) ? lastSim : undefined;
@@ -819,7 +823,7 @@ footer{color:var(--mute);font-size:13px;padding-block:0 32px}
 </head>
 <body>
 <header class="wrap top">
-<p class="kicker">${esc(name)} · ${framework ? `${esc(framework)} ` : ""}firmware workbench</p>
+<p class="kicker">${esc(name)} · ${framework ? `${esc(framework)} ` : sketch ? "Arduino " : ""}firmware workbench</p>
 <div><h1>${esc(headline)}</h1>${where || extra ? `<p class="sub">${esc(where)}${extra ? ` <em>${esc(extra)}</em>` : ""}</p>` : ""}${typeof unsupportedBoard === "string" && unsupportedBoard ? `<p class="quiet">Board: ${show(unsupportedBoard.slice(0, 128))}. Not supported by Deployable; simulated run only.</p>` : ""}${apartNote}</div>
 ${tally.length ? `<div><div class="tally" role="img" aria-label="${esc(tally.map(([n, , w]) => `${n} ${w}`).join(", "))}">${tally.map(([n, c]) => `<i class="${c}" style="width:${((100 * n) / total).toFixed(2)}%"></i>`).join("")}</div><p class="legend">${tally.map(([n, c, w]) => `<span class="${c}"><b>${n}</b> ${w}</span>`).join("")}${notChecked.length ? `<span class="idle apart"><b>${notChecked.length}</b> not checked by Deployable</span>` : ""}</p></div>` : notChecked.length ? `<p class="legend"><span class="idle apart"><b>${notChecked.length}</b> not checked by Deployable</span></p>` : ""}
 <ol class="rail${stages.length > 4 ? " six" : ""}" style="--n:${stages.length}">${stages.map((s) => `<li class="${s.state}"><b>${s.name}</b><small>${show(s.note)}</small></li>`).join("")}</ol>

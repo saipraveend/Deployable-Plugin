@@ -25,6 +25,7 @@ import { run, tail, toolEnv } from "./exec.js";
 import { NOT_SUPPORTED, PRETEND_SENSORS, hostLimits, notSupportedText, simBuildLimit, simBuildLimitText, zephyrInstallLimit } from "./support.js";
 import { LinkRefused, canvasPath, canvasPathForRead, readRegular, readRegularBytes, writeWhole } from "./safefs.js";
 import { SCREEN_BINDING, SCREEN_DEFAULT, SCREEN_HOST, SCREEN_LIMIT_BYTES, SCREEN_SOURCE, STRIP_BINDING, STRIP_DEFAULT, STRIP_SOURCE, parseScreen, partsDrawnOn, SCREEN_TIMES, screenLines, screenOverlay, screenRun, type Drawn, type ScreenRun, type ScreenSpec } from "./screen.js";
+import { makeSketch, sketchOf, toChannels, toSketchNames, type MadeSketch } from "./sketch.js";
 
 export const SIM_BOARD = "native_sim/native/64";
 /** Inside the canvas folder, so that it is not counted among the project's sources. */
@@ -711,7 +712,7 @@ export const VENDOR_PREFIXES = "deployable\tDeployable (pretend parts of the sim
  * console that is typed into build and run. The console is Deployable's own serial port: the board's two (which
  * would open a terminal of this computer) are turned off.
  */
-const SIM_OVERLAY = `/* Written by Deployable: more pretend LEDs and buttons than the simulated board has by itself, two analogue inputs, four PWM outputs, pretend sensors and a console that can be typed into. */
+const simOverlay = (named: boolean) => `/* Written by Deployable: more pretend LEDs and buttons than the simulated board has by itself, two analogue inputs, four PWM outputs, pretend sensors and a console that can be typed into. */
 #include <zephyr/dt-bindings/adc/adc.h>
 #include <zephyr/dt-bindings/pwm/pwm.h>
 / {
@@ -732,14 +733,14 @@ ${PRETEND_SENSORS.map(([a]) => `\tdeployable_${a}: deployable_${a} { compatible 
 		pwm-led1 = &deployable_pwm_led1;
 		pwm-led2 = &deployable_pwm_led2;
 		pwm-led3 = &deployable_pwm_led3;
-		led1 = &deployable_led1;
+${named ? `		led1 = &deployable_led1;
 		led2 = &deployable_led2;
 		led3 = &deployable_led3;
 		sw0 = &deployable_sw0;
 		sw1 = &deployable_sw1;
-${PRETEND_SENSORS.map(([a]) => `\t\t${a.replace(/_/g, "-")} = &deployable_${a};`).join("\n")}
+` : ""}${PRETEND_SENSORS.map(([a]) => `\t\t${a.replace(/_/g, "-")} = &deployable_${a};`).join("\n")}
 	};
-	deployable_leds {
+${named ? `	deployable_leds {
 		compatible = "gpio-leds";
 		deployable_led1: led_1 { gpios = <&gpio0 1 GPIO_ACTIVE_HIGH>; label = "LED 1"; };
 		deployable_led2: led_2 { gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>; label = "LED 2"; };
@@ -750,7 +751,7 @@ ${PRETEND_SENSORS.map(([a]) => `\t\t${a.replace(/_/g, "-")} = &deployable_${a};`
 		deployable_sw0: button_0 { gpios = <&gpio0 8 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; label = "Button 0"; };
 		deployable_sw1: button_1 { gpios = <&gpio0 9 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; label = "Button 1"; };
 	};
-};
+` : ""}};
 &adc0 {
 	#address-cells = <1>;
 	#size-cells = <0>;
@@ -1778,8 +1779,8 @@ export function stimuliFor(board: BoardPins, dts: string, asked: Stimulus[]): Pl
     }
     const analogue = /^ain(\d+)$/.exec(s.name);
     if (analogue) {
-      // The simulated board's ADC has two channels (SIM_OVERLAY).
-      if (!adcDevice || Number(analogue[1]) > 1) return { problem: `The simulated board has no analogue input called ${s.name}. Its analogue inputs are ain0 and ain1${adcDevice ? "" : ", and this project's simulated board has neither"}.` };
+      // The simulated board's ADC has two channels (simOverlay); a sketch's has as many as its board.
+      if (!adcDevice || Number(analogue[1]) >= Math.max(2, Number(/\bnchannels = < (0x[0-9a-f]+|\d+) >;/.exec(dts)?.[1] ?? 2))) return { problem: `The simulated board has no analogue input called ${s.name}. Its analogue inputs are ain0 and ain1${adcDevice ? "" : ", and this project's simulated board has neither"}.` };
       if (s.millivolts === undefined) return { problem: `Give ${s.name} a voltage in millivolts.` };
       const ch = Number(analogue[1]);
       const from = level.get(s.name) ?? 0;
@@ -1819,11 +1820,25 @@ export function stimuliFor(board: BoardPins, dts: string, asked: Stimulus[]): Pl
 }
 
 /** How a run is asked for. `screen`: the size of the person's own screen and LED strip, where the project's files do not say. */
-export interface RunAsk { seconds: number; inputs?: Stimulus[]; screen?: { width?: number; height?: number; colour?: boolean; leds?: number }; signal?: AbortSignal; onOutput?: (chunk: string) => void }
+export interface RunAsk { seconds: number; inputs?: Stimulus[]; screen?: { width?: number; height?: number; colour?: boolean; leds?: number }; /** For an Arduino sketch: the board it is for, whose pin numbers it is run with. */ board?: string; /** Set by runSignals itself: the program made of a sketch. */ made?: MadeSketch; signal?: AbortSignal; onOutput?: (chunk: string) => void }
 
 export async function runSignals(dir: string, p: RunAsk): Promise<SignalsResult> {
   const command = `west build -b ${SIM_BOARD} + recorder; zephyr.exe -no-rt -stop_at=${p.seconds}`;
-  if (!existsSync(path.join(dir, "prj.conf"))) return { ok: false, command, report: "Signals need a Zephyr project (a prj.conf beside CMakeLists.txt). For other projects use simulate or trace." };
+  // An Arduino sketch: made into a program of its own beside the project, and that is run.
+  if (!p.made && !existsSync(path.join(dir, "prj.conf")) && process.platform === "linux" && (await sketchOf(dir))) {
+    let made: Awaited<ReturnType<typeof makeSketch>>;
+    try { made = await makeSketch(dir, p.board); } catch (e) { if (e instanceof LinkRefused) return { ok: false, command, report: e.message, setup: true }; throw e; }
+    if ("problem" in made) return made.notSupported
+      ? { ok: false, command, setup: true, notSupported: true, report: `${NOT_SUPPORTED} (simulated run): ${made.problem}, which is not on this computer. Nothing was run, and the sketch is not at fault.\nCARRY ON: where it is an ordinary Arduino library, put it in the project's lib folder or install it (arduino-cli lib install, or the Arduino IDE) and run again. A library that drives a radio, the network or the chip's own hardware (WiFi, Bluetooth, timers) has nothing to work on here: check what depends on it on the person's board, and say so.` }
+      : { ok: false, command, stage: "build", report: made.problem };
+    const m = made;
+    const r = await runSignals(m.app, { ...p, inputs: toChannels(m, p.inputs), screen: { ...(m.leds ? { leds: m.leds } : {}), ...(m.screen ? { width: m.screen.width, height: m.screen.height, colour: false } : {}), ...p.screen, colour: false }, made: m });
+    const notes = `${m.notes.join("\n")}\n\n`;
+    if (!r.run || !r.board) return { ...r, report: `${notes}${r.report}` };
+    const named = toSketchNames(m, r.run, r.board);
+    return { ...r, run: named, report: `${notes}${r.ok ? runText(named) : r.report}` };
+  }
+  if (!existsSync(path.join(dir, "prj.conf"))) return { ok: false, command, report: "Signals need a Zephyr project (a prj.conf beside CMakeLists.txt) or an Arduino sketch (a .ino file). For other projects use simulate or trace." };
   if (process.platform !== "linux") return { ok: false, command, report: notSupportedText(hostLimits(process.platform, process.arch)[0]!), setup: true, notSupported: true };
   const problem = await ensureZephyr(undefined, p.onOutput, p.signal);
   if (problem) {
@@ -1884,7 +1899,7 @@ async function runIn(dir: string, probeDir: string, command: string, p: RunAsk):
   // through a deferred log it would be printed, and timed, later.
   await put(["sim.conf"], "CONFIG_GPIO=y\nCONFIG_GPIO_EMUL=y\nCONFIG_ADC=y\nCONFIG_ADC_EMUL=y\nCONFIG_PWM=y\nCONFIG_SYS_CLOCK_TICKS_PER_SEC=10000\nCONFIG_LOG_PRINTK=n\nCONFIG_SDL_DISPLAY=n\nCONFIG_INPUT_SDL_TOUCH=n\n");
   const drawnOn = await screenAsked(dir, p.screen);
-  await put(["sim.overlay"], `${SIM_OVERLAY}${screenOverlay(drawnOn.screen, drawnOn.screenLabels, drawnOn.leds, drawnOn.stripLabels)}`);
+  await put(["sim.overlay"], `${simOverlay(!p.made)}${p.made?.overlay ?? ""}${screenOverlay(drawnOn.screen, drawnOn.screenLabels, drawnOn.leds, drawnOn.stripLabels)}`);
   await put(["sim-parts.conf"], SIM_PARTS_CONF);
   // Builds run code and scripts an AI model wrote: they get the environment without its secrets.
   const env = toolEnv({ ...process.env, ZEPHYR_TOOLCHAIN_VARIANT: "host" });

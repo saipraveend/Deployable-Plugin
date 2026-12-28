@@ -12,6 +12,7 @@ import { STEP_NAME, addRequirement, canvasState, clearChecked, fingerprint, link
 import { asked, carries, checkRequirements, figureNotes, FIGURE_LANGUAGES, figureOfValue, parseStated, readSource, sourceRefs, withQuotes } from "./rules.js";
 import { RECORD_LIMIT_BYTES, checkSignals, lineText, missingSignals, pinsOfDts, pinsText, runPinNames, runSignals, signalLines, timelineText, type CheckResult, type BoardPins, type RunAsk, type SignalCheck, type SignalRun, type Stimulus } from "./signals.js";
 import { contactSheet } from "./screen.js";
+import { sketchOf } from "./sketch.js";
 import { compareRuns, differencesText, existingText, isProject, memoryOf, memoryText, projectsIn, readBaseline, readExisting, writeBaseline, type Difference } from "./existing.js";
 import { isEmulatedBoard, writeResultPage, writeSignals } from "./page.js";
 import { RecordingRefused, channelName, readRecording, recordingSignals } from "./recording.js";
@@ -38,7 +39,7 @@ import { artifactsIn, insideProject } from "./workspace.js";
 import { LinkRefused, canvasPathForRead, privateDir, readRegular, realInside, within, writeInside, writePrivate } from "./safefs.js";
 import { boundedTest } from "./bounded.js";
 import { DATA_MARK, DATA_NOTE, cleanOutput, endOf, plainLine, unmarked } from "./clean.js";
-import { buildClause, carryOnLines, codeOf, frameworkNamed, frameworkOf, frameworkOfFolder, wantsZephyr, written } from "./framework.js";
+import { buildClause, carryOnLines, codeOf, frameworkNamed, frameworkOf, frameworkOfFolder, runsHere, wantsZephyr, written } from "./framework.js";
 import { NOT_SUPPORTED, PRETEND_SENSOR_NAMES, boardToName, contextAsks, hostLimits, installWith, missingToolsLimit, nearBoards, noCompiler, noResultFor, notSupportedText, reachOf, requirementReach, runToolsMissing, unknownBoard, unmodelledInputs, unmodelledInputsText, unmodelledNames, unseenSettings, unseenSettingsText, zephyrInstallLimit, zephyrTreeLimit } from "./support.js";
 import { qemuMachines } from "./simulate.js";
 import { WorkspaceStore } from "./workspace.js";
@@ -430,7 +431,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     if (target.framework && target.framework !== "zephyr") return "";
     try { await writeTarget(dir, { ...target, framework: id }, opts.workspaceDir); } catch { return ""; }
     const what = found!.starter ? `Deployable's bare-metal starter code (${found!.starter})` : `a ${found!.framework!.name} project (${found!.framework!.words})`;
-    return `This folder holds ${what}, and the plan had recorded none: it is now recorded as ${found!.starter ? "bare metal" : found!.framework!.name}, and the page shows it so, with no simulated-run stage. Deployable does not simulate it; a requirement left at method simulate needs serial, measure or manual (call plan again).`;
+    return `This folder holds ${what}, and the plan had recorded none: it is now recorded as ${found!.starter ? "bare metal" : found!.framework!.name}${id === "arduino" ? "." : `, and the page shows it so, with no simulated-run stage. Deployable does not simulate it; a requirement left at method simulate needs serial, measure or manual (call plan again).`}`;
   };
 
   /** A mark of the request, its values and the requirement list as they were when the check last passed. */
@@ -492,7 +493,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         } else notes.push(`Deployable reads the names of parts (an LED, a button, a buzzer) in ${FIGURE_LANGUAGES}. This request is in another language, so it did not check that each requirement names only parts the person asked for. Check that yourself: remove any part they did not ask for, or ask them about it.`);
         // In a framework Deployable does not simulate, no run here can decide a requirement: one finding names the
         // methods that can, so the list is corrected once and not by trial.
-        const other = frameworkNamed((await readTarget(dir)).framework);
+        const named = frameworkNamed((await readTarget(dir)).framework);
+        const other = runsHere(named) ? undefined : named;
         const sims = reqs.filter((r) => r.method === "simulate");
         if (other && other.id !== "baremetal" && sims.length) lines.push(`- ${sims.map((r) => r.id).join(", ")} ${sims.length === 1 ? "has" : "have"} the method simulate, and Deployable does not simulate ${other.name} code. Give ${sims.length === 1 ? "it" : "each"} the method serial (decided by what the board prints, read with serial_capture), measure (decided by a logic-analyser capture, read with recording) or manual (the person at the board).`);
         const mute = other?.id === "baremetal" ? sims.filter((r) => !r.expect) : [];
@@ -560,10 +562,10 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
   const signalShape = {
         seconds: z.number().min(0.1).max(600).optional().describe("Simulated time to run for, default 5"),
         inputs: z.array(z.object({
-          name: z.string().max(40).describe(`A button (sw0, sw1), an analogue input (ain0, ain1), a pretend sensor (${PRETEND_SENSOR_NAMES}), or "console" for a line typed on the console`),
+          name: z.string().max(40).describe(`A button (sw0, sw1), an analogue input (ain0, ain1), in an Arduino sketch a pin (D2, A0) or the sketch's own name for it, a pretend sensor (${PRETEND_SENSOR_NAMES}), or "console" for a line typed on the console`),
           atMs: z.number().min(0).max(600000),
           active: z.boolean().optional().describe("Required for a button. true: pressed; false: released"),
-          millivolts: z.number().min(0).max(3300).optional().describe("For an analogue input: the voltage from this moment on, 0 to 3300"),
+          millivolts: z.number().min(0).max(5000).optional().describe("For an analogue input: the voltage from this moment on, 0 to 3300 (to 5000 on an Uno)"),
           value: z.number().min(-2e9).max(2e9).optional().describe("For a pretend sensor: what it reads from this moment on, in the channel's unit as Zephyr's sensor API gives it (°C, %, kPa, m/s², rad/s, lux, m). E.g. the temperature goes to 31 °C at 2 s: name ambient_temp0, atMs 2000, value 31. Give each sensor its starting value at atMs 0; a channel given none reads 0"),
           channel: z.string().max(30).optional().describe("For a pretend sensor: the channel, as Zephyr names it without SENSOR_CHAN_ (ambient_temp, humidity, press, accel_x, accel_y, accel_z, gyro_x, light, distance…). Left out: the one the name stands for (ambient_temp0: ambient_temp; accel0: accel_x). sensor0 and sensor1 always need it"),
           rampMs: z.number().min(0).max(600000).optional().describe("For a sensor value or millivolts: reach it in a straight line over this long, starting at atMs, in place of a jump"),
@@ -572,8 +574,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         })).max(80).optional(),
         checks: z.array(z.object({
           requirement: z.string().max(8).optional().describe("Requirement id this decides, e.g. R1"),
-          pin: z.string().max(40).optional().describe("An output pin by name, e.g. led0"),
-          pwm: z.string().max(40).optional().describe("A PWM output by name, pwm_led0 to pwm_led3"),
+          pin: z.string().max(40).optional().describe("An output pin by name, e.g. led0; in an Arduino sketch D13 or the sketch's own name for it"),
+          pwm: z.string().max(40).optional().describe("A PWM output by name, pwm_led0 to pwm_led3; in an Arduino sketch the pin (D9): analogWrite, tone, Servo"),
           screen: z.enum(["display", "strip"]).optional().describe("The pretend screen or LED strip: when its picture changed. Measures: changes (how many new pictures), first_ms, interval_ms, delay_ms (after an input). What the picture shows no check judges: look at the picture the reply carries"),
           atMs: z.number().min(0).max(600000).optional().describe("For level and duty_at_percent: the moment asked about"),
           fromMs: z.number().min(0).max(600000).optional().describe("Any measure: judge only the part of the run from this moment (ms from the start). first_high_ms, first_low_ms and first_ms are then counted from it. E.g. after a press at 2000 the LED is on within 50 ms: first_high_ms, fromMs 2000, op <=, expect 50"),
@@ -609,10 +611,11 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
    */
   const asChecks = (given: GivenCheck[] | undefined): SignalCheck[] | undefined =>
     given?.map((c) => ({ ...c, expect: c.measure === "as_before" ? 0 : c.expect ?? (c.min !== undefined && c.max !== undefined ? (c.min + c.max) / 2 : c.min ?? c.max ?? Number.NaN) }) as SignalCheck);
-  type SignalArgs = { seconds?: number; inputs?: Stimulus[]; checks?: GivenCheck[]; screen?: RunAsk["screen"] };
+  const SKETCH_HINT = `\n\nFor the code (Arduino): one folder with a .ino file of the folder's own name, setup() and loop(). verify compiles the sketch itself for this computer and runs it on pretend pins. Name pins by constants (const int ledPin = 13;): checks and inputs take the pin (D13, A0) or that name. Buttons with INPUT_PULLUP: input { name: "D2", active: true } presses it. analogRead: input { name: "A0", millivolts, atMs }. analogWrite, tone and Servo: checks with pwm: "D9" (duty_percent, pwm_period_us, pulse_us). Serial is the console: line checks, and typed input. Screens: Adafruit_SSD1306, LiquidCrystal and LiquidCrystal_I2C; LED strips: Adafruit_NeoPixel, FastLED; DHT reads ambient_temp0 and humidity0; pulseIn gives the echo of distance0 (metres). Other libraries: put them in the project's lib folder. Not run here: Wi-Fi, Bluetooth, other I2C and SPI devices. Keep time with millis(), not long delays, where a button must be answered.`;
+  type SignalArgs = { seconds?: number; inputs?: Stimulus[]; checks?: GivenCheck[]; screen?: RunAsk["screen"]; board?: string };
   type SignalsOutcome = { ok: boolean; message: string; results: CheckResult[]; evidence?: string; setup?: boolean; stage?: "build" | "run" | "inputs"; notSupported?: boolean; pictures?: Picture[]; /** Requirements whose times passed and whose picture is still to be looked at. */ toLook?: string[]; run?: SignalRun; board?: BoardPins; differences?: Difference[] };
   /** A simulated run with its checks decided, recorded as evidence and attached to the requirements the checks name. */
-  const signalsRun = async (dir: string, { seconds, inputs, checks: given, screen }: SignalArgs, extra: Extra & { signal?: AbortSignal }): Promise<SignalsOutcome> => {
+  const signalsRun = async (dir: string, { seconds, inputs, checks: given, screen, board }: SignalArgs, extra: Extra & { signal?: AbortSignal }): Promise<SignalsOutcome> => {
         const toLook: string[] = [];
         const checks = asChecks(given);
         if (checks?.some((c) => c.requirement)) await needChecked(dir);
@@ -621,11 +624,13 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         if (unknown.length) return { ok: false, results: [], message: `No requirement ${unknown.join(", ")}: the list has ${reqs.map((r) => r.id).join(", ") || "none"}. Name the requirement each check decides.` };
         // An input the pretend board cannot be given (text typed on the console, a bus) is no slip in the call to put
         // right by trial: it is said as something the run does not do.
-        const beyond = unmodelledInputs((inputs ?? []).map((i) => i.name));
+        const isSketch = !(await insideProject(dir, "prj.conf")) && Boolean(await sketchOf(dir));
+        // (A sketch's inputs are its own pins, by number or by its own name: a name that is none is said with the list of them.)
+        const beyond = unmodelledInputs((inputs ?? []).map((i) => i.name)).filter((n) => !isSketch || !/^\w+$/.test(n));
         if (beyond.length) return { ok: false, results: [], setup: true, stage: "inputs", notSupported: true, message: unmodelledInputsText(beyond) };
         // The sources the run really used: an edit made while it runs does not make its result current.
         const sources = await fingerprint(dir);
-        const r = await runSignals(dir, { seconds: seconds ?? 5, inputs, ...(screen ? { screen } : {}), signal: extra.signal, onOutput: progressOf(extra) });
+        const r = await runSignals(dir, { seconds: seconds ?? 5, inputs, ...(screen ? { screen } : {}), ...(board ? { board } : {}), signal: extra.signal, onOutput: progressOf(extra) });
         if (!r.ok || !r.run) {
           // A build that failed, or a run that did not finish, is a fact about this code: it is recorded, so the page
           // says what happened and does not claim nothing has run. A limit of this machine, or inputs that do not fit
@@ -648,17 +653,22 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         let notCompared = "";
         if (own) {
           const asked = (a: Partial<RunAsk>) => JSON.stringify([a.seconds ?? 5, a.inputs ?? [], a.screen ?? null]);
-          const again = asked({ seconds, inputs, screen }) === asked(own.ask) ? r : await runSignals(dir, { ...own.ask, signal: extra.signal });
+          const again = asked({ seconds, inputs, screen }) === asked(own.ask) ? r : await runSignals(dir, { ...own.ask, ...(board ? { board } : {}), signal: extra.signal });
           if (again.ok && again.run) differences = compareRuns(own.run, again.run);
           else notCompared = `\n\nBEFORE AND AFTER: not compared. The run the code was given before (${own.evidence}) did not finish on the code as it is now: ${again.report.slice(0, 300)}`;
         }
-        const results = (checks ?? []).map((c): CheckResult => {
+        // A pin answers to every name it has (a node's label, a sketch's own ledPin): the checks are put in the run's.
+        const nameOf = <T extends string | undefined>(n: T): T => (n === undefined || r.board?.pins.some((p) => p.name === n) ? n : ((r.board?.pins.find((p) => p.also.includes(n))?.name ?? n) as T));
+        const results = (checks ?? []).map((given): CheckResult => {
+          const c = { ...given, ...(given.pin ? { pin: nameOf(given.pin) } : {}), ...(given.pwm ? { pwm: nameOf(given.pwm) } : {}), ...(given.after ? { after: nameOf(given.after) } : {}) };
           if (c.measure !== "as_before") return checkSignals(r.run!, [c])[0]!;
           const subject = c.pin ?? c.pwm ?? (c.screen === "strip" ? "LED strip" : c.screen ? "screen" : c.line !== undefined ? "printed lines" : undefined);
           const head = `${subject ?? "everything"} as_before`;
           if (!differences) return { check: c, pass: false, notJudged: true, text: `NOT JUDGED ${head}: ${own ? "the two runs could not be compared" : "no run of the code as it was is recorded here"}. This is a fault of the check, not of the code: fix the check (existing_code records how the code behaves before it is changed; once it is changed, only a copy of the old code can still be recorded).` };
           const about = differences.filter((d) => subject === undefined || d.signal === subject);
           const changed = about.filter((d) => !d.same);
+          const known = subject === undefined || c.line !== undefined || c.screen || (r.run!.names ?? []).includes(subject) || (c.pwm && /^pwm_led[0-3]$/.test(subject)) || about.length;
+          if (!known) return { check: c, pass: false, notJudged: true, text: `NOT JUDGED ${head}: the simulated board has no pin called "${subject}". This is a fault of the check, not of the code: fix the check. Its pins: ${(r.run!.names ?? []).join(", ")}` };
           if (subject !== undefined && !about.length) return { check: c, pass: true, text: `PASS ${head}: it did nothing in ${own!.evidence} and does nothing now` };
           return { check: c, pass: !changed.length, text: changed.length ? `FAIL ${head}: ${changed.map((d) => `${d.signal} was: ${d.before}; now: ${d.after}`).join(". ")}` : `PASS ${head}: ${subject ? about[0]!.after : about.map((d) => d.signal).join(", ") || "nothing"}, as in ${own!.evidence} (times within 2 %, at least 1 ms)` };
         });
@@ -1686,15 +1696,16 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
    * image is, for the comparison after a change. It has what is left of a minute; one that takes longer runs on, and
    * its size is kept only while the code is still the code it was made of.
    */
-  const buildAsItWas = async (dir: string, board: string, since: number, onOutput?: (chunk: string) => void): Promise<string> => {
+  const buildAsItWas = async (dir: string, board: string, since: number, onOutput?: (chunk: string) => void, system: "zephyr" | "arduino-cli" | "platformio" = "zephyr"): Promise<string> => {
     const sources = await fingerprint(dir);
-    const job = engine.buildInBackground(dir, { system: "zephyr", board }, { fingerprint: sources, onOutput });
+    const job = engine.buildInBackground(dir, { system, ...(system === "platformio" ? {} : { board }) }, { fingerprint: sources, onOutput });
     building.set(dir, { job, board, fingerprint: sources });
     const kept = job.then(async (r): Promise<string> => {
       const used = r.ok ? memoryOf(r.report) : {};
       const b = await readBaseline(dir);
       if (b && Object.keys(used).length && (await fingerprint(dir)) === sources) await writeBaseline(dir, { ...b, memory: { board, used } });
-      return r.ok ? `BUILD for ${board}: the code as it is builds. ${memoryText(undefined, board, used)}`.trim() : `BUILD for ${board}: the code as it is does NOT build with this Zephyr, before any change of yours. Tell the person so.${firstErrors(r.report)}`;
+      if (!r.ok && /^NOT SUPPORTED/.test(r.report)) return "";
+      return r.ok ? `BUILD for ${board}: the code as it is builds. ${memoryText(undefined, board, used)}`.trim() : `BUILD for ${board}: the code as it is does NOT build${system === "zephyr" ? " with this Zephyr" : ""}, before any change of yours. Tell the person so.${firstErrors(r.report)}`;
     }).catch(() => "");
     const late = new Promise<string>((res) => setTimeout(() => res(`BUILD for ${board}: still running. Wait for it before you edit anything: call existing_code again in a minute (it says when it is done).`), Math.max(1000, 48_000 - (Date.now() - since))).unref());
     return Promise.race([kept, late]);
@@ -1732,8 +1743,9 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           if (mine && !again) return text(`${opened}${about}\n\nThe code as it was is already recorded (${had!.evidence}, ${had!.ask.seconds} s${had!.ask.inputs?.length ? `, ${had!.ask.inputs.length} inputs` : ""}): every verify compares with it.${had!.memory ? ` ${memoryText(undefined, had!.memory.board, had!.memory.used)}.` : engine.busy(dir) ? " The build for the board of the code as it is is still running: call this again in a minute, and edit nothing until then." : ""} It is kept as it is. Pass again: true only if the person wants the code as it is now to be the new starting point.\n\nNEXT: call plan with the person's request, change the code, then verify.`);
           const next = `NEXT:\n1. Tell the person in a few plain sentences what the code does now, from its source and this run, and show the page.\n2. Call plan with the person's own request. Where they want the rest left alone, make that a requirement (method simulate) and check it with measure as_before.\n3. Change as little as the request needs, in the project's own style; keep its files, names and build as they are. Then call verify: it says what became different.`;
           const other = found.other;
+          const sketch = found.framework?.id === "zephyr" ? undefined : await sketchOf(dir);
           const started = Date.now();
-          if (found.framework?.id !== "zephyr") {
+          if (found.framework?.id !== "zephyr" && !sketch) {
             if (other) await noteFramework(dir, { framework: other });
             return text(`${opened}${about}\n\nNOT SUPPORTED BY DEPLOYABLE: a simulated run of ${other ? codeOf(other) : "this code"}.\nDeployable read the project and ran nothing, so there is no before and after of its behaviour.\nCARRY ON: ${other ? `${buildClause(other, "build")} before you change anything, so that you know it built; ` : ""}say what the code does from its source, change as little as the request needs, build again, and let the person's board decide.\n\nNEXT: call plan with the person's request.`);
           }
@@ -1741,22 +1753,23 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
             const missing = await ensureZephyr(undefined, progressOf(extra as Extra), extra.signal);
             if (missing) { const limit = zephyrInstallLimit(missing); return limit ? text(`${opened}${about}\n\n${notSupportedText(limit)}`) : text(`${opened}${about}\n\n${missing}`, true); }
           } else return text(`${opened}${about}\n\n${notSupportedText(hostLimits(process.platform, process.arch)[0]!)}\n\nNo run of the code as it is could be made, so there is no before and after on this computer.\n\n${next}`);
-          await writeTarget(dir, { ...(await readTarget(dir)), framework: "zephyr" }, opts.workspaceDir);
+          await writeTarget(dir, { ...(await readTarget(dir)), framework: sketch ? "arduino" : "zephyr", ...(sketch?.board && !(await readTarget(dir)).board ? { board: sketch.board } : {}) }, opts.workspaceDir);
           await removeCanvasFile(dir, "baseline.json");
           await removeCanvasFile(dir, "compare.json");
           const [sim, analysed] = await Promise.all([
-            signalsRun(dir, { seconds, inputs, ...(screen ? { screen } : {}) }, extra as Extra & { signal?: AbortSignal }),
+            signalsRun(dir, { seconds, inputs, ...(screen ? { screen } : {}), ...(sketch ? { board: (await readTarget(dir)).board } : {}) }, extra as Extra & { signal?: AbortSignal }),
             engine.analyze(dir, {}, { signal: extra.signal }).catch(() => undefined),
           ]);
           const faults = analysed && !analysed.ok && analysed.evidence ? analysed.report.split("\n").filter((l) => /: (?:error|warning|style|performance|portability): /.test(l)).slice(0, 10) : [];
           const review = faults.length ? `\n\nSTATIC ANALYSIS of the code as it is (what a reader would look at first; none of it was asked for, so change it only if the person wants that):\n${faults.join("\n")}` : "";
-          if (!sim.ok || !sim.run) return text(`${opened}${about}\n\nTHE CODE AS IT IS did not run on the pretend pins, so there is no before and after yet:\n${sim.message.length > 3500 ? `…\n${endOf(sim.message, 3500)}` : sim.message}\n\nThat says nothing against the code: it was written for the person's board, and may reach parts by names the pretend board does not have. A small #if DT_HAS_ALIAS(name) guard, or reaching a pin by its alias (led0, sw0), often makes it run on both. Such an edit changes the person's code: say so, make it on its own, and call existing_code again.${review}\n\n${next}`, false);
+          if (!sim.ok || !sim.run) return text(`${opened}${about}\n\nTHE CODE AS IT IS did not run on the pretend pins, so there is no before and after yet:\n${sim.message.length > 3500 ? `…\n${endOf(sim.message, 3500)}` : sim.message}\n\nThat says nothing against the code: it was written for the person's board, and may ${sketch ? "use a part or a library this run does not have. Say which (the first error names it), and call existing_code again once it is there." : "reach parts by names the pretend board does not have. A small #if DT_HAS_ALIAS(name) guard, or reaching a pin by its alias (led0, sw0), often makes it run on both. Such an edit changes the person's code: say so, make it on its own, and call existing_code again."}${review}\n\n${next}`, false);
           await writeBaseline(dir, { evidence: sim.evidence!, run: sim.run, ...(sim.board ? { board: sim.board } : {}), checks: [], ask: { seconds: seconds ?? 5, ...(inputs ? { inputs } : {}), ...(screen ? { screen } : {}) }, at: new Date().toISOString() });
           // The board: the one the plan has, else the only one the project's own files name, where Zephyr has it.
           const named = (await readTarget(dir)).board ?? (found.boards.length === 1 ? found.boards[0]!.name : undefined);
-          const settledBoard = named ? settleBoard(named, undefined, nearBoards).board : undefined;
+          const settledBoard = named && !sketch ? settleBoard(named, undefined, nearBoards).board : undefined;
           const tree = findZephyr();
-          const forBoard = settledBoard && tree && zephyrBoard(tree, settledBoard) ? await buildAsItWas(dir, safeArg("board", settledBoard)!, started, progressOf(extra as Extra)) : "";
+          const forBoard = settledBoard && tree && zephyrBoard(tree, settledBoard) ? await buildAsItWas(dir, safeArg("board", settledBoard)!, started, progressOf(extra as Extra))
+            : sketch && named && (existsSync(path.join(dir, "platformio.ini")) ? which("pio") : which("arduino-cli")) ? await buildAsItWas(dir, named, started, progressOf(extra as Extra), existsSync(path.join(dir, "platformio.ini")) ? "platformio" : "arduino-cli") : "";
           const page = await resultPage(name, open);
           return text(`${opened}${about}${forBoard ? `\n${forBoard}` : ""}\n\nTHE CODE AS IT IS (${sim.evidence}, kept as the starting point):\n${sim.message}${review}\n\n${next}${page ? `\n\n${page}` : ""}`, false, sim.pictures);
         });
@@ -1801,6 +1814,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const words = [request, ...(answers ?? []).map((a) => a.answer)];
         const inFolder = frameworkOf(words) || wantsZephyr(words) ? undefined : await frameworkOfFolder(dir).catch(() => undefined);
         const other = frameworkOf(words) ?? (inFolder?.framework?.weak ? undefined : inFolder?.framework) ?? (inFolder?.starter ? { ...frameworkNamed("baremetal")!, words: `Deployable's bare-metal starter ${inFolder.starter}`, fromFiles: true } : undefined);
+        const runs = runsHere(other);
         // A Zephyr board is settled into the one name a build takes: a person says "ESP32 DevKitC", and Zephyr wants
         // esp32_devkitc/esp32/procpu. A board of another framework is named as its own tools name it.
         const settled = board && !other ? settleBoard(board, undefined, nearBoards) : undefined;
@@ -1839,7 +1853,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // list is not sent back for it.
         const movedWhy = new Map<number, string>();
         const sorted = requirements.map((r, i) => {
-          if (other || r.method !== "simulate") return r.method === "unsupported" ? { ...r, by: "agent" as const } : r;
+          if (!runs || r.method !== "simulate") return r.method === "unsupported" ? { ...r, by: "agent" as const } : r;
           const reach = requirementReach(`${r.title} ${r.statement}`, values ?? []);
           if (reach.verdict !== "unsupported") return r;
           movedWhy.set(i, reach.why!);
@@ -1852,23 +1866,23 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const apartLine = apartList.length ? `\nNot checked by Deployable: ${apartList.map((r) => `${r.id} (${r.why ?? "no reason given"})`).join(", ")}. Write the code for ${apartList.length === 1 ? "it" : "them"} all the same; where it reaches a part by a devicetree name, keep it inside #if DT_HAS_ALIAS(name) … #endif (#if DT_HAS_CHOSEN(name) for a chosen node) so the rest still builds for the pretend board. Give verify no check for ${apartList.length === 1 ? "it" : "them"}.` : "";
         // The page exists from the first step, so the person can follow the work in it.
         // What a first run would wait for is fetched from now on, while the list is agreed and the code written.
-        const setup = other ? [] : prepareZephyr(target.board);
+        const setup = !runs ? [] : prepareZephyr(other ? undefined : target.board);
         const settingUp = setup.length ? `\n\nSETTING UP, once: ${setup.length > 1 ? `${setup.slice(0, -1).join(", ")} and ${setup.at(-1)}` : setup[0]} ${setup.length > 1 ? "are" : "is"} not on this computer yet and ${setup.length > 1 ? "are" : "is"} being downloaded now, in the background, into ${path.dirname(zephyrRoot())}. Tell the person so in a few words and go on: verify waits for it.` : "";
         const compilerLine = target.board && !other && !setup.length && findZephyr() ? toolchainProblem(target.board) : undefined;
         if (compilerLine) about += `\n\nCOMPILER: ${compilerLine}`;
-        const shown = c.ok ? `\n\nNEXT:\n1. Show the workbench page to the person now (below): it lists these requirements with the words each comes from.\n2. Ask them whether this is what they want, and wait for their answer. If they change anything, call plan again.\n3. ${other ? `Once they agree, write the code ${written(other)} and carry on as the NOT SUPPORTED block above says (verify does not run ${codeOf(other)}).` : "Once they agree, write the code and call verify."}\n\n${await resultPage(resolve(undefined), undefined)}${other ? "" : `\n\nFor the code (Zephyr): CMakeLists.txt, prj.conf, src/main.c in this folder. Pins by the board's names only: DT_ALIAS(led0) to led3, DT_ALIAS(sw0), sw1; analogue inputs ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0) and 1 (ain0, ain1, 0 to 3300 mV); PWM outputs PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0)) to pwm_led3. A sensor: Zephyr's sensor API on DEVICE_DT_GET(DT_ALIAS(ambient_temp0)) (also ${PRETEND_SENSOR_NAMES.replace("ambient_temp0, ", "")}), polled with sensor_sample_fetch and sensor_channel_get; the run gives its readings as inputs (name, value, atMs, rampMs). Typed commands: read the console, DEVICE_DT_GET(DT_CHOSEN(zephyr_console)), by uart_poll_in or the interrupt-driven calls, taking CR or LF as the end of a line; the run types lines as inputs (name "console", text, atMs). Print with printk. Keep time with absolute deadlines (K_TIMEOUT_ABS_MS) or a periodic timer. Then call verify with one or more checks for every requirement.${about}`}` : "";
+        const shown = c.ok ? `\n\nNEXT:\n1. Show the workbench page to the person now (below): it lists these requirements with the words each comes from.\n2. Ask them whether this is what they want, and wait for their answer. If they change anything, call plan again.\n3. ${!runs && other ? `Once they agree, write the code ${written(other)} and carry on as the NOT SUPPORTED block above says (verify does not run ${codeOf(other)}).` : "Once they agree, write the code and call verify."}\n\n${await resultPage(resolve(undefined), undefined)}${other && runs ? SKETCH_HINT : other ? "" : `\n\nFor the code (Zephyr): CMakeLists.txt, prj.conf, src/main.c in this folder. Pins by the board's names only: DT_ALIAS(led0) to led3, DT_ALIAS(sw0), sw1; analogue inputs ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0) and 1 (ain0, ain1, 0 to 3300 mV); PWM outputs PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0)) to pwm_led3. A sensor: Zephyr's sensor API on DEVICE_DT_GET(DT_ALIAS(ambient_temp0)) (also ${PRETEND_SENSOR_NAMES.replace("ambient_temp0, ", "")}), polled with sensor_sample_fetch and sensor_channel_get; the run gives its readings as inputs (name, value, atMs, rampMs). Typed commands: read the console, DEVICE_DT_GET(DT_CHOSEN(zephyr_console)), by uart_poll_in or the interrupt-driven calls, taking CR or LF as the end of a line; the run types lines as inputs (name "console", text, atMs). Print with printk. Keep time with absolute deadlines (K_TIMEOUT_ABS_MS) or a periodic timer. Then call verify with one or more checks for every requirement.${about}`}` : "";
         const boardLine = other
-          ? `\nFramework: ${other.name}.${target.board ? ` Board: ${board ? plainLine(board, 60) : target.board}${target.part ? ` (${target.part})` : ""}.` : " No board named."}`
+          ? `\nFramework: ${other.name}.${target.board ? ` Board: ${board ? plainLine(board, 60) : target.board}${target.part ? ` (${target.part})` : ""}.` : " No board named."}${runs ? " verify runs the sketch on pretend pins, with this board's pin numbers, and builds it for the board where its Arduino tools are installed." : ""}`
           : lacksBoard ? `\nBoard: ${boardName} is not the name of one board Zephyr has (above): verify runs the code with pretend pins only and builds no image for it.`
           : target.board ? `\nBoard: ${target.board}${target.part ? ` (${target.part})` : ""}${settled?.note ? ` (${settled.note})` : ""}${emulated ? ", an emulated board (a program on this computer): verify also builds for it, and there is no board to copy firmware to." : "; verify also builds for it."}` : "\nNo board named: verify runs the code with pretend pins only.";
         // What Deployable does not do for this request is said once, first, with what it still does.
         // The board, where Zephyr has none of that name, and what this computer cannot do: each said once, in the same form.
-        const blocks: string[] = other ? [carryOnLines(other)] : [];
+        const blocks: string[] = other && !runs ? [carryOnLines(other)] : [];
         if (lacksBoard) blocks.push(notSupportedText(settled!.problem ? boardToName(plainLine(board!, 60), settled!.problem) : unknownBoard(plainLine(board!, 60), boards!.version, settled!.near, part ? boardsWithChip(part) : [])));
-        if (!other) for (const l of hostLimits(process.platform, process.arch)) if (l.what !== "the register trace" || part) blocks.push(notSupportedText(l));
+        if (runs) for (const l of hostLimits(process.platform, process.arch)) if (l.what !== "the register trace" || part) blocks.push(notSupportedText(l));
         // On Linux, the programs a simulated run is built with: one that is missing is said now, before code is
         // written, not found out from a failed build. (Zephyr's own folder is put on the PATH first: its tools count.)
-        if (!other && process.platform === "linux") {
+        if (runs && process.platform === "linux") {
           const own = !findZephyr() || path.resolve(process.env.ZEPHYR_BASE!) === path.join(zephyrRoot(), "ws", "zephyr");
           const has = (t: string) => Boolean(which(t));
           const missing = runToolsMissing(own, has);
@@ -1905,11 +1919,12 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const name = resolve(project);
         const dir = await dirOf(name);
         const target = await readTarget(dir);
+        const sketch = (await insideProject(dir, "prj.conf")) ? undefined : await sketchOf(dir);
         // Settled as the plan settles it, so that a name given here and the plan's own mean the same board.
         const wanted = boardArg ?? target.board;
-        const settled = wanted ? settleBoard(wanted, undefined, nearBoards) : undefined;
+        const settled = wanted && !sketch ? settleBoard(wanted, undefined, nearBoards) : undefined;
         const askedBoard = settled?.board ? safeArg("board", settled.board) : undefined;
-        const planBoard = target.board ? settleBoard(target.board).board ?? target.board : undefined;
+        const planBoard = target.board && !sketch ? settleBoard(target.board).board ?? target.board : undefined;
         if (!(await insideProject(dir, "CMakeLists.txt")) || !(await insideProject(dir, "prj.conf"))) {
           // Not a Zephyr project. What the folder holds, or the framework the plan found in the person's words, says
           // whether that is a slip (no code yet) or a project verify does not run: then the way on is said, not "write Zephyr files".
@@ -1920,8 +1935,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           const other = found?.framework ?? (target.framework && target.framework !== "zephyr" ? frameworkNamed(target.framework) : undefined);
           // Logic for an FPGA is not a program to build, flash and read a serial port from: its own way on is said.
           if (other?.id === "hdl") return text(`${carryOnLines({ ...other, ...(found?.framework ? {} : { words: "" }) })}\nNothing was run or recorded.${recorded}`);
-          if (other) return text(`NOT SUPPORTED BY DEPLOYABLE: a simulated run of ${codeOf(other)} (${found?.framework ? `this folder holds ${other.words}` : "the plan found it in the person's words"}).\nDeployable simulates Zephyr applications only. Nothing was run or recorded.\nCARRY ON: ${buildClause(other, "build")}; program the board with flash when it is plugged into this computer and the person allows it; read what the board prints with serial_capture and attach it with requirement_link; judge a logic-analyser capture with recording; record what the person sees at the board with requirement_witness. Record no simulated result, and tell the person nothing is decided until the code has run on their board.${recorded}`);
-          return text(`There is no code to run yet in ${dir}. Write CMakeLists.txt, prj.conf and src/main.c there, then call verify.`, true);
+          if (other && !sketch) return text(`NOT SUPPORTED BY DEPLOYABLE: a simulated run of ${codeOf(other)} (${found?.framework ? `this folder holds ${other.words}` : "the plan found it in the person's words"}).\nDeployable simulates Zephyr applications and Arduino sketches only. Nothing was run or recorded.\nCARRY ON: ${buildClause(other, "build")}; program the board with flash when it is plugged into this computer and the person allows it; read what the board prints with serial_capture and attach it with requirement_link; judge a logic-analyser capture with recording; record what the person sees at the board with requirement_witness. Record no simulated result, and tell the person nothing is decided until the code has run on their board.${recorded}`);
+          if (!sketch) return text(target.framework === "arduino" ? `There is no sketch to run yet in ${dir}. Write ${path.basename(dir)}.ino there, with setup() and loop(), then call verify.` : `There is no code to run yet in ${dir}. Write CMakeLists.txt, prj.conf and src/main.c there, then call verify.`, true);
         }
         const progress = progressOf(extra as Extra);
         // The simulated run needs Zephyr itself and nothing of the board's: the board's own modules are fetched by
@@ -1944,8 +1959,9 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const treeVersion = tree ? zephyrVersion(tree) : undefined;
         const oldTree = tree && (treeVersion || !existsSync(path.join(tree, "Kconfig.zephyr"))) ? zephyrTreeLimit(treeVersion, tree) : undefined;
         if (oldTree) return text(notSupportedText(oldTree));
-        const lacking = wanted && !askedBoard ? plainLine(wanted, 60) : askedBoard && tree && !zephyrBoard(tree, askedBoard) ? askedBoard : !boardArg ? target.unsupportedBoard : undefined;
-        const board = lacking ? undefined : askedBoard;
+        const lacking = sketch ? undefined : wanted && !askedBoard ? plainLine(wanted, 60) : askedBoard && tree && !zephyrBoard(tree, askedBoard) ? askedBoard : !boardArg ? target.unsupportedBoard : undefined;
+        const sketchBoard = sketch ? wanted ?? sketch.board : undefined;
+        const board = lacking ? undefined : sketchBoard ? sketchBoard.trim().replace(/\s+/g, "_") : askedBoard;
         const noBoardBuild = lacking ? `\n\nBUILD for ${lacking}: none.\n${wanted && settled?.problem ? notSupportedText(boardToName(lacking, settled.problem)) : tree ? notSupportedText(unknownBoard(lacking, zephyrVersion(tree), settled?.near.length ? settled.near : nearBoards(lacking, zephyrBoardNames(tree)), target.part ? boardsWithChip(target.part) : [])) : `${NOT_SUPPORTED}: building for "${lacking}" (Zephyr has no board of that name).`}` : "";
         const sources = await fingerprint(dir);
         // The simulated run and the build for the board use separate build folders, so they run side by side.
@@ -1969,11 +1985,11 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           if (!entry) {
             // Tracked by the engine: build, flash and simulate of this folder wait for it. Its evidence carries the
             // sources it started from. A failure that comes after this reply is still noted for the board's lessons.
-            const job = engine.buildInBackground(dir, { system: "zephyr", board }, { fingerprint: sources, onOutput: progress });
+            const job = engine.buildInBackground(dir, sketch ? { ...(existsSync(path.join(dir, "platformio.ini")) ? { system: "platformio" as const } : { system: "arduino-cli" as const, board }) } : { system: "zephyr", board }, { fingerprint: sources, onOutput: progress });
             const made: { job: Promise<ActionResult>; board: string; fingerprint: string; result?: ActionResult } = { job, board, fingerprint: sources };
             void job.then((r) => {
               made.result = r;
-              if (r.ok) return;
+              if (r.ok || sketch) return;
               void noteBuildFailure(dir, lessonScope(board), unmarked(r.report), opts.workspaceDir).catch(() => undefined);
               void scoreShownLessons(opts.workspaceDir, dir, lessonScope(board), { ok: false, signature: buildSignature(unmarked(r.report)) }).catch(() => undefined);
             });
@@ -1984,7 +2000,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           return r === "late" ? { late: "still running (the first build for a board is slow). Call verify again with the same arguments for its result; it will be quick." } : { built: r };
         };
         const [sim, boardResult, analysed] = await Promise.all([
-          signalsRun(dir, { seconds, inputs, checks, ...(screen ? { screen } : {}) }, extra as Extra & { signal?: AbortSignal }),
+          signalsRun(dir, { seconds, inputs, checks, ...(screen ? { screen } : {}), ...(board ? { board } : {}) }, extra as Extra & { signal?: AbortSignal }),
           boardPart(),
           // Static analysis of the sources, for faults no run happens to hit. Where the analyser is not installed there is nothing to say.
           engine.analyze(dir, {}, { signal: extra.signal }).catch(() => undefined),
@@ -2017,7 +2033,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           : `\n\nONLY THE PERSON CAN CHECK, at the board: ${byHand}. Once they have the firmware on their board, ask them what they see and record it with requirement_witness, as they said it.`;
         // A build for the board that failed and then succeeded is a lesson for the next project on that board.
         let learned = "";
-        if (board && built) {
+        if (board && built && !sketch) {
           const scope = lessonScope(board);
           // A lesson that was shown and the same failure came anyway loses its score, so a wrong one is retired.
           await scoreShownLessons(opts.workspaceDir, dir, scope, { ok: built.ok, ...(built.ok ? {} : { signature: buildSignature(unmarked(built.report)) }) }).catch(() => undefined);
@@ -2057,7 +2073,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         }
         // The page is written whenever something was recorded, a failed build included, so it never lags behind the reply.
         const page = sim.ok ? await resultPage(name, open) : sim.evidence || built ? await resultPage(name, false) : "";
-        const kind = built && !built.ok ? buildFailureKind(unmarked(built.report)) : undefined;
+        const kind = built && !built.ok ? sketch ? (/^NOT SUPPORTED|^There is|no tool|Could not start/m.test(built.report) ? "toolchain" : "code") : buildFailureKind(unmarked(built.report)) : undefined;
         const advice: Record<string, string> = {
           toolchain: "This is not a fault in the program: nothing in the code needs changing for it. Tell the person what it takes, and carry on with the simulated run.",
           devicetree: `The program built for the simulated board, so the cause is something this board's description lacks (named above where the log shows it). A part the board lacks is declared for it in ${overlayFile(board ?? "")}${board && isEmulatedBoard(board) ? "" : ", on a pin the person has agreed to"}; the simulated run is not changed by that file.`,
@@ -2068,7 +2084,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const boardWhy = built && !built.ok && kind !== "toolchain" ? whyNotBuilt(unmarked(built.report), board, path.join(dir, "build")) : "";
         const boardLog = built && boardWhy ? built.report.replace(`\n\nWHAT WENT WRONG, in plain words:\n${boardWhy}`, "") : built?.report ?? "";
         const forBoard = built && !built.ok && kind === "toolchain" && board
-          ? `\n\nBUILD for ${board}: not made.\n${notSupportedText(noCompiler(board, compilerReason(boardLog)))}\n${boardLog.length > 3000 ? `…\n${endOf(boardLog, 3000)}` : boardLog}`
+          ? `\n\nBUILD for ${board}: not made.\n${sketch ? built.report : notSupportedText(noCompiler(board, compilerReason(boardLog)))}${sketch ? "" : `\n${boardLog.length > 3000 ? `…\n${endOf(boardLog, 3000)}` : boardLog}`}`
           : built ? `\n\nBUILD for ${board}: ${built.ok ? "succeeded" : kind === "toolchain" ? "not possible on this machine yet" : "FAILED"}\n${built.ok ? (/Artifacts:[\s\S]*/.exec(built.report)?.[0] ?? "").split("\n").filter((l) => !/Recorded as evidence/.test(l)).join("\n").trim() + (sizes ? `\n${sizes}` : "") : `${kind === "toolchain" ? "" : `${boardWhy ? `WHAT WENT WRONG, in plain words:\n${boardWhy}\n` : ""}${firstErrors(built.report).trim()}\n`}${boardLog.length > 3000 && kind !== "toolchain" ? `…\n${endOf(boardLog, 3000)}` : boardLog}\n${advice[kind ?? ""] ?? ""}`}` : "";
         // The person cannot open a path inside this machine: once every check passes, the file itself goes to them.
         // An emulated board is a program on this computer: there is no board to carry a file to.
