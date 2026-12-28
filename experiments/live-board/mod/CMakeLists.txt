@@ -1,2 +1,0 @@
-zephyr_library_named(deployable_live)
-zephyr_library_sources(live.c)

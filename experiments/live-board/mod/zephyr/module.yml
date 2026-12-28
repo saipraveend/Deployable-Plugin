@@ -1,5 +1,0 @@
-name: deployable_live
-build:
-  cmake: .
-  settings:
-    dts_root: .
