@@ -193,7 +193,7 @@ export function driverScript(product: number): string | undefined {
   return ["@echo off", "rem Installs Arduino's own signed driver for this board's loading mode, from Arduino's files on GitHub. Written by Deployable.", "title Driver for your board",
     "net session >nul 2>&1", "if errorlevel 1 (", `  powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"`, "  exit /b", ")",
     `set "D=%TEMP%\\deployable-driver-%RANDOM%%RANDOM%"`, `mkdir "%D%" || goto failed`, "echo Fetching Arduino's driver...", ...get("inf"), ...get("cat"),
-    "echo Installing it. If Windows asks about Arduino SA, choose Install.", `pnputil.exe /add-driver "%D%\\${d.file}.inf" /install`, "if %errorlevel% equ 0 goto done", "if %errorlevel% equ 259 goto done", "if %errorlevel% equ 3010 goto done", "goto failed",
+    "echo Installing it. If Windows asks about Arduino, choose Install.", `pnputil.exe /add-driver "%D%\\${d.file}.inf" /install`, "if %errorlevel% equ 0 goto done", "if %errorlevel% equ 259 goto done", "if %errorlevel% equ 3010 goto done", "goto failed",
     ":done", "echo.", "echo Done. Go back to the page: it carries on by itself.", "goto end", ":offline", "echo The driver could not be downloaded. Check the internet connection, then run this again.", "set F=1", "goto end", ":changed", "echo The downloaded file is not the one expected. Nothing was installed.", "set F=1", "goto end", ":failed", "echo Windows did not install it. The message above says why.", "set F=1",
     ":end", `if not "%1"=="/quiet" pause`, "if defined F exit /b 1", "exit /b 0", ""].join("\r\n");
 }
@@ -201,7 +201,7 @@ export function driverScript(product: number): string | undefined {
 /** Where Windows gets the driver a board's loading mode needs, for a person to do by hand. */
 function windowsDriver(t: DfuTarget): string[] {
   const d = t.vendor === 0x2341 ? WINDOWS_DRIVERS[t.product] : undefined;
-  if (d) return ["Press Get the driver and open the file it saves (board-driver.cmd). Windows asks whether you allow it: say yes. If it asks about Arduino SA, choose Install.", "Leave this page open and the board plugged in. Loading goes on by itself."];
+  if (d) return ["Press Get the driver and open the file it saves (board-driver.cmd). Windows asks whether you allow it: say yes. If it asks about Arduino, choose Install.", "Leave this page open and the board plugged in. Loading goes on by itself."];
   if (t.vendor === 0x2341) return ["In the Arduino IDE, install your board's package in Boards Manager, and say yes to its driver.", "Leave this page open and the board plugged in. Loading goes on by itself."];
   if (t.vendor === 0x0483) return ["Install STM32CubeProgrammer from st.com: ST's driver comes with it.", "Leave this page open and the board plugged in. Loading goes on by itself."];
   return ["Open Zadig (zadig.akeo.ie), choose the board in its list, choose WinUSB, and press Install Driver.", "Leave this page open and the board plugged in. Loading goes on by itself."];

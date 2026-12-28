@@ -1,5 +1,5 @@
 # Runs, on Windows, the driver scripts the loading page hands out, and checks that Windows took each driver.
-# On a person's computer Windows asks whether to trust Arduino SA; a build machine has nobody to ask, so its signature
+# On a person's computer Windows asks whether to trust Arduino; a build machine has nobody to ask, so its signature
 # is checked and trusted here first, on that machine only.
 $ErrorActionPreference = 'Stop'
 $out = Join-Path $env:RUNNER_TEMP 'drivers'
@@ -13,7 +13,7 @@ foreach ($cmd in Get-ChildItem "$out/*.cmd") {
   Invoke-WebRequest "$base/$name.cat" -OutFile "$out/$name.cat" -MaximumRetryCount 6 -RetryIntervalSec 3
   $sig = Get-AuthenticodeSignature "$out/$name.cat"
   Write-Host "$name.cat: $($sig.Status), signed by $($sig.SignerCertificate.Subject)"
-  if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Arduino SA') { $failed++; continue }
+  if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Arduino (SA|AG)') { $failed++; continue }
   $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('TrustedPublisher', 'LocalMachine')
   $store.Open('ReadWrite'); $store.Add($sig.SignerCertificate); $store.Close()
   cmd /c "`"$($cmd.FullName)`" /quiet"
