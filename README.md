@@ -6,7 +6,7 @@
 
 <sub>A real run, replayed: an Arduino sketch with Adafruit's own display library, on simulated pins. Request: "A room temperature lamp for my Arduino Uno. Show the temperature on a small OLED and as a colour on a ring of 12 LEDs, blue when cold and red when hot. A button switches between Celsius and Fahrenheit."</sub>
 
-Beta 0.7.0 · Linux, or Windows with WSL · free and open source, [Apache-2.0](LICENSE)
+Beta 0.7.1 · Linux, or Windows with WSL · free and open source, [Apache-2.0](LICENSE)
 
 ## Start
 

@@ -9,7 +9,8 @@
       ],
       "env": {
         "NODE_USE_ENV_PROXY": "1"
-      }
+      },
+      "timeout": 3600000
     }
   }
 }

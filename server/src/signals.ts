@@ -24,7 +24,7 @@ import { undriven, whyNotBuilt } from "./linked.js";
 import { run, tail, toolEnv } from "./exec.js";
 import { NOT_SUPPORTED, PRETEND_SENSORS, hostLimits, notSupportedText, simBuildLimit, simBuildLimitText, zephyrInstallLimit } from "./support.js";
 import { LinkRefused, canvasPath, canvasPathForRead, readRegular, readRegularBytes, writeWhole } from "./safefs.js";
-import { SCREEN_BINDING, SCREEN_DEFAULT, SCREEN_HOST, SCREEN_LIMIT_BYTES, SCREEN_SOURCE, STRIP_BINDING, STRIP_DEFAULT, STRIP_SOURCE, parseScreen, partsDrawnOn, SCREEN_TIMES, screenLines, screenOverlay, screenRun, type Drawn, type ScreenRun, type ScreenSpec } from "./screen.js";
+import { SCREEN_BINDING, SCREEN_DEFAULT, SCREEN_HOST, SCREEN_LIMIT_BYTES, SCREEN_LVGL, SCREEN_SOURCE, STRIP_BINDING, STRIP_DEFAULT, STRIP_SOURCE, lvglInColour, parseScreen, partsDrawnOn, shieldInTheWay, shieldsNamed, SCREEN_TIMES, screenLines, screenOverlay, screenRun, type Drawn, type ScreenRun, type ScreenSpec } from "./screen.js";
 import { makeSketch, sketchOf, toChannels, toSketchNames, type MadeSketch } from "./sketch.js";
 
 export const SIM_BOARD = "native_sim/native/64";
@@ -1973,7 +1973,7 @@ async function runIn(dir: string, probeDir: string, command: string, p: RunAsk):
     const said = stopped ? undefined : simBuildLimit(b.output);
     const limit = said?.kind === "console" && undriven(process.env.ZEPHYR_BASE, b.output, path.join(src, SIM_BUILD)).length ? undefined : said;
     if (limit) return { ok: false, command, stage: "build", ...(board ? { board } : {}), setup: true, notSupported: true, report: `${notes.length ? `${notes.join("\n")}\n\n` : ""}${simBuildLimitText(limit)}\n\nThe build's own lines (${DATA_NOTE}):\n${shownData(firstBuildErrors(b.output))}` };
-    const why = stopped ? "" : whyNotBuilt(b.output, undefined, path.join(src, SIM_BUILD));
+    const why = stopped ? "" : (DTS_FAILED.test(b.output) && shieldInTheWay(b.output)) || whyNotBuilt(b.output, undefined, path.join(src, SIM_BUILD));
     return {
       ok: false, command, stage: "build", ...(board ? { board } : {}), ...(stopped ? { setup: true } : {}),
       report: `${notes.length ? `${notes.join("\n")}\n\n` : ""}${
@@ -2082,7 +2082,7 @@ async function runIn(dir: string, probeDir: string, command: string, p: RunAsk):
   }
   const screens = drawn.map(screenRun).filter((s): s is ScreenRun => Boolean(s));
   const sim: SignalRun = { ...readRun(events, printed), names: board.pins.map((x) => x.name), ...(screens.length ? { screens } : {}) };
-  if (screens.some((s) => s.name === "display") && drawnOn.screen === SCREEN_DEFAULT) notes.push(`The pretend screen's size is ${SCREEN_DEFAULT.from}. Where the person's screen is another, give verify its size (screen: { width, height, colour }).`);
+  if (screens.some((s) => s.name === "display") && (drawnOn.screen === SCREEN_DEFAULT || drawnOn.screen === SCREEN_LVGL)) notes.push(`The pretend screen's size is ${drawnOn.screen.from}. Where the person's screen is another, give verify its size (screen: { width, height, colour }).`);
   if (screens.some((s) => s.name === "strip") && !drawnOn.stripFrom) notes.push(`The pretend LED strip has ${STRIP_DEFAULT} LEDs, Deployable's own choice, as the project's files give no chain-length. Where the person's has more or fewer, give verify the number (screen: { leds }).`);
   const words = `${notes.length ? `${notes.join("\n")}\n\n` : ""}${runText(sim)}`;
   // The simulator says "Stopped at" when the run reaches its end. A program that crashed, hit a fatal error or
@@ -2100,8 +2100,8 @@ async function runIn(dir: string, probeDir: string, command: string, p: RunAsk):
 
 /**
  * The screen and strip a run pretends to have: the size the call gives, else the one the project's own devicetree
- * files describe (its overlays for the person's board, then the board's own description as last built), else a small
- * OLED. A program written for the person's part is then drawn at that part's size, in its pixel format.
+ * files describe (its overlays for the person's board, then the board's own description as last built), else that of the
+ * display shield it names, as Zephyr describes it, else a small OLED (a colour screen for LVGL in colour). A program written for the person's part is then drawn at that part's size, in its pixel format.
  */
 async function screenAsked(dir: string, asked: RunAsk["screen"]): Promise<{ screen: ScreenSpec; screenLabels: string[]; leds: number; stripFrom?: string; stripLabels: string[] }> {
   const boards = path.join(dir, "boards");
@@ -2112,8 +2112,15 @@ async function screenAsked(dir: string, asked: RunAsk["screen"]): Promise<{ scre
     const text = f ? await readRegular(f, 4 * 1024 * 1024) : undefined;
     if (text) files.push({ name: rel.length > 2 ? "the board's own description" : rel.join("/"), text });
   }
+  const own = async (name: string) => { const f = await canvasFreeFile(dir, [name]); return (f ? await readRegular(f, 1024 * 1024) : undefined) ?? ""; };
+  if (!partsDrawnOn(files).screen && process.env.ZEPHYR_BASE) {
+    for (const shield of shieldsNamed(await own("CMakeLists.txt"))) {
+      const text = await readRegular(path.join(process.env.ZEPHYR_BASE, "boards", "shields", shield, `${shield}.overlay`), 1024 * 1024);
+      if (text) files.push({ name: `Zephyr's description of the shield ${shield}`, text });
+    }
+  }
   const said = partsDrawnOn(files);
-  const base = said.screen ?? SCREEN_DEFAULT;
+  const base = said.screen ?? (lvglInColour(await own("prj.conf")) ? SCREEN_LVGL : SCREEN_DEFAULT);
   const screen: ScreenSpec = asked?.width || asked?.height || asked?.colour !== undefined
     ? { ...base, width: asked.width ?? base.width, height: asked.height ?? base.height, mono: asked.colour === undefined ? base.mono : !asked.colour, from: "the size given in the call" }
     : base;

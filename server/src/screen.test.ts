@@ -1,6 +1,6 @@
 import { inflateRawSync, inflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { contactSheet, parseScreen, partsDrawnOn, screenLines, screenOverlay, screenRun, type Drawn } from "./screen.js";
+import { contactSheet, parseScreen, partsDrawnOn, shieldInTheWay, shieldsNamed, lvglInColour, SCREEN_LVGL, screenLines, screenOverlay, screenRun, type Drawn } from "./screen.js";
 import { benchData } from "./page.js";
 import { checkSignals, type SignalRun } from "./signals.js";
 
@@ -58,6 +58,19 @@ describe("the size of the screen a run pretends to have", () => {
     const text = screenOverlay(on.screen!, on.screenLabels, on.strip!.length, on.stripLabels);
     expect(text).toMatch(/oled:/);
     expect(text).toContain("chain-length = <12>");
+  });
+  it("is that of the display shield its CMakeLists.txt names, on whatever condition", () => {
+    expect(shieldsNamed('# set(SHIELD old_one)\nif(NOT BOARD MATCHES "native_sim")\n  set(SHIELD arduino_giga_display_shield)\nendif()\nfind_package(Zephyr)')).toEqual(["arduino_giga_display_shield"]);
+    expect(shieldsNamed('list(APPEND SHIELD "tft_a" relay_b)\nset(SHIELD ../../etc)')).toEqual(["tft_a", "relay_b", "etc"]);
+    expect(shieldsNamed("find_package(Zephyr)")).toEqual([]);
+    const said = shieldInTheWay("-- Board: native_sim\n-- Shield(s): arduino_giga_display_shield\ndevicetree error: undefined node label");
+    expect(said).toContain("set(SHIELD arduino_giga_display_shield)");
+    expect(shieldInTheWay("devicetree error: undefined node label")).toBeUndefined();
+  });
+  it("is in colour for LVGL drawing in colour", () => {
+    expect(lvglInColour("CONFIG_DISPLAY=y\nCONFIG_LVGL=y\n")).toBe(true);
+    expect([lvglInColour("CONFIG_LVGL=y\nCONFIG_LV_COLOR_DEPTH_1=y\n"), lvglInColour("CONFIG_LVGL=y\nCONFIG_LV_Z_BITS_PER_PIXEL=1\n"), lvglInColour("# CONFIG_LVGL=y\n"), lvglInColour("")]).toEqual([false, false, false, false]);
+    expect(SCREEN_LVGL.mono).toBe(false);
   });
   it("is nothing where no file names a screen", () => expect(partsDrawnOn([{ name: "boards/x.overlay", text: "&uart0 { status = \"okay\"; };" }]).screen).toBeUndefined());
 });

@@ -17,7 +17,26 @@ export interface ScreenSpec { width: number; height: number; mono: boolean; /** 
 
 export const SCREEN_DEFAULT: ScreenSpec = { width: 128, height: 64, mono: true, from: "Deployable's own choice, as the project names no screen: 128x64, one colour, as a small OLED" };
 /** How many LEDs the pretend strip has where the project does not say. */
+/** For a project that draws with LVGL in colour and names no screen: on a one-colour one, LVGL's colour drawing crashes. */
+export const SCREEN_LVGL: ScreenSpec = { width: 320, height: 240, mono: false, from: "Deployable's own choice, as the project draws with LVGL and names no screen: 320x240, in colour" };
 export const STRIP_DEFAULT = 16;
+
+/** Whether the project's settings have LVGL draw in colour (its default). */
+export const lvglInColour = (conf: string): boolean => /^\s*CONFIG_LVGL=y/m.test(conf) && !/^\s*CONFIG_(?:LV_COLOR_DEPTH_1=y|LV_COLOR_FORMAT_I1=y|LV_Z_BITS_PER_PIXEL=1\s*$)/m.test(conf);
+
+/** The add-on boards ("shields") a project's CMakeLists.txt puts on the person's board, by Zephyr's names for them. */
+export const shieldsNamed = (cmake: string): string[] =>
+  [...new Set([...cmake.replace(/#[^\n]*/g, "").matchAll(/\b(?:set\s*\(\s*SHIELD|list\s*\(\s*APPEND\s+SHIELD)\s+([^)]*)\)/gi)].flatMap((m) => m[1]!.match(/[a-z0-9]\w*/g) ?? []))].slice(0, 6);
+
+/** What to do where a build for the simulated board failed on a shield: its description names parts only the person's board has. */
+export function shieldInTheWay(output: string): string | undefined {
+  const shield = /-- Shield\(s\): (\w+)/.exec(output)?.[1];
+  return shield && `The project puts the shield ${shield} on every board it is built for, and the simulated board has no place for one. In CMakeLists.txt, before find_package(Zephyr …), name it for the real board only:
+  if(NOT BOARD MATCHES "native_sim")
+    set(SHIELD ${shield})
+  endif()
+The simulated run then gives the program a pretend screen of the shield's size, and the code stays as it is.`;
+}
 
 /** Pixels in all of a run's changes the recorder keeps, at 3 bytes each; what comes later is not recorded, and that is said. */
 export const SCREEN_LIMIT_BYTES = 48 * 1024 * 1024;
