@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readFile, readdir, stat, symlink, writeFile } from "nod
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { boardAbout, boardDeclares, boardFileText, boardText, buildSignature, firmwareFor, forgetBuildFailure, lessonOfBuild, noteBuildFailure, overlayFile, readTarget, redactSettingLine, settingsAdded, settingsOf, traceText, writeTarget } from "./target.js";
+import { boardAbout, boardDeclares, boardFileText, boardText, buildSignature, firmwareFor, forgetBuildFailure, lessonOfBuild, noteBuildFailure, overlayFile, readTarget, redactSettingLine, settingsAdded, settingsOf, startOfHex, traceText, writeTarget } from "./target.js";
 
 const TREE = path.join(os.homedir(), ".deployable", "zephyr", "ws", "zephyr");
 const hasTree = existsSync(path.join(TREE, "boards"));
@@ -105,6 +105,19 @@ describe("the firmware file for the person", () => {
     expect(f!.how).toMatch(/no USB drive.*esptool/);
     // A bare .bin is no use to esptool without the address it goes at: the hand-off says so.
     expect(f!.how).toMatch(/flash address/);
+  });
+  it("comes with the exact command for a USB DFU bootloader: the board's id, and the address this build is for", async () => {
+    const yaml = (id: string) => `flash-runner: dfu-util\nrunners:\n- dfu-util\nargs:\n  dfu-util:\n    - --pid=${id}\n    - --alt=0\n    - --dfuse\n`;
+    const hex = ":020000040804EE\n:10000000C00902248D1704085D50060879170408FA\n";
+    const giga = await firmwareFor(await build({ "zephyr.bin": "b", "zephyr.hex": hex, "runners.yaml": yaml("2341:0366") }), "arduino_giga_r1/stm32h747xx/m7");
+    expect(giga!.how).toContain("dfu-util -d 2341:0366 -a 0 -s 0x08040000:leave -D zephyr.bin");
+    expect(giga!.how).toMatch(/Double-tap.*Do not hold BOOT0/);
+    const st = await firmwareFor(await build({ "zephyr.bin": "b", "zephyr.hex": hex.replace("0804EE", "0800F2"), "runners.yaml": yaml("0483:df11") }), "weact_blackpill");
+    expect(st!.how).toMatch(/hold BOOT0.*-s 0x08000000:leave/);
+    // With no address to give, none is made up.
+    const none = await firmwareFor(await build({ "zephyr.bin": "b", "runners.yaml": yaml("0483:df11") }), "weact_blackpill");
+    expect(none!.how).not.toContain("0x");
+    expect([startOfHex(""), startOfHex("not hex")]).toEqual([undefined, undefined]);
   });
   it("is the .hex a debugger's drive takes, for a board programmed by a probe", async () => {
     const dir = await build({ "zephyr.hex": "h", "zephyr.bin": "b", "runners.yaml": "flash-runner: stm32cubeprogrammer\nrunners:\n- stm32cubeprogrammer\n- openocd\n" });

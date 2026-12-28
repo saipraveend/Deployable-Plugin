@@ -117,6 +117,17 @@ describe("results an agent may record", () => {
     expect((await readRequirements(dir))[1]!.links.at(-1)!.by).toBe("agent");
   });
 
+  it("lets a look at the picture decide once a corrected check has passed on the same code, and not before", async () => {
+    const { dir, call } = await planned();
+    const first = await ruledRun(dir, { R1: false });
+    const run = (detail: Record<string, string | number | boolean>) => recordEvidence(dir, { kind: "simulate", level: "simulated", ok: true, fingerprint: first.fingerprint, summary: "run", command: "sim", actor: "agent", detail }, "run", "");
+    const look = (evidence: string) => call("requirement_link", { requirement: "R1", evidence, verdict: "pass", note: "the picture reads 183 ms" });
+    // A later run that measured another requirement only says nothing about R1.
+    expect((await look((await run({ measured: "R2 R10" })).id)).text).toMatch(/failed its check in E1 on this same code/);
+    expect((await look((await run({ measured: "R2 R1" })).id)).isError).toBe(false);
+    expect((await canvasState(dir)).requirements[0]!.status).toBe("verified");
+  });
+
   it("records the person's verdict as they gave it, against the image built for the board, whatever a pattern says", async () => {
     const { dir, call, asked } = await planned({}, "yes");
     // R2 has an output pattern the run's output matches; the person says it does not work on the board.

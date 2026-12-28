@@ -371,15 +371,45 @@ const BOOTLOADER: Record<string, { ext: string[]; how: string }> = {
   "dfu-util": { ext: ["bin"], how: "This board has no USB drive to copy firmware onto. Put it in its USB bootloader (on most boards: hold BOOT0 or BOOT while pressing reset), then program it with dfu-util, or with Deployable's flash tool on a computer it is plugged into." },
 };
 
+/** Where a build's program starts in the chip's memory: the first address its .hex file writes. */
+export function startOfHex(hex: string): number | undefined {
+  let base = 0;
+  for (const line of hex.split(/\r?\n/, 20)) {
+    const m = /^:([0-9A-F]{2})([0-9A-F]{4})([0-9A-F]{2})([0-9A-F]*)$/i.exec(line);
+    if (!m) return undefined;
+    if (m[3] === "04") base = parseInt(m[4]!.slice(0, 4), 16) * 0x10000;
+    else if (m[3] === "02") base = parseInt(m[4]!.slice(0, 4), 16) * 16;
+    else if (m[3] === "00") return base + parseInt(m[2]!, 16);
+  }
+  return undefined;
+}
+
+/**
+ * How to load a board through its USB DFU bootloader, with the board's own USB id and the address this build is for:
+ * a wrong address writes over the bootloader. Arduino's boards enter theirs by a double tap of reset; holding BOOT0
+ * starts the chip maker's own instead, which can erase Arduino's.
+ */
+export function dfuHow(args: string[], start: number | undefined): string | undefined {
+  const arg = (name: string) => args.map((a) => new RegExp(`^--${name}=([\\w:,]+)$`).exec(a)?.[1]).find(Boolean);
+  const id = /^[0-9a-f]{4}:[0-9a-f]{4}$/i.exec(arg("pid") ?? "")?.[0], alt = arg("alt");
+  const dfuse = args.includes("--dfuse");
+  if (!id || !/^\d+$/.test(alt ?? "") || (dfuse && start === undefined)) return undefined;
+  const enter = id.startsWith("2341:")
+    ? "Double-tap the board's RST button, so that it waits in Arduino's bootloader (its LED fades in and out). Do not hold BOOT0: that starts the chip's own bootloader, which can overwrite Arduino's."
+    : "Put it in its USB bootloader (on most boards: hold BOOT0 or BOOT while pressing reset).";
+  return `This board has no USB drive to copy firmware onto. ${enter} Then, in the folder with this file, run: dfu-util -d ${id} -a ${alt}${dfuse ? ` -s 0x${start!.toString(16).padStart(8, "0")}:leave` : ""} -D zephyr.bin (install dfu-util with brew install dfu-util or apt install dfu-util). Or use Deployable's flash tool on a computer it is plugged into.`;
+}
+
 /** The runners a build of the board can use, the default one, and the name of its UF2 drive: from the build's runners.yaml, else the board's board.cmake. */
-export async function runnersOf(dir: string, board: string): Promise<{ runners: string[]; flash?: string; drive?: string }> {
+export async function runnersOf(dir: string, board: string): Promise<{ runners: string[]; flash?: string; drive?: string; dfu?: string[] }> {
   const yaml = await readFile(path.join(dir, "build", "zephyr", "runners.yaml"), "utf8").catch(() => "");
   if (yaml) {
     const y = parseYaml(yaml) as Record<string, Yaml>;
     const runners = (Array.isArray(y.runners) ? y.runners : []).filter((r): r is string => typeof r === "string");
     const uf2 = (y.args as Record<string, Yaml> | undefined)?.uf2;
     const drive = (Array.isArray(uf2) ? uf2 : []).map((a) => /--board-id=(\S+)/.exec(String(a))?.[1]).find(Boolean);
-    return { runners, ...(typeof y["flash-runner"] === "string" ? { flash: y["flash-runner"] } : {}), ...(drive ? { drive } : {}) };
+    const dfu = (y.args as Record<string, Yaml> | undefined)?.["dfu-util"];
+    return { runners, ...(Array.isArray(dfu) ? { dfu: dfu.map(String) } : {}), ...(typeof y["flash-runner"] === "string" ? { flash: y["flash-runner"] } : {}), ...(drive ? { drive } : {}) };
   }
   const base = findZephyr();
   const where = base ? zephyrBoard(base, board)?.dir : undefined;
@@ -420,14 +450,15 @@ export async function firmwareFor(dir: string, board: string): Promise<{ file: s
   if (sketch) return sketch;
   const out = path.join(dir, "build", "zephyr");
   const exists = async (name: string) => (await stat(path.join(out, name)).catch(() => undefined))?.isFile() ?? false;
-  const { runners, flash, drive } = await runnersOf(dir, board);
+  const { runners, flash, drive, dfu } = await runnersOf(dir, board);
   if ((await exists("zephyr.uf2")) && (runners.includes("uf2") || !runners.length)) {
     return { file: path.join(out, "zephyr.uf2"), how: `Put the board in its USB bootloader: unplug it, then hold its BOOT (or BOOTSEL) button while plugging it back in; a board with no such button takes a quick double press of its reset button. A USB drive${drive ? ` named ${drive}` : ""} appears: copy this .uf2 file onto it. The board restarts with the new firmware by itself.` };
   }
   const own = flash ? BOOTLOADER[flash] : undefined;
   for (const ext of own?.ext ?? ["hex", "bin"]) {
     if (!(await exists(`zephyr.${ext}`))) continue;
-    if (own) return { file: path.join(out, `zephyr.${ext}`), how: own.how };
+    const exact = flash === "dfu-util" && dfu ? dfuHow(dfu, startOfHex(await readFile(path.join(out, "zephyr.hex"), "utf8").catch(() => ""))) : undefined;
+    if (own) return { file: path.join(out, `zephyr.${ext}`), how: exact ?? own.how };
     return { file: path.join(out, `zephyr.${ext}`), how: `If the board shows up as a USB drive when it is plugged in (a debugger built into the board, such as ST-LINK, DAPLink or J-Link OB, does), copy this file onto that drive; the board restarts with it. Otherwise program it with a debug probe${flash ? ` (Zephyr uses ${flash} for this board)` : ""}, or with Deployable's flash tool on a computer it is plugged into.` };
   }
   return undefined;

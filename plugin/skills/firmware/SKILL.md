@@ -1,6 +1,6 @@
 ---
 name: firmware
-description: Write, change, run and check embedded firmware held to the person's own words, with a live workbench page. Use for any request to make a microcontroller or board do something (LEDs, buttons, PWM, servos, sensors, OLED screens, LED strips, timers, serial output, commands), and for existing firmware to understand, fix, improve, extend or move to another board. Zephyr projects and Arduino sketches run on simulated pins, with no board needed, and also build for a named board (Pico 2, ESP32, Arduino Uno, nucleo_g431rb, nrf52840dk). ESP-IDF, PlatformIO, STM32Cube, FreeRTOS, Rust, MicroPython and bare metal are planned and checked on the real board, not simulated. Records how existing code behaves (existing_code), plans requirements from the person's words (plan), measures every timing and count (verify), shows what screens and LED strips draw, gives the file for the board, and hands over to the person's editor (open_in_editor).
+description: Load this first, before any command or file, for every request about firmware for a microcontroller or board, also where Zephyr, west or arduino-cli is already installed or the person says how to start it. Builds alone do not show that firmware works, and this runs it. Write, change, run and check embedded firmware held to the person's own words, with a live workbench page (LEDs, buttons, PWM, servos, sensors, screens, LED strips, timers, serial output, commands), and understand, fix, improve, extend or move existing firmware. Zephyr projects and Arduino sketches run on simulated pins, no board needed, and also build for a named board (Pico 2, ESP32, Arduino GIGA, Nucleo, nRF52840 DK). ESP-IDF, PlatformIO, STM32Cube, FreeRTOS, Rust, MicroPython and bare metal are planned and checked on the real board, not simulated. Tools: existing_code, plan, verify (measures every timing and count), open_in_editor.
 ---
 
 # Firmware with Deployable
@@ -153,8 +153,12 @@ In the project folder: `CMakeLists.txt`, `prj.conf`, `src/main.c`.
 - A screen: draw through Zephyr's display API on `DEVICE_DT_GET(DT_CHOSEN(zephyr_display))` (`CONFIG_DISPLAY=y`), with
   the character framebuffer (`CONFIG_CHARACTER_FRAMEBUFFER=y`: `cfb_framebuffer_init`, `cfb_print`,
   `cfb_framebuffer_finalize`) for text on a small OLED, or LVGL (`CONFIG_LVGL=y`) for anything richer. Call
-  `display_blanking_off`. The pretend one is a 128x64 one-colour OLED unless verify's `screen` gives another size or
-  colour. An addressable LED strip (WS2812, SK6812, APA102): `DEVICE_DT_GET(DT_ALIAS(led_strip))` with
+  `display_blanking_off`. LVGL needs more memory than its default of 2 KB, or it crashes before the first picture:
+  `CONFIG_LV_Z_MEM_POOL_SIZE=32768`, `CONFIG_MAIN_STACK_SIZE=8192`. A display that is one of Zephyr's shields (the Arduino
+  GIGA's is `arduino_giga_display_shield`, 480x800 in colour): name it in `CMakeLists.txt` before `find_package`, for the
+  real board only, `if(NOT BOARD MATCHES "native_sim")`, `set(SHIELD <name>)`, `endif()`. The pretend screen takes its
+  size from the shield or the project's overlay, else it is a 128x64 one-colour OLED (320x240 in colour for LVGL);
+  verify's `screen` gives another. An addressable LED strip (WS2812, SK6812, APA102): `DEVICE_DT_GET(DT_ALIAS(led_strip))` with
   `led_strip_update_rgb` (`CONFIG_LED_STRIP=y`). On the person's board the project's overlay names the real part
   (`part_driver` gives it).
 - Typed commands: read the console, `DEVICE_DT_GET(DT_CHOSEN(zephyr_console))`, with the interrupt-driven calls

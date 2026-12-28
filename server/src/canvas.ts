@@ -762,8 +762,10 @@ export async function linkEvidence(
   // A reading of the real board that received nothing says nothing about the firmware: the port may be wrong,
   // or the board was not reset. That is recorded as inconclusive, never as a pass and not as a failure.
   const silentBoard = evidence.kind === "serial" && evidence.ok && evidence.detail.bytes === 0;
-  // A rule's failure on these very sources stands until the code (or the check) changes and the run is made again.
-  const ruledFail = req.links.findLast((l) => !l.foreign && l.by === "check" && l.verdict === "fail" && here.find((e) => e.id === l.evidence)?.fingerprint === evidence!.fingerprint);
+  // A rule's failure on these very sources stands until the code (or the check) changes and the run is made again. A
+  // run whose own checks for this requirement all passed, and that leaves only the look at its picture, is that run.
+  const measuredHere = String(evidence.detail.measured ?? "").split(" ").includes(req.id);
+  const ruledFail = measuredHere ? undefined : req.links.findLast((l) => !l.foreign && l.by === "check" && l.verdict === "fail" && here.find((e) => e.id === l.evidence)?.fingerprint === evidence!.fingerprint);
   const judged = (verdict: "pass" | "fail"): Link => {
     if (verdict === "pass" && !evidence!.ok) throw new Error(`${evidence!.id} is a failed ${STEP_NAME[evidence!.kind]}; it cannot be recorded as passing ${req.id}.`);
     if (verdict === "pass" && ruledFail) throw new Error(`${req.id} failed its check in ${ruledFail.evidence} on this same code${ruledFail.note ? ` (${ruledFail.note.slice(0, 200)})` : ""}. A judgement does not overrule a measurement: fix the code, or the check if it asked for the wrong figure, and run verify again.`);

@@ -45,7 +45,7 @@ import { NOT_SUPPORTED, PRETEND_SENSOR_NAMES, boardToName, contextAsks, hostLimi
 import { qemuMachines } from "./simulate.js";
 import { WorkspaceStore } from "./workspace.js";
 
-export const BRIDGE_VERSION = "0.7.0";
+export const BRIDGE_VERSION = "0.7.1";
 /**
  * The protocol this bench speaks. A studio states the number it needs and
  * does not start a run on a bench below it. Raise both together whenever the conductor comes to rely on
@@ -681,10 +681,12 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const failed = results.filter((c) => !c.pass).length;
         // A line Zephyr's logging printed matches a pattern with or without its "module: " prefix.
         const printedText = r.run.lines.flatMap((l) => (l.source ? [l.text, lineText(l)] : [l.text])).join("\n");
-        const ev = await recordEvidence(dir, { kind: "simulate", level: "simulated", ok: true, fingerprint: sources, summary: `native_sim: ${r.run.seconds} s, ${names.length} pin${names.length === 1 ? "" : "s"} changed, ${r.run.lines.length} lines printed${results.length ? `; ${results.length - failed} of ${results.length} checks passed` : ""}`, command: r.command, actor: "agent", detail: { engine: "native_sim", seconds: r.run.seconds, checks: results.length, failed } }, full, printedText);
+        const named = [...new Set(results.map((c) => c.check.requirement).filter((x): x is string => Boolean(x)))];
+        const measured = named.filter((id) => results.every((c) => c.check.requirement !== id || c.pass));
+        const ev = await recordEvidence(dir, { kind: "simulate", level: "simulated", ok: true, fingerprint: sources, summary: `native_sim: ${r.run.seconds} s, ${names.length} pin${names.length === 1 ? "" : "s"} changed, ${r.run.lines.length} lines printed${results.length ? `; ${results.length - failed} of ${results.length} checks passed` : ""}`, command: r.command, actor: "agent", detail: { engine: "native_sim", seconds: r.run.seconds, checks: results.length, failed, ...(measured.length ? { measured: measured.join(" ") } : {}) } }, full, printedText);
         // One result per requirement: it passes when every check that names it passes.
         const linked: string[] = [];
-        for (const id of [...new Set(results.map((c) => c.check.requirement).filter((x): x is string => Boolean(x)))]) {
+        for (const id of named) {
           const own = results.filter((c) => c.check.requirement === id);
           // A check that names a requirement Deployable cannot decide is run and shown, and attached to nothing:
           // a printed line or a pin does not show what a display shows or a sensor reads.
