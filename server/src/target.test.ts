@@ -77,7 +77,7 @@ describe.skipIf(!hasTree)("a board's own file in the Zephyr tree", () => {
     expect(boardDeclares(DTS).strip).toBeUndefined();
     const strip = boardAbout(TREE, "adafruit_qt_py_rp2040");
     expect(strip).toMatch(/It does not declare led0/);
-    expect(strip).toMatch(/\nThe LED on adafruit_qt_py_rp2040 is an addressable RGB LED .* a gpio-leds led0 on its pin does not light it\. The simulated run does not model an addressable LED either\..*ask the person which light they mean/);
+    expect(strip).toMatch(/\nThe LED on adafruit_qt_py_rp2040 is an addressable RGB LED .* a gpio-leds led0 on its pin does not light it\. .*ask the person which light they mean: that RGB LED \(a strip of one LED.*which the simulated run shows\)/);
     // A devkit whose board file says nothing of its one LED.
     expect(boardAbout(TREE, "esp32s3_devkitc/esp32s3/procpu")).toContain("The LED on esp32s3_devkitc/esp32s3/procpu is an addressable RGB LED");
     // A board with a plain LED gets no such line, with or without a strip beside it.

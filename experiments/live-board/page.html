@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Coin toss live board</title>
+<meta name="claude:search" content="A live simulated board in a web page. Real Zephyr firmware for a coin toss, compiled to machine code, runs in the browser: press the board's button or tap the display and a gold coin spins, lands and settles on heads or tails, while the serial output prints beside it. An interactive firmware simulator demo.">
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#101719);--ink:light-dark(#14252a,#eaf2f2);--dim:light-dark(#566a70,#9fb3b6);--tile:light-dark(#dcefec,#17363a);--log:light-dark(#fdf1d3,#2c2614);--gold:#e8a33c}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 "Schibsted Grotesk",system-ui,sans-serif;overflow-x:clip}
+main{max-width:1180px;margin:auto;padding:clamp(16px,3vw,40px);display:grid;grid-template-columns:minmax(0,11fr) minmax(0,10fr);gap:clamp(20px,4vw,56px);align-items:center;min-height:100vh}
+.stage{background:var(--tile);border-radius:28px;padding:clamp(18px,3vw,36px);display:flex;justify-content:center}
+.board{position:relative;background:#0f6f78;border-radius:22px;padding:16px 16px 74px;width:min(100%,360px,calc((100vh - 230px)*.6));min-width:230px;box-shadow:0 18px 40px #0a333a40}
+canvas{display:block;width:100%;aspect-ratio:3/5;border-radius:8px;background:#000;cursor:pointer;touch-action:manipulation}
+.boot{position:absolute;right:16px;bottom:13px;display:flex;align-items:center;gap:12px;color:#dff3f1;font-size:14px;font-weight:500;background:none;border:0;padding:0;cursor:pointer;font-family:inherit}
+.boot i{width:48px;height:48px;border-radius:10px;background:#c9d3d4;display:grid;place-items:center;box-shadow:inset 0 -3px 0 #8fa1a3}
+.boot i::after{content:"";width:26px;height:26px;border-radius:50%;background:#1b2426;transition:transform .06s}
+.boot.down i::after{transform:scale(.86)}
+.chip{position:absolute;left:18px;bottom:26px;color:#a9d6d3;font-size:14px;font-weight:500}
+:focus-visible{outline:3px solid var(--gold);outline-offset:3px}
+h1{font-size:clamp(32px,4.6vw,52px);line-height:1.05;font-weight:800;margin:0 0 14px;letter-spacing:-.02em;text-wrap:balance}
+p{margin:0 0 20px;max-width:46ch}
+.go{font-family:inherit;font-weight:700;font-size:18px;line-height:1;background:var(--ink);color:var(--bg);border:0;border-radius:14px;padding:18px 28px;min-height:56px;cursor:pointer;touch-action:manipulation}
+.go:active{transform:translateY(1px)}
+.log{background:var(--log);border-radius:18px;padding:18px 20px;margin-top:26px}
+.log b{display:flex;justify-content:space-between;font-size:15px;font-weight:700}.log b span{font-weight:400;color:var(--dim)}
+pre{margin:10px 0 0;font:14px/1.6 "JetBrains Mono",ui-monospace,monospace;height:9.6em;overflow:auto;white-space:pre-wrap}
+small{display:block;font-size:14px;color:var(--dim);margin-top:18px;max-width:56ch}
+@media(max-width:640px){main{grid-template-columns:minmax(0,1fr);min-height:0}.board{width:min(100%,320px)}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head><body>
+<main>
+<div class="stage"><div class="board"><canvas id="lcd" width="480" height="800" role="img" aria-label="The board's display: a gold coin on a dark green table"></canvas><span class="chip">480 × 800 display</span><button class="boot" id="boot" aria-label="The board's button"><span>Button</span><i></i></button></div></div>
+<div>
+<h1>This is firmware, running live</h1>
+<p>Not a video. The coin toss was compiled to machine code, and a small processor inside this page is running it now. Press the button and the firmware answers.</p>
+<button class="go" id="go">Toss the coin</button>
+<div class="log"><b>Serial output <span id="rate">starting</span></b><pre id="out" tabindex="0" aria-live="polite"></pre></div>
+<small>A simulated board: same source code as the Arduino GIGA version, built for a RISC-V processor that a page can run. Speed and touch on the real board are not shown here. The space bar works too.</small>
+</div>
+</main>
+<script>{
+const FW="@FW@",WASM="@WASM@";
+const work=()=>{let e,m,t0,down=0,line="",n=0,since=0,busy=0;const lut=new Uint32Array(65536);for(let c=0;c<65536;c++){const r=c>>11,g=c>>5&63,b=c&31;lut[c]=(255<<24|(b<<3|b>>2)<<16|(g<<2|g>>4)<<8|(r<<3|r>>2))>>>0}
+const chan=new MessageChannel();chan.port1.onmessage=()=>step();
+const step=()=>{const from=performance.now();let now=from,ran;
+ // The board's clock is the real clock: a slow computer draws fewer pictures, never slower ones.
+ do{e.clock((now-t0)*1000);ran=e.run((now-t0)*1000,3e5);n+=ran;now=performance.now()}while(ran>=3e5&&now-from<12);
+ busy+=now-from;if(now-since>500){postMessage({rate:n/busy/1000,load:busy/(now-since)});n=0;busy=0;since=now}
+ if(ran>=3e5)chan.port2.postMessage(0);else setTimeout(step,3)};
+onmessage=async({data:d})=>{if(d.pin!==undefined){if(e)e.pin(8,d.pin);return}
+ const{instance}=await WebAssembly.instantiate(d.wasm,{env:{out(){},putc(c){if(c===10){postMessage({line,ms:e.time_us()/1000});line=""}else if(c!==13)line+=String.fromCharCode(c)},draw(p,x,y,w,h,pitch){const s=new Uint16Array(m.buffer,p,pitch*h),o=new Uint32Array(w*h);for(let j=0,k=0;j<h;j++)for(let i=0,q=j*pitch;i<w;i++)o[k++]=lut[s[q++]];postMessage({px:o.buffer,x,y,w,h},[o.buffer])},stop(why,pc,v){postMessage({line:"The processor stopped at 0x"+(pc>>>0).toString(16),ms:0});throw 0}}});
+ e=instance.exports;m=e.memory;new Uint8Array(m.buffer,e.ram_ptr()).set(d.fw);e.reset(0x80000000);t0=since=performance.now();step()}};
+const bytes=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0)),$=i=>document.getElementById(i),ctx=$("lcd").getContext("2d"),out=$("out");
+const w=new Worker(URL.createObjectURL(new Blob([`(${work})()`],{type:"text/javascript"})));
+w.onerror=()=>{$("rate").textContent="could not start in this browser"};
+w.onmessage=({data:d})=>{if(d.px)ctx.putImageData(new ImageData(new Uint8ClampedArray(d.px),d.w,d.h),d.x,d.y);
+ else if(d.line!==undefined){out.textContent+=(d.ms/1000).toFixed(3)+" s  "+d.line+"\n";out.scrollTop=out.scrollHeight}
+ else $("rate").textContent=d.load>.02?Math.round(d.rate)+" million instructions a second":"processor asleep"};
+w.postMessage({fw:bytes(FW),wasm:bytes(WASM)});
+let held=0;const press=()=>{if(held)return;held=1;$("boot").classList.add("down");w.postMessage({pin:1})},free=()=>{if(!held)return;held=0;$("boot").classList.remove("down");setTimeout(()=>w.postMessage({pin:0}),40)};
+for(const i of["lcd","boot","go"])$(i).addEventListener("pointerdown",press);
+for(const v of["pointerup","pointercancel","blur"])addEventListener(v,free);
+addEventListener("keydown",v=>{if((v.key===" "||(v.key==="Enter"&&v.target.closest("button")))&&!v.repeat){v.preventDefault();press()}});addEventListener("keyup",v=>{if(v.key===" "||v.key==="Enter")free()});
+}</script></body></html>

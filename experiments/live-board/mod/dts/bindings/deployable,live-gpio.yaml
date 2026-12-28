@@ -1,0 +1,9 @@
+description: pins of the live page
+compatible: "deployable,live-gpio"
+include: [gpio-controller.yaml, base.yaml]
+properties:
+  "#gpio-cells":
+    const: 2
+gpio-cells:
+  - pin
+  - flags

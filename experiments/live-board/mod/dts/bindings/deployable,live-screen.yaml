@@ -1,0 +1,3 @@
+description: screen of the live page
+compatible: "deployable,live-screen"
+include: display-controller.yaml

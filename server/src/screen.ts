@@ -39,7 +39,7 @@ The simulated run then gives the program a pretend screen of the shield's size, 
 }
 
 /** Pixels in all of a run's changes the recorder keeps, at 3 bytes each; what comes later is not recorded, and that is said. */
-export const SCREEN_LIMIT_BYTES = 48 * 1024 * 1024;
+export const SCREEN_LIMIT_BYTES = 256 * 1024 * 1024;
 
 // ── What the project says about its screen ──────────────────────────────────────────────────────────────────────
 
