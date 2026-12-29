@@ -751,6 +751,19 @@ export function toolchainEnv(board: string): Record<string, string> {
   return {};
 }
 
+/**
+ * One of the Arm GNU toolchain's programs (arm-none-eabi-readelf…) as this computer has it: by that name on the PATH
+ * or in the person's own toolchain, else the same program of the Zephyr SDK, which calls it arm-zephyr-eabi-readelf.
+ * Any other command, and one that is nowhere, is given back as it is.
+ */
+export function armTool(command: string): string {
+  const tool = /^arm-none-eabi-([\w+-]+)$/.exec(command)?.[1];
+  if (!tool || which(command)) return command;
+  const exe = process.platform === "win32" ? ".exe" : "", base = findZephyr(), sdk = sdkWith("arm-zephyr-eabi", base), own = process.env.GNUARMEMB_TOOLCHAIN_PATH;
+  const zephyrs = path.join("arm-zephyr-eabi", "bin", `arm-zephyr-eabi-${tool}${exe}`);
+  return [...(own ? [path.join(own, "bin", `${command}${exe}`)] : []), ...(sdk ? [path.join(sdk, "gnu", zephyrs), path.join(sdk, zephyrs)] : [])].find((f) => existsSync(f)) ?? command;
+}
+
 const ARCH_NAME: Record<string, string> = { arm: "Arm", arm64: "64-bit Arm", riscv: "RISC-V", xtensa: "Xtensa", x86: "x86", arc: "ARC" };
 
 /**
@@ -1255,8 +1268,10 @@ const DIAGNOSTIC = /error|warning|undefined reference|multiple definition|fatal|
 export function summarize(output: string, ok: boolean): string {
   // A successful build's progress lines ([12/91] Building C object …) say nothing; its memory use at the end does.
   const text = (ok ? output.split("\n").filter((l) => !/^\[\d+\/\d+\] /.test(l)).join("\n") : output).trim();
+  // The linker's table of memories, whole: its first line is the flash, and a chip can have a dozen more under it.
+  const table = ok ? /^Memory region\b[^\n]*(?:\n[ \t]*[\w.-]+:[^\n]*%[ \t]*)+/m.exec(text) : null;
   // A successful build's warnings are kept in full: some are bugs (an array initialised past its size).
-  if (ok && !/warning:/i.test(text)) return tail(text, 1500);
+  if (ok && !/warning:/i.test(text)) return tail(text, Math.max(1500, table ? text.length - table.index : 0));
   if (text.length <= 5000) return text;
   // A compiler invocation echoed by the build tool runs to thousands of characters and names options such as
   // -Werror: it is shortened, and is not itself a diagnostic.
@@ -1267,6 +1282,7 @@ export function summarize(output: string, ok: boolean): string {
     if (!long.has(i) && DIAGNOSTIC.test(line)) for (let j = Math.max(0, i - 1); j <= Math.min(lines.length - 1, i + 2); j++) keep.add(j);
   });
   for (let i = Math.max(0, lines.length - 12); i < lines.length; i++) keep.add(i);
+  if (table) for (let i = text.slice(0, table.index).split("\n").length - 1, n = table[0].split("\n").length; n > 0; i++, n--) keep.add(i);
   const picked = [...keep].sort((a, b) => a - b);
   const out: string[] = [];
   picked.forEach((i, n) => {

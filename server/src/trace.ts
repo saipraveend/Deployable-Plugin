@@ -25,6 +25,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { copyFile, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { armTool } from "./build.js";
 import { beforeStop, run } from "./exec.js";
 import { scriptPath } from "./simulate.js";
 import type { FieldInfo } from "./device.js";
@@ -791,7 +792,7 @@ export interface TraceRequest {
  */
 export interface TraceTools { run: typeof run; oneEmulator?: boolean; keepEmulator?: boolean }
 /** The programs as a trace starts them on this bench. */
-const BENCH_TOOLS: TraceTools = { run, oneEmulator: process.platform !== "win32", keepEmulator: true };
+const BENCH_TOOLS: TraceTools = { run: (command, ...rest) => run(armTool(command), ...rest), oneEmulator: process.platform !== "win32", keepEmulator: true };
 
 /**
  * How the emulator is started. Its log goes to the access log only (--hide-log): written to the console as well, a

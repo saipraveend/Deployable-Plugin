@@ -76,16 +76,22 @@ const ABROAD: Record<string, RegExp> = Object.fromEntries(Object.entries(ABROAD_
 /** The words of other languages that name a part outright: "No, nur die Lampe" narrows the offer to the light. */
 const ABROAD_NAMES: Record<string, RegExp> = Object.fromEntries(Object.entries(ABROAD_WORDS).map(([kind, { names }]) => [kind, abroad(names)]));
 
+/** Boards with a radio in their name: "Arduino GIGA R1 WiFi" names the board, and asks nothing of its radio. */
+const BOARD_WITH_RADIO = /\b(giga(?: r1)?|uno(?: r4| rev ?2)?|mkr|portenta \w+)[ -]wi-?fi(?: ?(?:rev ?2|1010))?\b|\b(nano 33) ble(?: sense)?\b|\b(heltec) wi-?fi (?:lora|kit) ?32\b/gi;
+const withoutBoards = (text: string): string => text.replace(BOARD_WITH_RADIO, (_, a?: string, b?: string, c?: string) => a ?? b ?? c ?? "");
+
 /** The kinds of part the text speaks of. */
-export function kindsIn(text: string): string[] {
+export function kindsIn(said: string): string[] {
+  const text = withoutBoards(said);
   return KINDS.filter(([, w]) => w.test(text)).map(([n]) => n);
 }
 
 /** The kinds of part a text names outright, in English or in the person's own language. */
-const namedIn = (text: string) => KINDS.filter(([n, w]) => w.test(text) || ABROAD_NAMES[n]!.test(text)).map(([n]) => n);
+const namedIn = (said: string, text = withoutBoards(said)) => KINDS.filter(([n, w]) => w.test(text) || ABROAD_NAMES[n]!.test(text)).map(([n]) => n);
 
 /** The kinds of part a person's words ask for: the words a requirement uses, and the person's own names for them. */
-function kindsSaid(text: string): string[] {
+function kindsSaid(said: string): string[] {
+  const text = withoutBoards(said);
   return KINDS.filter(([n, w, also]) => w.test(text) || also?.test(text) || ABROAD[n]?.test(text)).map(([n]) => n);
 }
 
