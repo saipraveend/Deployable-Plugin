@@ -72,7 +72,7 @@ function pieceName(section: string, file: string): string {
 
 const OUTSIDE = /sdram|psram|extmem|ext_ram|qspi|ospi|xspi|fmc|semc/i;
 /** Windows onto the flash (the ESP32's), and the linker's own scratch: no memory of their own. */
-const NOT_MEMORY = /^(?:irom|drom)\w*_seg$|^IDT_LIST$|^\*default\*$|_reserved_/;
+export const NOT_MEMORY = /^(?:irom|drom)\w*_seg$|^IDT_LIST$|^\*default\*$|_reserved_/;
 
 /** Reads the linker's map: every memory something is in, how much of it is taken, and by what. */
 export function footprintOfMap(map: string, sections: Map<string, { stored: boolean }>, symbols: { at: number; size: number; name: string }[] = []): MemoryUse[] {

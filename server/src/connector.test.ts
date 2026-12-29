@@ -877,6 +877,11 @@ describe("a project whose files are another framework's", () => {
     const first = await call("plan", plan);
     expect(first.isError, first.text).toBe(false);
     expect(await target()).toBe("arduino");
+    // The words leave open which it is to be: both ways are said, and not where they ask for a sketch.
+    expect(first.text).toMatch(/Write a sketch, or a Zephyr application .* builds for arduino_giga_r1/);
+    const sketch = await call("plan", { ...plan, request: `${request} Write it as an Arduino sketch.`, stated: [...plan.stated, 'S3 | "Write it as an Arduino sketch." | context'] });
+    expect(sketch.isError, sketch.text).toBe(false);
+    expect(sketch.text).not.toContain("may name only the board");
     await writeFile(path.join(dir, "CMakeLists.txt"), "find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})\nproject(app)\n");
     await writeFile(path.join(dir, "prj.conf"), "CONFIG_GPIO=y\n");
     // The page made again shows it as what it is, and a new plan does not take it back.

@@ -12,6 +12,7 @@ import { readdir } from "node:fs/promises";
 import path from "node:path";
 import { canvasPath, readRegular, writeWhole } from "./safefs.js";
 import { run as exec } from "./exec.js";
+import { NOT_MEMORY } from "./footprint.js";
 import { frameworkOfFolder, type Framework } from "./framework.js";
 import { plainLine } from "./clean.js";
 import { readSignals, slimRun, type SavedSignals } from "./page.js";
@@ -176,7 +177,8 @@ export async function writeBaseline(dir: string, b: Baseline): Promise<void> {
 export function memoryOf(report: string): Memory {
   const out: Memory = {};
   // Zephyr's linker: "FLASH:       22528 B    2097152 B  1.07%", sizes in B, KB or MB.
-  for (const m of report.matchAll(/^[\s|]*(FLASH|RAM|SRAM\w*|ROM|IRAM\w*|DRAM\w*|dram\w*|iram\w*):\s+(\d+)\s*(B|KB|MB)\s+\d+\s*(?:B|KB|MB|GB)\s+[\d.]+%/gm)) out[m[1]!] = Number(m[2]) * (m[3] === "MB" ? 1048576 : m[3] === "KB" ? 1024 : 1);
+  // Every memory it names: a program can live in tightly coupled or external memory as well.
+  for (const m of report.matchAll(/^[\s|]*([A-Za-z_][\w.-]*):\s+(\d+)\s*(B|KB|MB)\s+\d+\s*(?:B|KB|MB|GB)\s+[\d.]+%/gm)) if (!NOT_MEMORY.test(m[1]!)) out[m[1]!] = Number(m[2]) * (m[3] === "MB" ? 1048576 : m[3] === "KB" ? 1024 : 1);
   // arduino-cli and PlatformIO.
   const flash = /Sketch uses (\d+) bytes/.exec(report)?.[1] ?? /^[\s|]*Flash:\s*\[.*?\(used (\d+) bytes/m.exec(report)?.[1];
   const ram = /Global variables use (\d+) bytes/.exec(report)?.[1] ?? /^[\s|]*RAM:\s*\[.*?\(used (\d+) bytes/m.exec(report)?.[1];
@@ -187,7 +189,8 @@ export function memoryOf(report: string): Memory {
 
 const bytes = (n: number): string => (n >= 10_240 ? `${(n / 1024).toFixed(1)} KB` : `${n} bytes`);
 export function memoryText(before: Baseline["memory"], board: string, now: Memory): string {
-  const keys = Object.keys(now);
+  // A memory with nothing in it, now or before, says nothing.
+  const keys = Object.keys(now).filter((k) => now[k] || (before?.board === board && before.used[k]));
   if (!keys.length) return "";
   if (!before || before.board !== board) return `SIZE for ${board}: ${keys.map((k) => `${k} ${bytes(now[k]!)}`).join(", ")}`;
   return `SIZE for ${board}, as it was and now: ${keys.map((k) => { const was = before.used[k]; return was === undefined ? `${k} ${bytes(now[k]!)}` : was === now[k] ? `${k} ${bytes(was)}, the same` : `${k} ${bytes(was)} to ${bytes(now[k]!)} (${now[k]! > was ? "+" : ""}${now[k]! - was} bytes)`; }).join("; ")}`;

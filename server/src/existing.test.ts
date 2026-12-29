@@ -45,4 +45,12 @@ describe("code that is already there", () => {
     expect(memoryText({ board: "a", used: { ...now, FLASH: 16304 } }, "a", now)).toMatch(/FLASH/);
     expect(memoryText({ board: "b", used: now }, "a", now)).not.toMatch(/the same/);
   });
+  it("has every memory in its size, but none that is empty and no window onto the flash", () => {
+    const row = (n: string, used: string) => `  | ${n.padStart(16)}:  ${used}      128 KB     20.00%`;
+    const now = memoryOf([row("FLASH", "1794604 B"), row("ITCM", "0 B"), row("DTCM", "30976 B"), row("SRAM0", "0 B"), row("SDRAM1", "7825 KB"), row("irom0_0_seg", "900 B"), row("IDT_LIST", "0 B")].join("\n"));
+    expect(now).toEqual({ FLASH: 1794604, ITCM: 0, DTCM: 30976, SRAM0: 0, SDRAM1: 7825 * 1024 });
+    expect(memoryText(undefined, "a", now)).toBe("SIZE for a: FLASH 1752.5 KB, DTCM 30.3 KB, SDRAM1 7825.0 KB");
+    // One that was used and now is not is a change.
+    expect(memoryText({ board: "a", used: { ITCM: 512 } }, "a", { ITCM: 0 })).toContain("ITCM 512 bytes to 0 bytes");
+  });
 });

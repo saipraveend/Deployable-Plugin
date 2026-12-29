@@ -48,7 +48,7 @@ import { NOT_SUPPORTED, PRETEND_SENSOR_NAMES, boardToName, contextAsks, hostLimi
 import { qemuMachines } from "./simulate.js";
 import { WorkspaceStore } from "./workspace.js";
 
-export const BRIDGE_VERSION = "0.9.2";
+export const BRIDGE_VERSION = "0.9.3";
 /**
  * The protocol this bench speaks. A studio states the number it needs and
  * does not start a run on a bench below it. Raise both together whenever the conductor comes to rely on
@@ -1980,6 +1980,9 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           if (lacking) blocks.push(notSupportedText(lacking));
         }
         const notSupported = blocks.length ? `${blocks.join("\n\n")}\n\n` : "";
+        // "Arduino" with no word of a sketch can be the board's maker only: then the code may as well be Zephyr's, where it has the board.
+        const zephyrToo = other?.id === "arduino" && !other.fromFiles && board && arduinoIsABoard(words) ? settleBoard(board, undefined, nearBoards).board : undefined;
+        const eitherLine = zephyrToo ? `\n"Arduino" may name only the board here. Write a sketch, or a Zephyr application (CMakeLists.txt, prj.conf, src/main.c), which verify runs too and builds for ${zephyrToo}. A touch screen needs Zephyr: Arduino touch libraries do not run on pretend pins. Deployable goes by the files you write.` : "";
         const partOnly = part && !boardName && !other ? `\nPart ${part} noted with no board: there is no board image, so no register trace is made.` : "";
         // The chip's maker may have a documentation server of its own: said once on a computer, once the list stands.
         const chipNamed = `${target.part ?? part ?? ""} ${target.board ?? boardName ?? ""}`.trim();
@@ -1987,7 +1990,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // Words set aside as context ask for nothing to be built: said, so the person can see none of their words was lost.
         const aside = parseStated(record.stated.map((x) => (/^STATED\s*:/i.test(x) ? x : `STATED: ${x}`)).join("\n")).filter((x) => x.context);
         const asideLine = aside.length ? `\nSet aside as context, with nothing to build: ${aside.map((x) => `S${x.n} "${x.quote}"`).join(", ")}${record.answers.some((a) => a.context) ? `; ${record.answers.flatMap((a, i) => (a.context ? [`A${i + 1}`] : [])).join(", ")}` : ""}.` : "";
-        return text(`${notSupported}${opened}${list.map((r) => `${r.id}: ${r.title} (from ${r.from ?? "nothing"})`).join("\n")}${asideLine}${apartLine}${boardLine}${partOnly}${dropped}${movedLine}\n\n${c.message}${shown}${makerSaid}`, !c.ok);
+        return text(`${notSupported}${opened}${list.map((r) => `${r.id}: ${r.title} (from ${r.from ?? "nothing"})`).join("\n")}${asideLine}${apartLine}${boardLine}${eitherLine}${partOnly}${dropped}${movedLine}\n\n${c.message}${shown}${makerSaid}`, !c.ok);
         });
       }),
   );

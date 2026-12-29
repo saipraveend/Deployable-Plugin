@@ -5,8 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { countFindings } from "./analyze.js";
-import { boardFilesChanged, buildFailureKind, buildWithLibraries, ensureClosedFiles, ensureRenode, ensureToolchain, ensureZephyr, explainBuildFailure, findZephyr, foreignWestNote, forgetInstallFailures, hostTestProblem, installFailure, parseYaml, planBuild, planFlash, renodeOnPath, runSteps, safePort, simulatedRunProblem, summarize, toolchainEnv, toolchainProblem, zephyrBoard, zephyrBoardRows } from "./build.js";
+import { armTool, boardFilesChanged, buildFailureKind, buildWithLibraries, ensureClosedFiles, ensureRenode, ensureToolchain, ensureZephyr, explainBuildFailure, findZephyr, foreignWestNote, forgetInstallFailures, hostTestProblem, installFailure, parseYaml, planBuild, planFlash, renodeOnPath, runSteps, safePort, simulatedRunProblem, summarize, toolchainEnv, toolchainProblem, zephyrBoard, zephyrBoardRows } from "./build.js";
 import { Engine, missingFlashTool } from "./engine.js";
+import { memoryOf } from "./existing.js";
 import { FAULT, simulate } from "./simulate.js";
 
 /**
@@ -168,6 +169,20 @@ describe("the compiler for a real board", () => {
     expect(planBuild("build", { system: "zephyr", board: "nucleo_g431rb" })[0]).toMatchObject({ env: { ZEPHYR_SDK_INSTALL_DIR: found } });
     // That SDK has no RISC-V compiler.
     expect(toolchainProblem("esp32c3_devkitm")).toMatch(/RISC-V/);
+  });
+  it("gives its reading tools by whichever name they have here", () => {
+    expect(armTool("renode")).toBe("renode");
+    expect(armTool("arm-none-eabi-readelf")).toBe("arm-none-eabi-readelf");
+    const own = tmp("gnu"), theirs = script(path.join(own, "bin", "arm-none-eabi-readelf"), "exit 0");
+    process.env.GNUARMEMB_TOOLCHAIN_PATH = own;
+    expect(armTool("arm-none-eabi-readelf")).toBe(theirs);
+  });
+  it.skipIf(!hasTree)("gives the Zephyr SDK's reading tools where there is no other Arm toolchain", () => {
+    process.env.ZEPHYR_BASE = TREE;
+    const found = sdk(path.join(home, "zephyr-sdk-1.0.1"), "arm-zephyr-eabi");
+    expect(armTool("arm-none-eabi-nm")).toBe("arm-none-eabi-nm");
+    const nm = script(path.join(found, "gnu", "arm-zephyr-eabi", "bin", "arm-zephyr-eabi-nm"), "exit 0");
+    expect(armTool("arm-none-eabi-nm")).toBe(nm);
   });
   it.skipIf(!hasTree)("counts one Deployable's installer put in its own folder only once the installer marked it complete", () => {
     process.env.ZEPHYR_BASE = TREE;
@@ -334,6 +349,15 @@ describe("the steps of a build", () => {
     const out = summarize([...Array.from({ length: 300 }, (_, i) => `[${i}/300] Building C object zephyr/x${i}.obj`), "Memory region         Used Size  Region Size  %age Used", "           FLASH:       15000 B       128 KB     11.44%"].join("\n"), true);
     expect(out).not.toMatch(/Building C object/);
     expect(out).toMatch(/FLASH: +15000 B/);
+  });
+  it("keep the whole table of memories, however long, beside a build's warnings", () => {
+    const names = ["FLASH", "RAM", "ITCM", "DTCM", "EXTMEM", "SRAM0", "SRAM1", "SRAM2", "SRAM3", "SRAM4", "SDRAM1", "IDT_LIST"];
+    const table = ["Memory region         Used Size  Region Size  %age Used", ...names.map((n, i) => `${n.padStart(16)}:  ${String(1000 + i).padStart(10)} B      1792 KB      1.00%`), "Generating files from /work/fw/build/zephyr/zephyr.elf for board: arduino_giga_r1"];
+    const noise = Array.from({ length: 200 }, (_, i) => `-- a line that says nothing in particular, number ${i}`);
+    for (const log of [[...noise, ...table], [...noise, "src/main.c:3:5: warning: unused variable 'x'", ...noise, ...table]]) {
+      const out = summarize(log.join("\n"), true);
+      expect(Object.keys(memoryOf(out))).toEqual(names.slice(0, -1));
+    }
   });
   it("name the program a flash runner needs and where to get it", () => {
     expect(missingFlashTool("FATAL ERROR: required program STM32_Programmer_CLI not found; install it or add its location to PATH")).toMatch(/STM32_Programmer_CLI.*STM32CubeProgrammer/);

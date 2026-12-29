@@ -123,6 +123,10 @@ describe("this computer", () => {
 });
 
 describe("the kinds of part a simulated run sees", () => {
+  it("does not take the WiFi in a board's name for a radio asked for", () => {
+    for (const t of ["a game for the Arduino giga r1 wifi with the display", "blink the LED of my Uno R4 WiFi", "a button on the Nano 33 BLE Sense", "a screen on the MKR WiFi 1010"]) expect(reachOf(t).unmodelled, t).toEqual([]);
+    for (const t of ["connect the GIGA to WiFi", "on my GIGA R1 WiFi, send the count over wifi", "a BLE beacon on the Nano 33"]) expect(reachOf(t).unmodelled, t).toEqual(["a radio or network link"]);
+  });
   it("an LED, a button, a printed line, an analogue input and PWM are modelled", () => {
     expect(reachOf("Blink led0 every 500 ms").unmodelled).toEqual([]);
     expect(reachOf("Blink led0 every 500 ms").modelled).toEqual(["a light or LED"]);
