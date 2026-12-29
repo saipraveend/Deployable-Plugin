@@ -870,6 +870,26 @@ describe("one action at a time on a folder", () => {
 });
 
 describe("a project whose files are another framework's", () => {
+  it("is Zephyr's where the files are, though the board named is an Arduino", async () => {
+    const { dir, call } = await bench();
+    const request = "On my Arduino GIGA, blink the LED once every 500 ms.", target = async () => JSON.parse(await readFile(path.join(dir, ".deployable", "target.json"), "utf8")).framework;
+    const plan = { request, stated: ['S1 | "On my Arduino GIGA" | context', 'S2 | "blink the LED once every 500 ms" | 500 ms'], requirements: [{ title: "Blink", statement: "led0 completes a cycle every BLINK_PERIOD_MS.", from: "S2", method: "simulate" }], values: [{ name: "BLINK_PERIOD_MS", value: "500", unit: "ms", from: "S2" }], board: "arduino_giga_r1" };
+    const first = await call("plan", plan);
+    expect(first.isError, first.text).toBe(false);
+    expect(await target()).toBe("arduino");
+    await writeFile(path.join(dir, "CMakeLists.txt"), "find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})\nproject(app)\n");
+    await writeFile(path.join(dir, "prj.conf"), "CONFIG_GPIO=y\n");
+    // The page made again shows it as what it is, and a new plan does not take it back.
+    expect((await call("result_page", { open: false })).isError).toBe(false);
+    expect(await target()).toBe("zephyr");
+    expect(await readFile(path.join(dir, ".deployable", "result.html"), "utf8")).not.toContain("Arduino firmware workbench");
+    expect((await call("plan", plan)).isError).toBe(false);
+    expect(await target()).toBe("zephyr");
+    // Another framework in the record is the person's own word, and stays.
+    await writeFile(path.join(dir, ".deployable", "target.json"), JSON.stringify({ framework: "platformio" }));
+    expect((await call("result_page", { open: false })).isError).toBe(false);
+    expect(await target()).toBe("platformio");
+  });
   it("is recorded as that framework when it is built, where the plan had taken it for Zephyr", async () => {
     const { dir, call } = await bench();
     expect((await call("plan", PLAN)).isError).toBe(false);

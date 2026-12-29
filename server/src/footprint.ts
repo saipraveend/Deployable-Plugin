@@ -93,12 +93,14 @@ export function footprintOfMap(map: string, sections: Map<string, { stored: bool
       starts.forEach((at, i) => {
         const here = listed.filter((p) => p.at === at), p = here.find((x) => !/\.str\d/.test(x.name)) ?? here[0]!;
         const bytes = Math.min(p.size, (starts[i + 1] ?? section!.to) - at), owner = ownerOf(p.file);
-        // A thing put in a memory by hand is listed under that memory's name: the program's own list has what it is called.
-        const said = pieceName(p.name, p.file), big = /^(?:texts|stacks) in |\(\)$/.test(said) || !/\.\w+$/.test(said) ? undefined : symbols.find((x) => x.at >= at && x.at + x.size <= at + bytes && x.size > bytes / 2);
-        const name = big?.name ?? said;
-        if (bytes > 0) for (const { region } of section!.places) {
-          const { pieces } = into(region), key = `${owner} ${name}`, had = pieces.get(key);
-          if (had) had.bytes += bytes; else pieces.set(key, { name, owner, bytes });
+        // Things put in a memory by hand are listed as one, under that memory's name: the program's own list has what each is called.
+        const said = pieceName(p.name, p.file), unnamed = !/^(?:texts|stacks) in |\(\)$/.test(said) && /\.\w+$/.test(said);
+        let from = at;
+        const inside = !unnamed ? [] : symbols.filter((x) => x.at >= at && x.at + x.size <= at + bytes).sort((x, y) => x.at - y.at || y.size - x.size).filter((x) => x.at >= from && (from = x.at + x.size));
+        const known = inside.reduce((n, x) => n + x.size, 0), parts = known > bytes / 2 ? [...inside.map((x) => ({ name: x.name, bytes: x.size })), { name: said, bytes: bytes - known }] : [{ name: said, bytes }];
+        for (const part of parts) if (part.bytes > 0) for (const { region } of section!.places) {
+          const { pieces } = into(region), key = `${owner} ${part.name}`, had = pieces.get(key);
+          if (had) had.bytes += part.bytes; else pieces.set(key, { name: part.name, owner, bytes: part.bytes });
         }
       });
     }

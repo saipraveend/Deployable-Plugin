@@ -74,6 +74,12 @@ describe("what a program takes on its chip", () => {
     expect(ram!.pieces.map((p) => [p.name, p.owner])).toEqual([["table", "app"], ["stacks in init.c", "system"]]);
     expect(outside!.pieces).toEqual([{ name: "frames", owner: "app", bytes: 0x177000 }]);
   });
+  it("names each of several things put in one memory by hand, and what is left under the memory's name", () => {
+    const many = elfOf(SECTIONS, [{ name: "layer", at: 0xc0100000, size: 0x70000 }, { name: "frames", at: 0xc0000000, size: 0x100000 }, { name: "alias", at: 0xc0000000, size: 0x80000 }]);
+    const m = footprintOfMap(MAP, elfSections(many), elfSymbols(many)).find((x) => x.name === "SDRAM1")!;
+    expect(m.pieces.map((p) => [p.name, p.bytes])).toEqual([["frames", 0x100000], ["layer", 0x70000], ["main.c", 0x7000]]);
+    expect(m.owners).toEqual({ app: 0x177000 });
+  });
   it("reads what arduino-cli and PlatformIO say", () => {
     expect(footprintOfLog("Sketch uses 1024 bytes (3%) of program storage space. Maximum is 32256 bytes.\nGlobal variables use 9 bytes (0%) of dynamic memory, leaving 2039 bytes for local variables. Maximum is 2048 bytes.").map((m) => [m.kind, m.used, m.size])).toEqual([["flash", 1024, 32256], ["ram", 9, 2048]]);
     expect(footprintOfLog("RAM:   [=         ]   6.6% (used 21560 bytes from 327680 bytes)\nFlash: [==        ]  20.1% (used 263000 bytes from 1310720 bytes)").map((m) => m.used)).toEqual([263000, 21560]);
