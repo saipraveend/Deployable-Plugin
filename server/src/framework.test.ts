@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { carryOnLines, frameworkNamed, frameworkOfFolder, wantsZephyr } from "./framework.js";
+import { arduinoIsABoard, carryOnLines, frameworkNamed, frameworkOfFolder, isZephyrFolder, wantsZephyr } from "./framework.js";
 import { BOARD_PACKS } from "./packs.js";
 
 /** What a folder's own files say it is. Nothing is run: only names and the first part of a few files are read. */
@@ -49,6 +49,16 @@ describe("the framework a folder's files show", () => {
     expect(await of({})).toBeUndefined();
   });
 
+  it("tells a Zephyr project from its files", async () => {
+    expect(await isZephyrFolder(await folder({ "CMakeLists.txt": "project(app)\n", "prj.conf": "" }))).toBe(true);
+    expect(await isZephyrFolder(await folder({ "CMakeLists.txt": "find_package(Zephyr REQUIRED)\n" }))).toBe(true);
+    expect(await isZephyrFolder(await folder({ "CMakeLists.txt": "project(app)\n" }))).toBe(false);
+    expect(await isZephyrFolder(await folder({ "prj.conf": "" }))).toBe(false);
+  });
+  it("takes Arduino for the board's maker unless the words ask for Arduino code", () => {
+    for (const t of ["Write a game for the Arduino giga r1 wifi", "port it to Arduino Nano 33 BLE", "blink on my Arduino."]) expect(arduinoIsABoard([t]), t).toBe(true);
+    for (const t of ["an Arduino sketch for the GIGA", "rewrite it in Arduino.", "move it to Arduino instead", "use the Arduino IDE", "make blink.ino"]) expect(arduinoIsABoard([t]), t).toBe(false);
+  });
   it("never reads a source through a link, and knows Deployable's own starter", async () => {
     const outside = await folder({ "secret.c": "#include <Arduino.h>\n" });
     const dir = await folder({ "Makefile": "all:\n" });

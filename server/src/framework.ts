@@ -84,6 +84,20 @@ export const HDL_FILE = /\.(?:v|sv|vhdl?)$/i;
 const SCAN_FILES = 24;
 const SCAN_BYTES = 64 * 1024;
 
+/** Whether the files of a folder are a Zephyr application's. One whose prj.conf is not written yet still is one. */
+export async function isZephyrFolder(dir: string): Promise<boolean> {
+  const cmake = await readRegular(path.join(dir, "CMakeLists.txt"), 1024 * 1024).catch(() => undefined);
+  if (cmake === undefined) return false;
+  return (await readRegular(path.join(dir, "prj.conf"), 1024 * 1024).catch(() => undefined)) !== undefined || /find_package\s*\(\s*Zephyr\b/i.test(cmake.slice(0, SCAN_BYTES));
+}
+
+/**
+ * Whether "Arduino" in the person's words can be the maker of their board (Zephyr runs on many of those), not the way
+ * the code is to be written: "an Arduino sketch", "the Arduino IDE" and "move it to Arduino" ask for the latter.
+ */
+export const arduinoIsABoard = (texts: string[]): boolean =>
+  !/\.ino\b|\barduino[- ](?:sketch(?:es)?|ide|cli|code|core|framework|librar(?:y|ies)|program|project|language)\b|\b(?:in|into|to|as|using) (?:an? )?arduino(?=\s*(?:[.,;:!?)]|instead\b|$))/im.test(texts.join("\n"));
+
 /**
  * What the files of a folder say it is, where it is not a Zephyr project: one of Deployable's own bare-metal
  * starters ("starter"), or a project of another framework. Read from file names, the project's build file and the
@@ -101,10 +115,8 @@ export async function frameworkOfFolder(dir: string): Promise<{ starter?: string
       return { starter: pack?.id ?? "a bare-metal starter" };
     }
   }
-  if (has("CMakeLists.txt") && has("prj.conf")) return undefined;
+  if (await isZephyrFolder(dir)) return undefined;
   const cmake = has("CMakeLists.txt") ? ((await readRegular(path.join(dir, "CMakeLists.txt"), 1024 * 1024)) ?? "").slice(0, SCAN_BYTES) : "";
-  // A Zephyr project whose prj.conf is not written yet is still Zephyr's.
-  if (/find_package\s*\(\s*Zephyr\b/i.test(cmake)) return undefined;
   const folders = ["src", "main", "Core/Src", "Src"];
   const inFolders = await Promise.all(folders.map(async (f) => (await names(path.join(dir, f))).map((n) => `${f}/${n}`)));
   const src = [...top, ...inFolders.flat()];

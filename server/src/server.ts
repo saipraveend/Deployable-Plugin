@@ -43,12 +43,12 @@ import { artifactsIn, insideProject } from "./workspace.js";
 import { LinkRefused, canvasPathForRead, privateDir, readRegular, realInside, within, writeInside, writePrivate } from "./safefs.js";
 import { boundedTest } from "./bounded.js";
 import { DATA_MARK, DATA_NOTE, cleanOutput, endOf, plainLine, unmarked } from "./clean.js";
-import { buildClause, carryOnLines, codeOf, frameworkNamed, frameworkOf, frameworkOfFolder, runsHere, wantsZephyr, written } from "./framework.js";
+import { arduinoIsABoard, buildClause, carryOnLines, codeOf, frameworkNamed, frameworkOf, frameworkOfFolder, isZephyrFolder, runsHere, wantsZephyr, written } from "./framework.js";
 import { NOT_SUPPORTED, PRETEND_SENSOR_NAMES, boardToName, contextAsks, hostLimits, installWith, missingToolsLimit, nearBoards, noCompiler, noResultFor, notSupportedText, reachOf, requirementReach, runToolsMissing, unknownBoard, unmodelledInputs, unmodelledInputsText, unmodelledNames, unseenSettings, unseenSettingsText, zephyrInstallLimit, zephyrTreeLimit } from "./support.js";
 import { qemuMachines } from "./simulate.js";
 import { WorkspaceStore } from "./workspace.js";
 
-export const BRIDGE_VERSION = "0.9.1";
+export const BRIDGE_VERSION = "0.9.2";
 /**
  * The protocol this bench speaks. A studio states the number it needs and
  * does not start a run on a bench below it. Raise both together whenever the conductor comes to rely on
@@ -427,9 +427,16 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
   /**
    * What a folder's own files say it is, kept in the project's record where the plan took it for Zephyr (the person
    * named no framework): the page then shows the framework and no simulated-run stage. Returns a line saying so,
-   * empty where nothing changed. A framework the person named themselves is never changed by this.
+   * empty where nothing changed. A framework the person named themselves is never changed by this,
+   * but for "Arduino" where the files are Zephyr's: that word is also the maker of the board.
    */
   const noteFramework = async (dir: string, found: Awaited<ReturnType<typeof frameworkOfFolder>>): Promise<string> => {
+    if (await isZephyrFolder(dir)) {
+      const target = await readTarget(dir);
+      if (target.framework !== "arduino") return "";
+      try { await writeTarget(dir, { ...target, framework: "zephyr" }, opts.workspaceDir); } catch { return ""; }
+      return "This folder holds a Zephyr project, and the plan had taken it for an Arduino sketch from the request's words: it is now recorded as Zephyr.";
+    }
     // A file that only hints at a framework (a main.py, an included header) is not enough to change the record by.
     const id = found?.starter ? "baremetal" : found?.framework?.weak ? undefined : found?.framework?.id;
     if (!id) return "";
@@ -1892,8 +1899,11 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // Where they name none, the folder's own files can show one: a project that is already PlatformIO's, or
         // Deployable's bare-metal starter, is planned as what it is. Words that ask for Zephyr are never overruled.
         const words = [request, ...(answers ?? []).map((a) => a.answer)];
-        const inFolder = frameworkOf(words) || wantsZephyr(words) ? undefined : await frameworkOfFolder(dir).catch(() => undefined);
-        const other = frameworkOf(words) ?? (inFolder?.framework?.weak ? undefined : inFolder?.framework) ?? (inFolder?.starter ? { ...frameworkNamed("baremetal")!, words: `Deployable's bare-metal starter ${inFolder.starter}`, fromFiles: true } : undefined);
+        // "Arduino" is the maker of many boards Zephyr runs on: where the folder already holds a Zephyr project, it names the board.
+        const said = frameworkOf(words);
+        const asked = said?.id === "arduino" && arduinoIsABoard(words) && (await isZephyrFolder(dir)) ? undefined : said;
+        const inFolder = asked || wantsZephyr(words) ? undefined : await frameworkOfFolder(dir).catch(() => undefined);
+        const other = asked ?? (inFolder?.framework?.weak ? undefined : inFolder?.framework) ?? (inFolder?.starter ? { ...frameworkNamed("baremetal")!, words: `Deployable's bare-metal starter ${inFolder.starter}`, fromFiles: true } : undefined);
         const runs = runsHere(other);
         // A Zephyr board is settled into the one name a build takes: a person says "ESP32 DevKitC", and Zephyr wants
         // esp32_devkitc/esp32/procpu. A board of another framework is named as its own tools name it.
@@ -2018,6 +2028,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           if (other && !sketch) return text(`NOT SUPPORTED BY DEPLOYABLE: a simulated run of ${codeOf(other)} (${found?.framework ? `this folder holds ${other.words}` : "the plan found it in the person's words"}).\nDeployable simulates Zephyr applications and Arduino sketches only. Nothing was run or recorded.\nCARRY ON: ${buildClause(other, "build")}; program the board with flash when it is plugged into this computer and the person allows it; read what the board prints with serial_capture and attach it with requirement_link; judge a logic-analyser capture with recording; record what the person sees at the board with requirement_witness. Record no simulated result, and tell the person nothing is decided until the code has run on their board.${recorded}`);
           if (!sketch) return text(target.framework === "arduino" ? `There is no sketch to run yet in ${dir}. Write ${path.basename(dir)}.ino there, with setup() and loop(), then call verify.` : `There is no code to run yet in ${dir}. Write CMakeLists.txt, prj.conf and src/main.c there, then call verify.`, true);
         }
+        // It is run and built as the Zephyr project it is, so the page has to show it as one too.
+        if (!sketch) await noteFramework(dir, undefined);
         const progress = progressOf(extra as Extra);
         // The simulated run needs Zephyr itself and nothing of the board's: the board's own modules are fetched by
         // the board build, so a failed fetch is reported there and does not stop the run.
@@ -2302,7 +2314,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       inputSchema: { project, open: z.boolean().optional().describe("Open the page in the person's browser when this machine has one. Default true") },
       annotations: ACT,
     },
-    ({ project, open }) => guard(async () => { const dir = await dirOf(resolve(project)); const [account, live] = await Promise.all([traceAccount(dir), liveAccount(dir, TRACE_WAIT_MS)]); return text(`${await resultPage(resolve(project), open)}${account}${live}`); }),
+    ({ project, open }) => guard(async () => { const dir = await dirOf(resolve(project)); if (await isZephyrFolder(dir)) await noteFramework(dir, undefined); const [account, live] = await Promise.all([traceAccount(dir), liveAccount(dir, TRACE_WAIT_MS)]); return text(`${await resultPage(resolve(project), open)}${account}${live}`); }),
   );
 
   server.registerTool(
