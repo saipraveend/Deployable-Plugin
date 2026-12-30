@@ -1,0 +1,210 @@
+{
+  "kind": "typed commands and timing on a named board",
+  "prompt": "Zephyr firmware for my nucleo_g431rb. The green LED blinks with a period of 1000 ms, half on, half off. Over the serial console I can type: \"rate 400\" sets the period to 400 ms (anything from 100 to 5000), \"stop\" switches the LED off, \"start\" lets it blink again, \"status\" prints \"rate=400 running\" or \"rate=400 stopped\". It answers OK to rate, start and stop, and ERR to anything else or a rate out of range. The blue user button does the same as stop and start in turn. Put it in blinker/.",
+  "project": "blinker",
+  "board": "nucleo_g431rb",
+  "runs": [
+    {
+      "seconds": 20,
+      "inputs": [
+        {
+          "name": "console",
+          "atMs": 4000,
+          "text": "rate 400"
+        },
+        {
+          "name": "console",
+          "atMs": 8000,
+          "text": "status"
+        },
+        {
+          "name": "console",
+          "atMs": 9000,
+          "text": "stop"
+        },
+        {
+          "name": "console",
+          "atMs": 11000,
+          "text": "status"
+        },
+        {
+          "name": "console",
+          "atMs": 12000,
+          "text": "start"
+        },
+        {
+          "name": "console",
+          "atMs": 16000,
+          "text": "rate 50"
+        },
+        {
+          "name": "console",
+          "atMs": 17000,
+          "text": "hello"
+        },
+        {
+          "name": "console",
+          "atMs": 18000,
+          "text": "rate 5001"
+        }
+      ],
+      "checks": [
+        {
+          "says": "1000 ms at the start",
+          "pin": "led0",
+          "measure": "period_ms",
+          "toMs": 3950,
+          "expect": 1000
+        },
+        {
+          "says": "half on",
+          "pin": "led0",
+          "measure": "duty_percent",
+          "toMs": 3950,
+          "expect": 50
+        },
+        {
+          "says": "rate 400",
+          "pin": "led0",
+          "measure": "period_ms",
+          "fromMs": 4900,
+          "toMs": 8900,
+          "expect": 400
+        },
+        {
+          "says": "status, running",
+          "line": "rate=400 running",
+          "measure": "count",
+          "fromMs": 8000,
+          "toMs": 8900,
+          "expect": 1
+        },
+        {
+          "says": "stop",
+          "pin": "led0",
+          "measure": "changes",
+          "fromMs": 9500,
+          "toMs": 11900,
+          "expect": 0
+        },
+        {
+          "says": "stopped means off",
+          "pin": "led0",
+          "measure": "level",
+          "atMs": 10500,
+          "expect": 0
+        },
+        {
+          "says": "status, stopped",
+          "line": "rate=400 stopped",
+          "measure": "count",
+          "fromMs": 11000,
+          "toMs": 11900,
+          "expect": 1
+        },
+        {
+          "says": "start blinks again at the same rate",
+          "pin": "led0",
+          "measure": "period_ms",
+          "fromMs": 12900,
+          "toMs": 15900,
+          "expect": 400
+        },
+        {
+          "says": "OK three times",
+          "line": "\\bOK\\b",
+          "measure": "count",
+          "expect": 3
+        },
+        {
+          "says": "ERR to 50, hello and 5001",
+          "line": "\\bERR\\b",
+          "measure": "count",
+          "fromMs": 16000,
+          "expect": 3
+        },
+        {
+          "says": "a refused rate changes nothing",
+          "pin": "led0",
+          "measure": "period_ms",
+          "fromMs": 16500,
+          "toMs": 19900,
+          "expect": 400
+        }
+      ]
+    },
+    {
+      "seconds": 10,
+      "inputs": [
+        {
+          "name": "sw0",
+          "atMs": 3000,
+          "active": true
+        },
+        {
+          "name": "sw0",
+          "atMs": 3002,
+          "active": false
+        },
+        {
+          "name": "sw0",
+          "atMs": 3004,
+          "active": true
+        },
+        {
+          "name": "sw0",
+          "atMs": 3006,
+          "active": false
+        },
+        {
+          "name": "sw0",
+          "atMs": 3009,
+          "active": true
+        },
+        {
+          "name": "sw0",
+          "atMs": 3011,
+          "active": false
+        },
+        {
+          "name": "sw0",
+          "atMs": 3013,
+          "active": true
+        },
+        {
+          "name": "sw0",
+          "atMs": 3163,
+          "active": false
+        },
+        {
+          "name": "sw0",
+          "atMs": 6000,
+          "active": true
+        },
+        {
+          "name": "sw0",
+          "atMs": 6150,
+          "active": false
+        }
+      ],
+      "checks": [
+        {
+          "says": "the button stops it, bounce ignored",
+          "pin": "led0",
+          "measure": "changes",
+          "fromMs": 3500,
+          "toMs": 5900,
+          "expect": 0
+        },
+        {
+          "says": "and starts it again",
+          "pin": "led0",
+          "measure": "period_ms",
+          "fromMs": 6900,
+          "toMs": 9900,
+          "expect": 1000
+        }
+      ]
+    }
+  ]
+}
