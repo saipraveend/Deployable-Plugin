@@ -55,6 +55,7 @@ describe("the chip makers' own servers", () => {
       expect(p.description).toContain("not by Deployable");
       expect(p.description).toContain("What you ask goes to");
       expect(read("makers/README.md")).toContain(`\`${p.name}\``);
+      if (m.signIn) for (const url of Object.values(m.servers!)) expect(read("makers/README.md")).toContain(`\`${url}\``);
     }
     for (const m of known) for (const url of Object.values(m.servers!)) expect(url).toMatch(/^https:\/\//);
   });
@@ -65,6 +66,9 @@ describe("the chip makers' own servers", () => {
     expect(nordic).toContain("claude mcp add --transport http nordic https://aidev.nordicsemi.com/mcp");
     expect(nordic).toContain("What is asked goes to Nordic Semiconductor");
     expect(nordic).not.toContain("connect: true");
+    // A browser session has no /mcp to sign in with; a server that wants no account needs no connector.
+    expect(nordic).toContain("adds a custom connector with https://aidev.nordicsemi.com/mcp");
+    expect(howToAdd("ek_ra6m4")).not.toContain("custom connector");
     const renesas = howToAdd("ek_ra6m4");
     expect(renesas).toContain("ask the person whether questions about this chip may be sent to Renesas");
     expect(renesas).toContain("connect: true");
@@ -91,6 +95,7 @@ describe("what a plan says of the chip's maker", () => {
     const first = await makerLine(home, "nrf52840dk/nrf52840", none);
     expect(first).toContain("THE CHIP'S MAKER: Nordic Semiconductor");
     expect(first).toContain("/plugin install nordic-docs@deployable");
+    expect(first).toContain("claude.ai/customize/connectors");
     expect(first).toContain("Nothing waits for it.");
     expect(first.trim().split("\n")).toHaveLength(1);
     expect(await makerLine(home, "nrf52dk/nrf52832", none)).toBe("");

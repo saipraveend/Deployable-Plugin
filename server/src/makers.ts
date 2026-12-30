@@ -117,10 +117,13 @@ export const canAsk = (m: Maker) => Boolean(m.servers && !m.signIn);
 /** The knowledge sources that stand for a maker's servers. */
 export const sourcesOf = (m: Maker): SourceConfig[] => Object.entries(m.servers ?? {}).map(([id, url]) => ({ id, vendor: m.name, appliesTo: m.chips, url, ...(m.updates ? { updates: m.updates } : {}) }));
 
+/** In a browser session a person cannot sign in through /mcp: there the server is a connector of their account. */
+const onTheWeb = (m: Maker) => m.servers && m.signIn ? ` In Claude Code on the web instead: at claude.ai/customize/connectors the person connects the maker's own entry, or adds a custom connector with ${Object.values(m.servers).join(" and ")}, and starts a new session.` : "";
+
 /** How the person adds a maker's server to Claude Code. */
 function adding(m: Maker): string {
   if (!m.servers) return `${m.own!}.`;
-  return `the person types /plugin install ${pluginOf(m)}@deployable${m.signIn ? `, then /mcp to sign in (${m.signIn})` : ""}. Without this plugin's marketplace, in a terminal: ${Object.entries(m.servers).map(([name, url]) => `claude mcp add --transport http ${name} ${url}`).join(" ; ")}`;
+  return `the person types /plugin install ${pluginOf(m)}@deployable${m.signIn ? `, then /mcp to sign in (${m.signIn})` : ""}. Without this plugin's marketplace, in a terminal: ${Object.entries(m.servers).map(([name, url]) => `claude mcp add --transport http ${name} ${url}`).join(" ; ")}.${onTheWeb(m)}`;
 }
 
 /** What is told where a maker's documentation is asked for and no source has it. */
@@ -146,6 +149,6 @@ export async function makerLine(home: string, target: string, connected: (m: Mak
   try { const was = JSON.parse((await readRegular(file, 64 * 1024)) ?? "{}") as unknown; if (was && typeof was === "object" && !Array.isArray(was)) said = was as Record<string, string>; } catch { /* written anew */ }
   if (said[m.id]) return "";
   try { await privateDir(home); await writePrivate(file, `${JSON.stringify({ ...said, [m.id]: new Date().toISOString().slice(0, 10) }, null, 2)}\n`); } catch { return ""; }
-  const how = canAsk(m) ? `it needs no account, and on their yes knowledge_search with connect: true asks it from then on` : m.servers ? `/plugin install ${pluginOf(m)}@deployable, then /mcp to sign in with ${m.signIn}` : m.own!;
+  const how = canAsk(m) ? `it needs no account, and on their yes knowledge_search with connect: true asks it from then on` : m.servers ? `/plugin install ${pluginOf(m)}@deployable, then /mcp to sign in with ${m.signIn}.${onTheWeb(m).replace(/\.$/, "")}` : m.own!;
   return `\n\nTHE CHIP'S MAKER: ${m.name} runs ${m.servers ? "a documentation server" : "tools"} of its own for coding agents (${m.has}). Unless its tools are among yours already, tell the person once, in a sentence, that they can add it if they like: ${how}. What is asked then goes to ${m.name}. Nothing waits for it.`;
 }

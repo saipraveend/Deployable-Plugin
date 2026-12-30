@@ -20,6 +20,27 @@ To add one, in Claude Code, with this repository's marketplace added:
 
 Then `/mcp` shows the server and, where it wants an account, signs you in.
 
+## In Claude Code on the web
+
+- **No account wanted (Renesas, Microchip):** nothing to add. Tell Claude it may ask that maker, and Deployable does.
+- **An account wanted:** open [claude.ai/customize/connectors](https://claude.ai/customize/connectors) and connect the maker's own entry if it is listed, or add a custom connector with the address below. Sign in there, then start a new session. We have not gone through these sign-ins.
+
+| Maker | Address |
+|---|---|
+| Nordic Semiconductor | `https://aidev.nordicsemi.com/mcp` |
+| Espressif | `https://mcp.espressif.com/docs` |
+| NXP | `https://mcp.gw.ext.nxp.com/mcp` |
+| Silicon Labs | `https://silabs.mcp.kapa.ai` |
+| The Zephyr project | `https://zephyrproject.mcp.kapa.ai` |
+
+Look at who publishes an entry before you add it: "Zephyr" is also the name of a test management tool and of a web hosting service, which have nothing to do with the Zephyr RTOS.
+
+## Why Deployable does not require them
+
+A plugin that another one depends on is always installed with it. Everyone would then get every maker's server, with its sign-in, whatever their chip. Deployable instead names the one that fits your chip, once, and uses its tools when they are there.
+
+## Makers with their own installer
+
 Two makers install their own way:
 
 - **ST**: [STM32Cube for Agentic AI](https://dev.st.com/stm32cube-agentic-ai/stm32cube-agentic-ai-start/agent-install.html), an installer of ST's own.

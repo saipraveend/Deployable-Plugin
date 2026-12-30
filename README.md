@@ -16,7 +16,13 @@ Beta 0.9.0 · Linux, or Windows with WSL · free and open source, [Apache-2.0](L
 claude plugin install deployable --marketplace saipraveend/deployable-plugin && claude "Write firmware that blinks an LED twice a second and prints a counter once a second. I don't have a board yet, so run it on simulated pins."
 ```
 
-**In your browser, with nothing to install.** [Open it in Claude Code on the web](https://claude.ai/code?repositories=saipraveend/Deployable-Plugin&prompt=Use%20the%20Deployable%20plugin%20from%20github.com%2Fsaipraveend%2FDeployable-Plugin.%20Write%20firmware%20that%20blinks%20an%20LED%20twice%20a%20second%20and%20prints%20a%20counter%20once%20a%20second.%20I%20don%27t%20have%20a%20board%20yet%2C%20so%20run%20it%20on%20simulated%20pins.). The first request is already typed. If the page says "Start from scratch", choose `saipraveend/Deployable-Plugin` there first, or the plugin is not loaded.
+**In your browser, for your own projects.** Set it up once:
+
+1. Open [claude.ai/customize/plugins](https://claude.ai/customize/plugins), add the marketplace `saipraveend/deployable-plugin`, and turn **deployable** on.
+2. Start a new session at [claude.ai/code](https://claude.ai/code) and choose **your own** GitHub repository, a new empty one if you like. Your firmware is saved there.
+3. Say what your device should do.
+
+**Only want a look?** [Try one example in your browser](https://claude.ai/code?repositories=saipraveend/Deployable-Plugin&prompt=Use%20the%20Deployable%20plugin%20from%20github.com%2Fsaipraveend%2FDeployable-Plugin.%20Write%20firmware%20that%20blinks%20an%20LED%20twice%20a%20second%20and%20prints%20a%20counter%20once%20a%20second.%20I%20don%27t%20have%20a%20board%20yet%2C%20so%20run%20it%20on%20simulated%20pins.). It opens on this plugin's own repository, where you cannot save your work: ask Claude to send you the files. If the page says "Start from scratch", choose `saipraveend/Deployable-Plugin` there first, or the plugin is not loaded.
 
 You need [Claude Code](https://code.claude.com/docs/en/setup) 2.1.292 or newer, [Node.js](https://nodejs.org) 20 or newer, `git`, `curl` and a C compiler (`gcc`). No board, no Zephyr, no Arduino IDE. The first run sets up about 1 GB on your disk, once.
 
@@ -46,13 +52,15 @@ Paste these one at a time:
 | **Terminal, before version 2.1.275** | In your shell, not in Claude: `claude plugin marketplace add saipraveend/deployable-plugin`, then `claude plugin install deployable@deployable`. |
 | **VS Code extension** | Paste `vscode://anthropic.claude-code/install-plugin?plugin=deployable&marketplace=saipraveend/deployable-plugin` into your browser's address bar, or type `/plugins`. On the **Marketplaces** tab add `saipraveend/deployable-plugin`, then install **deployable** on the **Plugins** tab. |
 | **Desktop app**, Code tab | Add it once in a terminal as above. It then shows under **+** → **Plugins**. |
-| **Claude Code on the web** | Open [claude.ai/customize/plugins](https://claude.ai/customize/plugins), add the marketplace `saipraveend/deployable-plugin`, turn **deployable** on, and start a new session. |
+| **Claude Code on the web** | The three browser steps under [Start](#start). A plugin installed on your computer is not in your browser sessions. |
 
 We ran the terminal steps. The other rows follow [Claude Code's own guide](https://code.claude.com/docs/en/discover-plugins).
 
 </details>
 
 ## What you can ask for
+
+**There is no command to learn.** Say what the device should do, and Claude uses Deployable by itself. To call it by name, start your request with `/deployable:firmware`. Name your board or say you have none, name the parts, and give numbers ("twice a second", "above 28 °C"): the simulated run is measured against them.
 
 | You want | Say something like |
 |---|---|
@@ -125,7 +133,7 @@ These makers run documentation servers that Claude can question. Add the one for
 | Silicon Labs (EFR32, SiWx) | `/plugin install silabs-docs@deployable` | as its page shows |
 | Any chip: Zephyr's own | `/plugin install zephyr-docs@deployable` | as its page shows |
 
-Then `/reload-plugins`, and `/mcp` to sign in where an account is wanted. ST and Texas Instruments have their own installers: [makers/README.md](makers/README.md).
+Then `/reload-plugins`, and `/mcp` to sign in where an account is wanted. **In your browser** `/plugin install` is not the way: [makers/README.md](makers/README.md#in-claude-code-on-the-web) has the steps. None of these is needed, so Deployable does not install them for you: Claude tells you once which one fits your chip. ST and Texas Instruments have their own installers: [makers/README.md](makers/README.md).
 
 </details>
 
