@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use Deployable in your work, please credit it as below."
+title: "Deployable"
+abstract: "A Claude Code plugin that writes firmware, runs it on simulated pins and measures what was asked for."
+type: software
+authors:
+  - given-names: "Saipraveen"
+    alias: "saipraveend"
+    website: "https://github.com/saipraveend"
+license: Apache-2.0
+url: "https://deployable.tech"
+repository-code: "https://github.com/saipraveend/deployable-plugin"

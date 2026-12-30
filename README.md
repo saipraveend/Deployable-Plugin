@@ -214,6 +214,12 @@ Either way, start a new session afterwards: an open one keeps the version it beg
 
 **More:** [everything in detail](docs/DETAILS.md) · [the chip makers' servers](makers/README.md) · [security and privacy](SECURITY.md) · [working on the plugin](CONTRIBUTING.md)
 
+## Licence and credit
+
+Deployable is made by [Saipraveen](https://github.com/saipraveend), under the [Apache License 2.0](LICENSE). You may use, change and share it, at work too. If you pass on a copy, or something built from it, keep the licence and the [NOTICE](NOTICE) that names its author.
+
+If you only use it, credit is not required, but it is welcome: "Made with [Deployable](https://deployable.tech) by Saipraveen". To cite it, use **Cite this repository** on GitHub.
+
 ---
 
 <sub>**Disclaimer.** Deployable is a personal project, made to experiment with generating firmware with Claude. It is not connected to my professional work, and it does not represent the views of, and is not sponsored or endorsed by, any employer of mine, past or present. It is also not affiliated with Anthropic or with the chip makers named here. The software is provided "as is", without warranty, under the [Apache License 2.0](LICENSE): check all firmware yourself before you use it on real hardware.</sub>
