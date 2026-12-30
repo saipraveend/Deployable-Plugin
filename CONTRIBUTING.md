@@ -29,6 +29,6 @@ npm run skill         # copies the plugin's skill to .claude/skills
   carry on (`server/src/support.ts`). It is not reported as an error.
 - Write messages and comments in plain words and short sentences, as the code already does. Comments say why.
 - Do not put a name of a person, a path in your home folder, a token or a key in a commit. Test data that needs a
-  path uses a made-up one.
+  path uses a made-up one. The author's name stands in `NOTICE`, `CITATION.cff` and the README's credit, and nowhere else.
 
-By contributing you agree that your work is under the repository's licence, Apache-2.0 ([LICENSE](LICENSE)).
+By contributing you agree that your work is under the repository's licence, Apache-2.0 ([LICENSE](LICENSE)). `plugin/NOTICE` is a copy of [NOTICE](NOTICE): change them together.
