@@ -16,15 +16,15 @@ Beta 0.10.0 · Linux, or Windows with WSL · free and open source, [Apache-2.0](
 claude plugin install deployable --marketplace saipraveend/deployable-plugin && claude "Write firmware that blinks an LED twice a second and prints a counter once a second. I don't have a board yet, so run it on simulated pins."
 ```
 
-**In your browser, for your own projects.** Set it up once:
+**In your browser.** Nothing to install, and you do steps 1 and 2 once:
 
-1. Open [claude.ai/customize/plugins](https://claude.ai/customize/plugins), add the marketplace `saipraveend/deployable-plugin`, and turn **deployable** on.
-2. Start a new session at [claude.ai/code](https://claude.ai/code) and choose **your own** GitHub repository, a new empty one if you like. Your firmware is saved there.
-3. Say what your device should do.
+1. Open [claude.ai/customize/plugins](https://claude.ai/customize/plugins), signed in with your own Claude account. Choose **Add**, then **Add marketplace**, and paste `saipraveend/deployable-plugin`.
+2. Select **deployable**, then **Add**.
+3. [Open the example](https://claude.ai/code?prompt=Use%20the%20Deployable%20plugin%20%28if%20you%20don%27t%20have%20it%2C%20stop%20and%20tell%20me%29.%20Write%20firmware%20that%20blinks%20an%20LED%20twice%20a%20second%20and%20prints%20a%20counter%20once%20a%20second.%20I%20don%27t%20have%20a%20board%20yet%2C%20so%20run%20it%20on%20simulated%20pins.), or start a new session at [claude.ai/code](https://claude.ai/code) and say what your device should do. Where it asks for a repository, choose **Start from scratch** to try it, or your own GitHub repository to keep the work there.
 
-**Only want a look?** [Try one example in your browser](https://claude.ai/code?repositories=saipraveend/Deployable-Plugin&prompt=Use%20the%20Deployable%20plugin%20from%20github.com%2Fsaipraveend%2FDeployable-Plugin.%20Write%20firmware%20that%20blinks%20an%20LED%20twice%20a%20second%20and%20prints%20a%20counter%20once%20a%20second.%20I%20don%27t%20have%20a%20board%20yet%2C%20so%20run%20it%20on%20simulated%20pins.). It opens on this plugin's own repository, where you cannot save your work: ask Claude to send you the files. If the page says "Start from scratch", choose `saipraveend/Deployable-Plugin` there first, or the plugin is not loaded.
+When you start from scratch, ask Claude to send you the files before you leave: nothing else keeps them. This needs a Claude plan that includes Claude Code on the web (Pro, Max, Ultra, Team or Enterprise). In a team, an owner may have to allow the plugin.
 
-You need [Claude Code](https://code.claude.com/docs/en/setup) 2.1.292 or newer, [Node.js](https://nodejs.org) 20 or newer, `git`, `curl` and a C compiler (`gcc`). No board, no Zephyr, no Arduino IDE. The first run sets up about 1 GB on your disk, once.
+**On your computer**, you need [Claude Code](https://code.claude.com/docs/en/setup) 2.1.292 or newer, [Node.js](https://nodejs.org) 20 or newer, `git`, `curl` and a C compiler (`gcc`). No board, no Zephyr, no Arduino IDE. The first run sets up about 1 GB on your disk, once.
 
 <details>
 <summary><b>Install from inside Claude Code</b></summary>
@@ -51,7 +51,7 @@ Paste these one at a time:
 | **Terminal** (also inside JetBrains) | The three steps above. |
 | **Terminal, before version 2.1.275** | In your shell, not in Claude: `claude plugin marketplace add saipraveend/deployable-plugin`, then `claude plugin install deployable@deployable`. |
 | **VS Code extension** | Paste `vscode://anthropic.claude-code/install-plugin?plugin=deployable&marketplace=saipraveend/deployable-plugin` into your browser's address bar, or type `/plugins`. On the **Marketplaces** tab add `saipraveend/deployable-plugin`, then install **deployable** on the **Plugins** tab. |
-| **Desktop app**, Code tab | Add it once in a terminal as above. It then shows under **+** → **Plugins**. |
+| **Desktop app**, Code tab | Add it to your account with the browser steps under [Start](#start), or once in a terminal as above. |
 | **Claude Code on the web** | The three browser steps under [Start](#start). A plugin installed on your computer is not in your browser sessions. |
 
 We ran the terminal steps. The other rows follow [Claude Code's own guide](https://code.claude.com/docs/en/discover-plugins).
@@ -148,11 +148,14 @@ Then `/reload-plugins`, and `/mcp` to sign in where an account is wanted. **In y
 Try Deployable, a Claude Code plugin that writes firmware and measures whether it does what you asked.
 You don't need a board.
 
+In your browser, with nothing to install: follow the three steps at https://deployable.tech/#browser
+
+On your computer:
 1. In Claude Code, paste:  /plugin install deployable --marketplace saipraveend/deployable-plugin
 2. Then paste:             /reload-plugins
 3. Then ask:               Write firmware that blinks an LED twice a second and prints a counter once a second. I don't have a board yet, so run it on simulated pins.
 
-It needs Linux, or Windows with WSL, and Node.js 20 or newer.
+On your computer it needs Linux, or Windows with WSL, and Node.js 20 or newer.
 The first run sets up about 1 GB on your disk, once.
 Guide and pictures: https://github.com/saipraveend/deployable-plugin
 ```
