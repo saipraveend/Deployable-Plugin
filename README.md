@@ -6,17 +6,13 @@
 
 <sub>A real run, replayed: an Arduino sketch with Adafruit's own display library, on simulated pins. Request: "A room temperature lamp for my Arduino Uno. Show the temperature on a small OLED and as a colour on a ring of 12 LEDs, blue when cold and red when hot. A button switches between Celsius and Fahrenheit."</sub>
 
-Beta 0.10.0 · Linux, or Windows with WSL · free and open source, [Apache-2.0](LICENSE)
+Beta 0.10.0 · in your browser, or on Linux and Windows with WSL · free and open source, [Apache-2.0](LICENSE)
 
 ## Start
 
-**On your computer.** Paste this into a terminal, in the folder where you keep your projects:
+### In your browser
 
-```bash
-claude plugin install deployable --marketplace saipraveend/deployable-plugin && claude "Write firmware that blinks an LED twice a second and prints a counter once a second. I don't have a board yet, so run it on simulated pins."
-```
-
-**In your browser.** Nothing to install, and you do steps 1 and 2 once:
+Nothing to install. You do steps 1 and 2 once:
 
 1. Open [claude.ai/customize/plugins](https://claude.ai/customize/plugins), signed in with your own Claude account. Choose **Add**, then **Add marketplace**, and paste `saipraveend/deployable-plugin`.
 2. Select **deployable**, then **Add**.
@@ -24,7 +20,15 @@ claude plugin install deployable --marketplace saipraveend/deployable-plugin && 
 
 When you start from scratch, ask Claude to send you the files before you leave: nothing else keeps them. This needs a Claude plan that includes Claude Code on the web (Pro, Max, Ultra, Team or Enterprise). In a team, an owner may have to allow the plugin.
 
-**On your computer**, you need [Claude Code](https://code.claude.com/docs/en/setup) 2.1.292 or newer, [Node.js](https://nodejs.org) 20 or newer, `git`, `curl` and a C compiler (`gcc`). No board, no Zephyr, no Arduino IDE. The first run sets up about 1 GB on your disk, once.
+### On your computer
+
+Paste this into a terminal, in the folder where you keep your projects. It installs the plugin, then starts with an example:
+
+```bash
+claude plugin install deployable --marketplace saipraveend/deployable-plugin && claude "Write firmware that blinks an LED twice a second and prints a counter once a second. I don't have a board yet, so run it on simulated pins."
+```
+
+You need [Claude Code](https://code.claude.com/docs/en/setup) 2.1.292 or newer, [Node.js](https://nodejs.org) 20 or newer, `git`, `curl` and a C compiler (`gcc`). No board, no Zephyr, no Arduino IDE. The first run sets up about 1 GB on your disk, once.
 
 <details>
 <summary><b>Install from inside Claude Code</b></summary>
@@ -48,11 +52,11 @@ Paste these one at a time:
 
 | Where you use Claude Code | How to add Deployable |
 |---|---|
-| **Terminal** (also inside JetBrains) | The three steps above. |
+| **Terminal** (also inside JetBrains) | The commands above. |
 | **Terminal, before version 2.1.275** | In your shell, not in Claude: `claude plugin marketplace add saipraveend/deployable-plugin`, then `claude plugin install deployable@deployable`. |
 | **VS Code extension** | Paste `vscode://anthropic.claude-code/install-plugin?plugin=deployable&marketplace=saipraveend/deployable-plugin` into your browser's address bar, or type `/plugins`. On the **Marketplaces** tab add `saipraveend/deployable-plugin`, then install **deployable** on the **Plugins** tab. |
 | **Desktop app**, Code tab | Add it to your account with the browser steps under [Start](#start), or once in a terminal as above. |
-| **Claude Code on the web** | The three browser steps under [Start](#start). A plugin installed on your computer is not in your browser sessions. |
+| **Claude Code on the web** | The browser steps under [Start](#start). A plugin installed only on your computer is not in your browser sessions. |
 
 We ran the terminal steps. The other rows follow [Claude Code's own guide](https://code.claude.com/docs/en/discover-plugins).
 
@@ -186,6 +190,7 @@ claude plugin install deployable@deployable --scope project
 
 | You see | Do this |
 |---|---|
+| Claude says it does not have Deployable | Add it with the steps under [Start](#start), then start a **new** session: one that was already open does not get it. |
 | `/plugin` or `--marketplace` is not understood | Update Claude Code with `claude update`. |
 | `deployable` is not in `/mcp`, or failed | Run `node --version` in the shell you start Claude Code from. It must say 20 or higher. Then restart Claude Code. |
 | It asks for a compiler or another tool | Run the one command Claude shows, then say "carry on". |
@@ -193,8 +198,19 @@ claude plugin install deployable@deployable --scope project
 | `NOT SUPPORTED BY DEPLOYABLE` | Not an error. It names what cannot be checked, and Claude carries on without claiming a result. |
 | Anything else | [Open an issue](https://github.com/saipraveend/deployable-plugin/issues/new/choose) with your request as you typed it. |
 
-**Update:** `claude plugin marketplace update deployable`, then `claude plugin update deployable@deployable`.
-**Remove:** `claude plugin uninstall deployable@deployable`, and delete `~/.deployable` to free the disk space.
+## Updates
+
+**On your computer it does not update by itself** until you turn that on, once: type `/plugin` in Claude Code, open the **Marketplaces** tab, select **deployable** and turn auto-update on. New versions are then fetched when you start Claude Code. To update by hand:
+
+```bash
+claude plugin marketplace update deployable && claude plugin update deployable@deployable
+```
+
+**In your browser**, new versions reach your Claude account after they sync from GitHub. To get one now, open [your plugins](https://claude.ai/customize/plugins) and choose **Check for updates** for the marketplace. **Sync automatically** can be turned on there too.
+
+Either way, start a new session afterwards: an open one keeps the version it began with.
+
+**Remove it** with `claude plugin uninstall deployable@deployable`, and delete `~/.deployable` to free the disk space.
 
 **More:** [everything in detail](docs/DETAILS.md) · [the chip makers' servers](makers/README.md) · [security and privacy](SECURITY.md) · [working on the plugin](CONTRIBUTING.md)
 
