@@ -6,7 +6,7 @@
 
 <sub>A real run, replayed: an Arduino sketch with Adafruit's own display library, on simulated pins. Request: "A room temperature lamp for my Arduino Uno. Show the temperature on a small OLED and as a colour on a ring of 12 LEDs, blue when cold and red when hot. A button switches between Celsius and Fahrenheit."</sub>
 
-Beta 0.9.0 · Linux, or Windows with WSL · free and open source, [Apache-2.0](LICENSE)
+Beta 0.10.0 · Linux, or Windows with WSL · free and open source, [Apache-2.0](LICENSE)
 
 ## Start
 
@@ -73,11 +73,13 @@ We ran the terminal steps. The other rows follow [Claude Code's own guide](https
 
 ## What happens
 
-1. **You agree on a short list.** Claude turns your words into requirements and shows which words each one came from.
-2. **It writes or changes the code**, and runs it on simulated pins with the buttons pressed, the sensors warmed and the commands typed.
+1. **Claude builds it**, with the design, libraries and look it thinks best. It asks only where a wrong guess would waste your work.
+2. **It runs it** on simulated pins with the buttons pressed, the sensors warmed and the commands typed.
 3. **You play with it** on a page beside the chat. Your program runs there: touch its screen (tap, swipe, pinch), press its buttons, move its sensors, type to it, and watch the screen, the lights and the motors answer. What was tested is there too, to play back.
-4. **Every timing is measured.** Arithmetic on the run decides what passed, not Claude's opinion of its own code. A wrong one is fixed and run again.
-5. **You take it from there.** You get a page that puts it on your board and shows how full its memory is, or the project set up for your editor.
+4. **Every timing is measured.** Arithmetic on the run decides what passed, not Claude's opinion of its own code. A wrong one is fixed and run again. You are told what passed, what failed and what was not checked.
+5. **You see what you have**: a short list of the files, what each is for, and what comes next. One of them is a page that puts the program on your board and shows how full its memory is.
+
+**Need sign-off or traceability?** Say "use strict mode". Claude then turns your words into a requirement list, asks you to confirm it, and holds each one to evidence. You can switch at any time: [light and strict](docs/DETAILS.md#light-and-strict).
 
 ![The page beside the chat: a thermostat running on the drawing of an Arduino GIGA. A finger drags the slider on its screen to 25 C, the heater button is on, and the LED and the printed lines follow.](docs/images/try-it.png)
 
@@ -114,7 +116,7 @@ The page sees which computer it is on and shows the steps for that one.
 
 ## Good to know
 
-- **Cost:** about 350 tokens are added to each session, and about 14,500 more when you make a firmware request, before the code itself.
+- **Cost:** about 350 tokens are added to each session, and about 9,000 more when you make a firmware request, before the code itself (strict mode: about 11,000).
 - **Safety:** Deployable runs your project's build scripts and program on your computer with your rights, so use it on projects you trust. Programming a board and using its serial port ask you first, every time. More in [SECURITY.md](SECURITY.md).
 - **Privacy:** no telemetry. [What leaves your computer](SECURITY.md#what-leaves-your-machine).
 

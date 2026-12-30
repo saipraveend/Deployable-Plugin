@@ -24,6 +24,8 @@ sim-build/
 sim/
 trace-*.elf
 result.html
+light.json
+mode.json
 checked.json
 lessons-shown.json
 build-failure.json

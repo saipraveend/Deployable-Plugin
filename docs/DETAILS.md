@@ -78,7 +78,8 @@ what it still does, and Claude carries on without claiming a result for that par
 - Boards are the ones in Zephyr 4.5.1. A board Zephyr does not have is said so and not built for.
 - **Not tested by the authors:** a real board, other than one Arduino GIGA R1 loaded from the page (Deployable's own flash tool, a real serial port, a real analyser capture); macOS;
   Windows; builds with PlatformIO, ESP-IDF, cargo or for Arduino. Reports from these are what the beta is for.
-- The requirement rules read your words by fixed rules, not by a model. They can ask for a correction that looks
+- In light mode Claude picks which of your statements to check, and writes the words the report shows them under. If one is missing, ask. In strict mode a rule checks that none is.
+- In strict mode the requirement rules read your words by fixed rules, not by a model. They can ask for a correction that looks
   pedantic (a figure whose unit changed, a statement no requirement covers); Claude fixes the list and calls again.
 - Records are signed with a key on this computer. A `.deployable/` folder copied from another computer shows as
   "recorded on another computer, not counted here" until `verify` runs again.
@@ -108,21 +109,37 @@ board, reading or writing a serial port, and recording what you saw at the board
 
 ## What happens
 
-1. **Plan.** Claude asks about anything your request leaves open, then records your words, your answers and a
-   requirement list. Rules (not a model) check that every requirement comes from your words and that every figure
-   is carried unchanged.
-2. **The workbench.** A page opens beside the chat: your request, each requirement with the words it came from, the
-   board running your program for you to press and type to, the code, and a log. It updates after every step, in the same place.
-3. **Code and verify.** Claude writes or changes the code and runs it on Zephyr's `native_sim` board with pretend pins. Each
-   timing and count a requirement asks for is measured from the run and decided by arithmetic. The page replays
-   the run on the drawn board, screen and LED strip included, and shows the timeline. For code that was already
-   there it also shows what the change made different.
+1. **Claude builds it**, its own way: the design, the libraries and the look are its choice. It asks only where a wrong
+   guess would waste your work.
+2. **The check.** Claude runs the program on Zephyr's `native_sim` board with pretend pins. Each figure and behaviour you stated
+   that such a run can show is measured from the run and decided by arithmetic. A design that cannot run there (the chip's own
+   library, a radio) is built all the same, and reported as not checked. For code that was already there you also see what the
+   change made different.
+3. **The report.** Passed, failed and not checked, in your words; then the list of the files there are, what each is for, and
+   what comes next. A page beside the chat has the board running your program for you to press and type to, the test to play back,
+   the code, and a log.
 4. **Your board.** Name a board (`nucleo_g431rb`, `nrf52840dk/nrf52840`, `rpi_pico`) and the image is built for
    it too. Claude sends you a page that loads it once every check passes, with the steps for your board, and records
    what you see there, as you said it. Flashing happens only when you ask for it.
 5. **On the chip.** Where the chip is known (`STM32G431RB`), the board image also runs on a bare processor core
    (Renode, set up on first use) and the page lists which peripherals it set up and which interrupts it enabled: a
    check that the image starts the parts your request needs, not a run on the board.
+
+### Light and strict
+
+That is **light mode**, the default. In **strict mode** Claude first records your words and a requirement list, asks you to
+confirm it, and each requirement needs its own evidence; what no run can decide is signed off by you. Rules (not a model) check that every
+requirement comes from your words and that every figure is carried unchanged. It is for work that needs traceability, and costs more
+time and tokens. It is on only when you ask ("use strict mode"), or for every session on a project with this `deployable.json` in
+its folder or one above:
+
+```json
+{ "mode": "strict" }
+```
+
+You can switch either way at any time. The code, the runs and the list stay, and the reply says which mode is on. A project that
+already has a requirement list from an earlier version stays strict until you say otherwise. What counts as a pass is the same in
+both: arithmetic on a run's own figures, never a judgement, and never a simulated run called a run on hardware.
 
 ## The chip makers' own servers
 
@@ -156,8 +173,8 @@ overrules a failed check.
 
 ## What it keeps, and where
 
-- **In the project, `.deployable/`**: your request, the requirement list, the record of each build and run with its
-  output, and the workbench page. The request, requirements and evidence files are plain text and can be committed as
+- **In the project, `.deployable/`**: the record of each build and run with its
+  output, the last report, and the workbench page; in strict mode also your request and the requirement list. The request, requirements and evidence files are plain text and can be committed as
   a record; the folder's own `.gitignore` leaves out what is remade on each computer (build trees, the page, locks).
   Build and run output is kept as it was printed, so look before you commit it.
 - Every record is signed with a key that stays on this computer (`~/.deployable/canvas-key`). A `.deployable/`
@@ -178,7 +195,8 @@ overrules a failed check.
 |---|---|
 | `plugin/` | What Claude Code installs: the skill, the server as one file, the Zephyr and Renode installers |
 | `server/src/` | The server's source: the request rules, the simulated run and its checks, the workbench page, builds |
-| `plugin/evals/` | Cases for `claude plugin eval`: Claude plans before coding, asks about what is left open, never reports a failed check as passed |
+| `plugin/evals/` | Cases for `claude plugin eval`: Claude builds without a plan in light mode and with one in strict, says what was not checked, never reports a failed check as passed |
+| `compare/` | The comparison of no plugin, light and strict on the same tasks: [how to run it](../compare/README.md) |
 | `makers/` | The chip makers' own servers, one small plugin each |
 | `.claude-plugin/` | The list that lets `claude plugin install` find the plugins |
 
@@ -197,7 +215,7 @@ bare-metal program must keep time in Renode and QEMU. It needs the tools above, 
 from this repository, so that file is what people run. A change to `server/src` is committed together with the
 rebuilt bundle, and CI builds the bundle again from the source and fails if the committed file differs, so the
 bundle can never hold anything the source does not. [CONTRIBUTING.md](../CONTRIBUTING.md) has the short version.
-`.claude/skills/firmware/SKILL.md` is a copy of the plugin's skill, kept in step by `npm run skill`, so that a
+`.claude/skills/firmware/` is a copy of the plugin's skill, kept in step by `npm run skill`, so that a
 session opened on this repository has the skill too. Opening this repository in Claude Code asks before starting
 its own copy of the server (`.mcp.json`).
 

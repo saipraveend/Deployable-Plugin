@@ -179,7 +179,7 @@ const SKIP_DIRS = new Set([CANVAS_DIR, ".git", ".pio", ".vscode", ".idea", "buil
 const SKIP_EXT = new Set([".elf", ".axf", ".bin", ".hex", ".uf2", ".s19", ".o", ".obj", ".a", ".d", ".map", ".lst", ".log", ".pyc", ".vcd", ".sr", ".sal", ".csv",
   // Words and pictures about the firmware are not built into it: writing a README must not put every result out of date.
   ".md", ".markdown", ".rst", ".adoc", ".txt", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".html", ".htm", ".docx"]);
-const SKIP_NAMES = /^(?:readme|license|licence|changelog|copying|authors|notice)(?:\.|$)|^\.git(?:ignore|attributes|modules)$|^\.ds_store$/i;
+const SKIP_NAMES = /^(?:readme|license|licence|changelog|copying|authors|notice)(?:\.|$)|^\.git(?:ignore|attributes|modules)$|^\.ds_store$|^deployable\.json$/i;
 const MAX_FILES = 20_000;
 const MAX_HASHED_BYTES = 2 * 1024 * 1024;
 const MAX_LOG_BYTES = 256 * 1024;

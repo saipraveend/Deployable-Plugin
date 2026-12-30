@@ -82,7 +82,7 @@ describe("results an agent may record", () => {
     for (const name of ["verify", "build", "simulate"]) expect(tools.find((t) => t.name === name)?.annotations?.readOnlyHint, name).toBe(false);
     expect(tools.find((t) => t.name === "share")).toBeUndefined();
     // The flow's own tools come first.
-    expect(tools.slice(0, 3).map((t) => t.name)).toEqual(["plan", "existing_code", "verify"]);
+    expect(tools.slice(0, 3).map((t) => t.name)).toEqual(["verify", "existing_code", "plan"]);
     // Programming a board is asked of the person every time.
     expect(tools.find((t) => t.name === "flash")?._meta).toEqual({ "anthropic/requiresUserInteraction": true });
   });
@@ -216,7 +216,7 @@ describe("the tools lean mode offers", () => {
     const withSource = await names({ knowledge });
     expect(withSource).toEqual(expect.arrayContaining(["device_errata", "knowledge_search"]));
     // The flow's own tools still come first: a model reads the list in order.
-    expect(withSource.slice(0, 4)).toEqual(["plan", "existing_code", "verify", "result_page"]);
+    expect(withSource.slice(0, 4)).toEqual(["verify", "existing_code", "plan", "result_page"]);
     expect(withSource).not.toContain("knowledge_sources");
     await knowledge.close();
   });

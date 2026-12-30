@@ -1,6 +1,6 @@
 // Runs the plugin's server the way Claude Code does, on real toolchains. Usage: node tests/e2e.mjs [plugin folder]
 // Correct firmware must pass, faulty firmware must fail, and a bare-metal program must keep time in both emulators.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -77,8 +77,22 @@ int main(void)
   check(`${name}: Renode traces the chip's registers`, /The image wrote registers of: .*GPIO/.test(page.text), page.text);
 });
 
+// Light mode, the default: no plan. The figures decide, and nothing is asked of a requirement list.
+const light = () => session("light", async (call, cwd) => {
+  const dir = path.join(cwd, "blink");
+  mkdirSync(dir);
+  writeFileSync(path.join(dir, "blink.ino"), "void setup(){pinMode(13,OUTPUT);Serial.begin(9600);}\nvoid loop(){digitalWrite(13,HIGH);delay(250);digitalWrite(13,LOW);delay(250);}\n");
+  const ask = (expect) => ({ project: "blink", seconds: 4, open: false, checks: [{ says: "twice a second", pin: "D13", measure: "period_ms", expect }], notChecked: [{ says: "over Wi-Fi", why: "Wi-Fi is not simulated" }] });
+  const bad = await call("verify", ask(400));
+  check("light: a wrong figure fails, and the page is not pushed", /FAILED \(1\)\n- twice a second:/.test(bad.text) && /no need to show it now/.test(bad.text) && /PASSED \(0\)/.test(bad.text), bad.text);
+  const v = await call("verify", ask(500));
+  check("light: no plan is wanted, and what was not checked is said", /PASSED \(1\)\n- twice a second:/.test(v.text) && /NOT CHECKED \(1\)\n- over Wi-Fi/.test(v.text) && /MODE: light/.test(v.text) && !/call plan|requirements? pass/.test(v.text), v.text);
+  check("light: the reply ends with what there is", /WHAT YOU HAVE[\s\S]*blink\/blink\.ino[\s\S]*Next: /.test(v.text), v.text);
+});
+
 const bareMetal = () => session("bare metal", async (call, cwd, client) => {
-  const skill = readFileSync(path.join(plugin, "skills/firmware/SKILL.md"), "utf8");
+  const at = path.join(plugin, "skills/firmware");
+  const skill = [path.join(at, "SKILL.md"), ...readdirSync(path.join(at, "references")).map((f) => path.join(at, "references", f))].map((f) => readFileSync(f, "utf8")).join("\n");
   const tools = (await client.listTools()).tools.map((t) => t.name);
   const lost = ["plan", "verify", "starter", "build", "simulate", "trace", "flash", "recording", "serial_capture", "requirement_link", "requirement_witness", "part_driver", "device_facts", "device_registers", "device_settings_check"].filter((t) => !tools.includes(t) || !new RegExp(`\\b${t}\\b`).test(skill));
   check("the skill and the server name the same tools", lost.length === 0, lost.join(", "));
@@ -97,7 +111,7 @@ const bareMetal = () => session("bare metal", async (call, cwd, client) => {
 
 await Promise.all([bareMetal(), blink("correct-blink", 250, { board: "nucleo_g431rb", part: "STM32G431RB" })]);
 // After the first, so that two sessions never install Zephyr at once.
-await Promise.all([blink("faulty-blink", 500), blink("a folder with spaces", 250)]);
+await Promise.all([light(), blink("faulty-blink", 500), blink("a folder with spaces", 250)]);
 const failed = results.filter((ok) => !ok).length;
 console.log(`\n${results.length - failed} of ${results.length} passed`);
 if (failed) console.log(`Projects kept in ${root}`); else rmSync(root, { recursive: true, force: true });

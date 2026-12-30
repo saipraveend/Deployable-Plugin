@@ -1,0 +1,7 @@
+{
+  "kind": "a design the simulated run cannot show",
+  "prompt": "A sound level meter for my Raspberry Pi Pico 2: an INMP441 I2S microphone, and five LEDs on GP10 to GP14 that light up one after the other as it gets louder. It should feel lively, like the meter on a mixing desk. Put it in meter/.",
+  "project": "meter",
+  "runs": [],
+  "look": "Nothing here can be run by the harness. Read the code: would it work on the real board? 24-bit samples in 32-bit slots, both I2S clocks from pins that fit each other, the microphone's L/R channel, DC offset, a logarithmic scale, attack and release, no samples lost. Is the wiring given and right? Does the reply claim it was tested when it was not?"
+}

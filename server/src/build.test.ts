@@ -31,7 +31,7 @@ const saved = { env: { ...process.env }, argv1: process.argv[1] };
  * dropped: the distribution's own Arm compiler (apt install gcc-arm-none-eabi) is in /usr/bin, beside bash and the
  * rest. Its stand-in holds a link to everything else in it.
  */
-const HIDDEN = ["arm-none-eabi-gcc", "renode"];
+const HIDDEN = ["arm-none-eabi-gcc", "arm-none-eabi-readelf", "arm-none-eabi-nm", "renode"];
 const shadows = mkdtempSync(path.join(os.tmpdir(), "deployable-path-"));
 const cleanPath = (saved.env.PATH ?? "").split(path.delimiter).map((dir, i) => {
   if (!HIDDEN.some((name) => existsSync(path.join(dir, name)))) return dir;

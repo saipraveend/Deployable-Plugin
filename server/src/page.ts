@@ -22,6 +22,8 @@ import { firmwareFor, readTarget } from "./target.js";
 import { FOOTPRINT_CSS, FOOTPRINT_JS, footprintOf, footprintView } from "./footprint.js";
 import { LOAD_CSS, loadSection } from "./loader.js";
 import { boardFullName } from "./build.js";
+import { readLight, type Mode } from "./light.js";
+import { madeSteps, type MadeStep, type StepState } from "./made.js";
 import type { BoardPins, CheckResult, SignalRun } from "./signals.js";
 import { SENSOR_CHANNELS, lineText } from "./signals.js";
 import { LIVE_CSS, LIVE_PAGE_JS, isLiveRecord, liveView, type LiveParts, type LiveRecord } from "./livepage.js";
@@ -457,7 +459,7 @@ const FRAMEWORK_NAME: Record<string, string> = { arduino: "Arduino", espidf: "ES
  * is not possible on this computer (no compiler for its chip), in a sentence; nothing is recorded for a build that
  * was never run, so the caller says it.
  */
-export interface PageFacts { boardBuildBlocked?: string }
+export interface PageFacts { boardBuildBlocked?: string; /** How the project is worked in: light shows what was checked, strict (the default here) the requirement list. */ mode?: Mode }
 
 // ── The page ────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -472,7 +474,7 @@ async function hasFirmware(dir: string): Promise<boolean> {
 /** The last lines of a step's output, as a console on the page shows them. */
 const lastLines = (text: string, n: number): string => text.trim().split("\n").filter((l) => l.trim() && l.length < 300).slice(-n).join("\n");
 
-export async function writeResultPage(dir: string, projectName: string, checked: boolean, facts: PageFacts = {}): Promise<{ path: string; summary: string; title: string; bytes: number; /** The person's own copy, one file with the live board and the firmware in it. */ one?: string; /** Whether that copy loads the board. */ loads?: boolean; /** The live board's script, beside the page. */ live?: { script: string } }> {
+export async function writeResultPage(dir: string, projectName: string, checked: boolean, facts: PageFacts = {}): Promise<{ path: string; summary: string; title: string; bytes: number; /** The person's own copy, one file with the live board and the firmware in it. */ one?: string; /** Whether that copy loads the board. */ loads?: boolean; /** The steps of the project, each with what it left. */ steps: MadeStep[]; /** The project's own files, the main one first. */ sources: string[]; /** The live board's script, beside the page. */ live?: { script: string } }> {
   const [state, request, savedFile, target, code] = await Promise.all([canvasState(dir), readRequest(dir), readSignals(dir), readTarget(dir), sources(dir)]);
   const files = code.files;
   const tidy = pathTidier(dir, os.homedir());
@@ -488,11 +490,19 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   const ledger = new Map(here.map((e) => [e.id, e]));
   // A requirement Deployable cannot check is shown in a group of its own and is in none of the counts.
   const outOfReach = (r: RequirementView) => String(r.method) === "unsupported" || String(r.status) === "not-supported";
-  const notChecked = state.requirements.filter(outOfReach);
-  const reqs = state.requirements.filter((r) => !outOfReach(r));
-  const total = reqs.length;
+  // In light mode there is no requirement list: the page shows what the last verify checked, and what it did not.
+  // A list drawn up in strict mode is kept on disk and comes back with that mode.
+  const isLight = facts.mode === "light";
+  const light = isLight ? await readLight(dir) : undefined;
+  const lightOld = Boolean(light && light.fingerprint !== state.fingerprint);
+  const lightCount = (x: "pass" | "fail" | "not-judged") => (light?.checks ?? []).filter((c) => c.result === x).length;
+  const notChecked = isLight ? [] : state.requirements.filter(outOfReach);
+  const reqs = isLight ? [] : state.requirements.filter((r) => !outOfReach(r));
+  const total = isLight ? light?.checks.length ?? 0 : reqs.length;
   const count = (st: RequirementStatus) => reqs.filter((r) => r.status === st).length;
-  const [passed, failed, stale, open, inconclusive] = [count("verified"), count("failing"), count("stale"), count("open"), count("inconclusive")];
+  const [passed, failed, stale, open, inconclusive] = isLight ? (lightOld ? [0, 0, total, 0, 0] : [lightCount("pass"), lightCount("fail"), 0, lightCount("not-judged"), 0])
+    : [count("verified"), count("failing"), count("stale"), count("open"), count("inconclusive")];
+  const unchecked = isLight ? light?.notChecked.length ?? 0 : notChecked.length;
   const lastOf = (r: RequirementView) => r.decided ?? r.links.at(-1);
   const seen = reqs.filter((r) => r.status === "verified" && lastOf(r)?.by === "user").length;
   const recorded = reqs.filter((r) => r.status === "verified" && r.level === "hardware" && lastOf(r)?.by !== "user").length;
@@ -502,7 +512,12 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   // The saved run is played only when this computer's ledger holds the run it says it is: a signals file alone,
   // such as one that came with a repository, draws nothing.
   const savedRun = savedFile ? ledger.get(savedFile.evidence) : undefined;
-  const run = savedRun && (savedRun.kind === "simulate" || savedRun.kind === "measure") ? savedRun : undefined;
+  // Built for the person's board and not for the pretend one: the design may need the chip's own library or a part that
+  // is not there. In light mode that is no fault to fix, only a program nothing was checked of. An older simulated run
+  // is not played then: it was of other code.
+  const boardOnly = Boolean(light && !light.ran && !lightOld && here.findLast((e) => e.kind === "simulate")?.detail.stage === "build"
+    && here.some((e) => e.kind === "build" && e.ok && e.fingerprint === state.fingerprint && typeof e.detail.board === "string" && !/^native_/.test(e.detail.board)));
+  const run = savedRun && ((savedRun.kind === "simulate" && !boardOnly) || savedRun.kind === "measure") ? savedRun : undefined;
   const saved = run ? savedFile : undefined;
   const secs = saved ? num(saved.run.seconds) : 0;
   const mainFile = files.find((f) => MAIN_FILE.test(f.rel));
@@ -536,7 +551,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   ];
   // The last attempt at a simulated run, where it decided nothing (its build failed, or it did not finish): said as
   // that, whatever an earlier run of other code showed.
-  const stopped = !framework && lastSim && !lastSim.ok && !emulatorOf(lastSim) ? lastSim : undefined;
+  const stopped = !framework && lastSim && !lastSim.ok && !emulatorOf(lastSim) && !boardOnly ? lastSim : undefined;
   if (stopped) stages.push({ name: "Run", state: stopped.fingerprint !== state.fingerprint ? "now" : "bad", note: `${stopped.detail.stage === "build" ? "the build failed" : "did not finish"}${stopped.fingerprint !== state.fingerprint ? "; the code has changed since" : ""}` });
   else if (saved) stages.push({ name: "Run", state: failed ? "bad" : stale && !passed ? "now" : "done", note: failed ? `${failed} failing` : run?.level === "hardware" ? "recorded on the board" : run?.kind === "measure" ? `${secs} s from a recording` : `${secs} s on pretend pins` });
   else if (emuRun) stages.push({ name: "Run", state: !emuRun.ok || failed ? "bad" : emuRun.fingerprint !== state.fingerprint ? "now" : "done", note: !emuRun.ok ? `the run on ${emulator} failed` : failed ? `${failed} failing` : `emulated on ${emulator}${emuRun.fingerprint !== state.fingerprint ? ", out of date" : ""}` });
@@ -562,13 +577,15 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   }
 
   const ran = Boolean(saved) || Boolean(emuRun) || reqs.some((r) => r.links.length);
-  const asked = (n: number) => plural(n, notChecked.length ? "checkable requirement" : "requirement");
+  const asked = (n: number) => plural(n, isLight ? "check" : notChecked.length ? "checkable requirement" : "requirement");
   // Code the person already had: what each signal did in it and does now, for the same inputs.
   const compared = await readCompared(dir, (id) => ledger.has(id));
-  const started = Boolean(!request && saved && (await canvasPathForRead(dir, "baseline.json").catch(() => undefined)));
+  const started = Boolean(!request && !total && saved && (await canvasPathForRead(dir, "baseline.json").catch(() => undefined)));
   const changed = compared ? compared.rows.filter((r) => !r.same) : [];
   const beforeAfter = compared ? `<section class="ba"><h2>Before and after</h2><p class="quiet">Your code as it was (${esc(compared.before)}) and as it is now, given ${compared.inputs ? "the same inputs" : "no inputs"} for ${esc(String(compared.seconds))} s. ${changed.length ? `${plural(changed.length, "signal")} changed, ${compared.rows.length - changed.length} stayed the same.` : "Nothing it does has changed."}</p>${compared.rows.length ? `<table><thead><tr><th scope="col">Signal</th><th scope="col">As it was</th><th scope="col">Now</th></tr></thead><tbody>${[...changed, ...compared.rows.filter((r) => r.same)].map((r) => `<tr class="${r.same ? "kept" : "diff"}"><th scope="row">${show(r.signal)}</th><td>${show(r.before)}</td><td>${r.same ? "the same" : show(r.after)}</td></tr>`).join("")}</tbody></table>` : ""}</section>` : "";
-  const headline = started ? "Your code, as it runs now" : !request ? "Waiting for a request"
+  const headline = started ? "Your code, as it runs now"
+    : isLight ? (stopped ? (stopped.detail.stage === "build" ? "Not run: it does not build for the simulated board" : "The run did not finish") : boardOnly ? "Built for your board, not checked here" : light && !light.ran ? "Not run on this computer" : !ran ? "Nothing has run yet" : !total ? "Your program runs; nothing was checked by rule" : failed ? `${failed} of ${asked(total)} failing` : stale ? "The code has changed since the last run" : `${passed} of ${asked(total)} passed`)
+    : !request ? "Waiting for a request"
     : !total ? "Request recorded"
     : !ran ? (checked ? `${asked(total)} ready for your approval` : `${asked(total)} not yet checked against your request`)
     : failed ? `${failed} of ${asked(total)} failing`
@@ -580,12 +597,15 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     ? emulators.every((x): x is string => Boolean(x)) ? `in an emulated run on ${emulators.join(" and ")}` : offBoard.every((e) => e.kind === "simulate" || e.kind === "measure") ? "in a simulated run on pretend pins" : "in runs that are not on hardware"
     : emulator ? `in an emulated run on ${emulator}` : saved && run?.level !== "hardware" ? "in a simulated run on pretend pins" : "";
   const where = stopped && !passed && !failed ? `${stopped.detail.stage === "build" ? "The code did not build for the simulated run" : "The simulated run did not finish"}, so nothing is decided yet (${stopped.id}: ${hideSecretValues(tidy(cleanOutput(stopped.summary)))}).`
+    : boardOnly ? "This program does not run on the simulated board, so nothing about how it behaves was checked. Only your board can show that."
     : !ran ? (request ? "Nothing has been run yet." : "")
     : onHardware ? `${onHardware} shown on real hardware (${[recorded ? `${recorded} read from the board` : "", seen ? `${seen} seen by you` : ""].filter(Boolean).join(", ")})${passed > onHardware && off ? `; the rest ${off}` : ""}.`
     : off ? `Shown ${off}, not on real hardware.`
     : "Nothing has been shown on real hardware yet.";
-  const extra = [stale ? `${stale} out of date: the code changed after ${stale === 1 ? "it was" : "they were"} shown.` : "", open + inconclusive && ran ? `${open + inconclusive} not shown yet.` : "", notChecked.length ? `${notChecked.length} not checked by Deployable.` : ""].filter(Boolean).join(" ");
-  const next = started ? "This is what the code does before anything is changed. Tell Claude what you want different: every change is compared with this run." : !request ? "" : !total || !checked ? "Claude is drawing up the requirements from your request."
+  const extra = [stale ? `${stale} out of date: the code changed after ${stale === 1 ? "it was" : "they were"} shown.` : "", open + inconclusive && ran ? `${open + inconclusive} not shown yet.` : "", unchecked ? `${unchecked} not checked by Deployable.` : ""].filter(Boolean).join(" ");
+  const next = started ? "This is what the code does before anything is changed. Tell Claude what you want different: every change is compared with this run."
+    : isLight ? (failed ? "Claude is fixing what failed. This page updates after the next run." : stale && ran ? "The code changed after the last run, so it needs running again." : blocked)
+    : !request ? "" : !total || !checked ? "Claude is drawing up the requirements from your request."
     // An attempt that stopped is said first: there is code, whatever its main file is called.
     : stopped && !passed && !failed ? (stopped.fingerprint === state.fingerprint ? "Claude is fixing what stopped the run. This page updates after the next one." : "The code changed after the last attempt, so it needs running again.")
     : !mainFile && !ran ? "Read the requirements below and tell Claude whether they say what you want. The code comes next."
@@ -603,18 +623,41 @@ export async function writeResultPage(dir: string, projectName: string, checked:
         ? `Everything asked for was shown in simulation. Zephyr has no board named ${tidy(cleanOutput(unsupportedBoard)).slice(0, 60)}: tell Claude its Zephyr name, or build the image with your own board files.`
         : "Everything asked for was shown in simulation. Name your board to get a firmware file for it.")
     : "";
-  const summary = `${passed} of ${total} requirement${total === 1 ? "" : "s"} passed${total ? `; ${onHardware} shown on real hardware` : ""}.`;
+  const summary = isLight && light && !light.ran && !total ? "Nothing was checked: the program did not run here." : isLight ? `${passed} of ${total} check${total === 1 ? "" : "s"} passed.` : `${passed} of ${total} requirement${total === 1 ? "" : "s"} passed${total ? `; ${onHardware} shown on real hardware` : ""}.`;
 
   // ── Putting it on the board ──
   // Once the image is built from this code and nothing failed: how it gets onto their board, step by step.
   // On a computer that makes no simulated run (a Mac), the board is the only place the code runs: it is offered as it is.
-  const fw = firmware && boardName && !failed && !stale && (ran || process.platform !== "linux") ? await firmwareFor(dir, boardName).catch(() => undefined) : undefined;
+  const fw = firmware && boardName && !failed && !stale && (ran || process.platform !== "linux" || Boolean(light && !light.ran)) ? await firmwareFor(dir, boardName).catch(() => undefined) : undefined;
   const plain = name.replace(/[^\w.-]+/g, "-").replace(/^[.-]+/, "") || "firmware";
   const oneName = `${/^(?:result|live|index)$/i.test(plain) ? `${plain}-board` : plain}.html`;
   const image = fw ? await readRegularBytes(fw.file, 32 * 1024 * 1024).catch(() => undefined) : undefined;
   const loading = fw && boardName ? { name, board: boardFullName(boardName) ?? boardName.replace(/_/g, " "), way: fw.way, one: oneName, ...(fw.command ? { command: fw.command.replace(/(\S+)\.bin$/, `${plain}.bin`) } : {}) } : undefined;
   const shown = loading ? loadSection(loading) : undefined;
   const whole = loading && image ? loadSection({ ...loading, image, file: `${plain}${path.extname(fw!.file)}` }) : undefined;
+
+  // ── What there is so far ──
+  // The same four steps for every project, each with what it left and where to find it: a person who has never seen a
+  // firmware project knows what was made, what comes next and what is still missing.
+  const runStep = ((): { state: StepState; what: string } => {
+    if (framework) return { state: "wait", what: `Not run here: Deployable does not run ${framework} code` };
+    if (light && !light.ran && !stopped) return { state: boardOnly ? "skip" : "wait", what: "Not run here, so nothing was checked" };
+    if (stopped) return { state: stopped.fingerprint === state.fingerprint ? "bad" : "now", what: stopped.detail.stage === "build" ? "It did not build for this" : "It did not finish" };
+    if (!ran) return { state: "wait", what: "The run and its results" };
+    const said = total ? `${passed} of ${asked(total)} passed` : secs ? `Ran for ${secs} s` : "It ran";
+    return { state: failed ? "bad" : stale ? "now" : "done", what: failed ? `${failed} of ${asked(total)} failing` : stale ? "The code has changed since" : said };
+  })();
+  const heardBoard = here.findLast((e) => e.kind === "serial");
+  const buildState: StepState = !boardBuild || blocked ? "wait" : !boardBuild.ok ? "bad" : buildFresh ? "done" : "now";
+  const stepsOf = (playable: boolean): MadeStep[] => madeSteps({
+    sources: files.map((f) => f.rel),
+    run: { ...runStep, playable },
+    ...(boardName && !emulatedBoard ? { board: (sketch ? boardName.replace(/_/g, " ") : boardSaid).slice(0, 60) } : {}),
+    build: { state: buildState, ...(blocked ? { what: "Not possible on this computer yet", why: blocked } : boardBuild && !boardBuild.ok ? { what: "The build failed" } : buildState === "now" ? { what: "The code has changed since" } : emulatedBoard ? { what: `Only for ${boardSaid}, an emulated board` } : {}) },
+    ...(fw ? { firmware: { name: `${plain}${path.extname(fw.file)}`, ...(image ? { bytes: image.length } : {}), loads: Boolean(shown) } } : {}),
+    noBoard: Boolean(emuRun || emulatedBoard),
+    onBoard: { state: onHardware ? "done" : heardBoard ? "now" : "wait", what: onHardware ? `${onHardware} shown on the board` : heardBoard ? "Its serial output was read" : "Not yet" },
+  });
 
   // ── What it takes on the chip ──
   const print = firmware && boardName ? await footprintOf(dir, (await readEvidenceOutput(dir, boardBuild!.id)) ?? "", Boolean(sketch)).catch(() => undefined) : undefined;
@@ -672,10 +715,16 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     : chipLines.length ? `<h2>On the chip</h2><div class="onchip${traceOld ? " old" : ""}"><p class="quiet">${show(((h) => h.charAt(0).toUpperCase() + h.slice(1))(chipHead ? chipHead[1]! : "a register trace of the image built for the board, on a bare processor core; not a run on the board"))} (${esc(trace.id)}).${traceOld ? " <em>The code has changed since this trace.</em>" : ""}</p><ul>${chipLines.slice(chipHead ? 1 : 0, 14).map((l) => `<li>${show(l)}</li>`).join("")}</ul></div>`
     : "";
   const notCheckedView = notChecked.length ? `<h2>Not checked by Deployable</h2><p class="quiet">Deployable cannot run or measure these, so it gives no result for them.</p><div class="cards">${notChecked.map(apartCard).join("")}</div>` : "";
-  const reqView = `<h2>What you asked</h2>${askedView}${contexts.length ? `<p class="quiet">Set aside as context, with nothing to build: ${contexts.map((s) => `“${show(s.quote)}”`).join(", ")}${/[.!?]$/.test(contexts[contexts.length - 1]!.quote.trim()) ? "" : "."}</p>` : ""}<h2>Requirements</h2>${total && !checked ? `<p class="warn">Not yet checked against your request.</p>` : ""}${total ? `<div class="cards">${reqs.map(card).join("")}</div>` : `<p class="quiet">No requirements yet.</p>`}${notCheckedView}`;
+  // Light: each check with the person's words it stands for, then what no check decided and why.
+  const lightCard = (c: { says?: string; text: string; result: string }) => {
+    const [word, cls] = lightOld ? ["Out of date", "todo"] : c.result === "pass" ? ["Passed", "ok"] : c.result === "fail" ? ["Failed", "bad"] : ["Not judged", "idle"];
+    return `<article class="req ${cls}"><header><h3>${show(c.says ?? sayCheck(c.text.replace(/^(?:PASS|FAIL) /, ""))?.what ?? "Check")}</h3><span class="pill ${cls}">${word}</span></header><ul class="checks"><li class="${lightOld ? "" : cls === "idle" ? "" : cls}"${said(c.text.replace(/^(?:PASS|FAIL|NOT JUDGED) /, ""))}</li></ul></article>`;
+  };
+  const lightView = `<h2>What was checked</h2>${light?.checks.length ? `<p class="quiet">Each figure was measured in the run and compared by arithmetic. The headings are Claude's account of what you asked.</p><div class="cards">${light.checks.map(lightCard).join("")}</div>` : `<p class="quiet">${boardOnly ? "Nothing: the program did not run here." : "Nothing has been checked by rule yet."}</p>`}${light?.notChecked.length ? `<h2>Not checked</h2><div class="cards">${light.notChecked.map((n) => `<article class="req"><header><h3>${show(n.says)}</h3><span class="pill">Not checked</span></header><p class="how">${show(n.why)}</p></article>`).join("")}</div>` : ""}`;
+  const reqView = isLight ? lightView : `<h2>What you asked</h2>${askedView}${contexts.length ? `<p class="quiet">Set aside as context, with nothing to build: ${contexts.map((s) => `“${show(s.quote)}”`).join(", ")}${/[.!?]$/.test(contexts[contexts.length - 1]!.quote.trim()) ? "" : "."}</p>` : ""}<h2>Requirements</h2>${total && !checked ? `<p class="warn">Not yet checked against your request.</p>` : ""}${total ? `<div class="cards">${reqs.map(card).join("")}</div>` : `<p class="quiet">No requirements yet.</p>`}${notCheckedView}`;
 
   // ── The bench ──
-  const words = `${request?.request ?? ""} ${reqs.map((r) => `${r.title} ${r.statement}`).join(" ")}`.toLowerCase();
+  const words = `${request?.request ?? ""} ${(light?.checks ?? []).map((c) => c.says ?? "").join(" ")} ${reqs.map((r) => `${r.title} ${r.statement}`).join(" ")}`.toLowerCase();
   // The run goes into the page as data a script reads: cleaned like every other text, and its paths shortened.
   const bench0 = saved ? benchData(saved, words) : undefined;
   const data = bench0 ? cleanDeep({ ...bench0, l: bench0.l.map(([ms, text]) => [ms, tidy(text)] as [number, string]), ...(bench0.y ? { y: bench0.y.map(([ms, text]) => [ms, tidy(text)] as [number, string]) } : {}) }) : undefined;
@@ -767,16 +816,20 @@ ${data ? `<div class="scope"><div class="controls"><button type="button" id="pla
   const tab = (id: string, label: string, count: number, on: boolean) => `<button type="button" role="tab" id="t-${id}" aria-controls="v-${id}" aria-selected="${on}" tabindex="${on ? 0 : -1}">${label}${count ? ` <span>${count}</span>` : ""}</button>`;
   const rail = `<ol class="rail${stages.length > 4 ? " six" : ""}" style="--n:${stages.length}">${stages.map((x) => `<li class="${x.state}"><b>${x.name}</b><small>${show(x.note)}</small></li>`).join("")}</ol>`;
   // Everything asked for has passed, and the board's file is of this code: how it got there goes to the history.
-  const settled = ran && total > 0 && passed === total && (!boardName || buildFresh);
+  const steps = stepsOf(playable);
+  // Before the first run of a strict project the stages of agreeing on the list matter more than the files.
+  const strip = isLight || ran ? `<ol class="made" aria-label="What there is so far">${steps.map((x) => `<li class="${x.state}"><b>${esc(x.title)}</b><span>${show(x.what)}</span>${x.how ? `<small>${show(x.how)}</small>` : ""}${x.tab ? `<button type="button" data-to="${x.tab.id}">${esc(x.tab.label)}</button>` : ""}</li>`).join("")}</ol>` : "";
+  const settled = ran && (total > 0 || isLight) && passed === total && (!boardName || buildFresh);
   // One screenful at a time, in the order a person goes: try it, load it, then what stands behind it.
+  if (boardOnly && !data) bench = "";
   const watch = data ? `<div class="wrap"><h2>${run?.kind === "measure" ? "The recording" : "Watch the test"}</h2><p class="quiet">${run?.kind === "measure" ? "What was recorded, played back." : "The inputs the test gave your program, and what it did."} Drag the bar to any moment.</p></div>` : "";
   const tabs: [string, string, number, string][] = [
     ...(playable ? [["try", "Try it", 0, liveSection] as [string, string, number, string]] : []),
     ...(shown ? [["load", "Put it on your board", 0, `<div class="wrap">${shown.html}</div>`] as [string, string, number, string]] : []),
-    ["reqs", ran ? "Test results" : "Requirements", total + notChecked.length, `<div class="wrap">${beforeAfter}${reqView}</div>${watch}${bench}${boardSent}${chipView ? `<div class="wrap">${chipView}</div>` : ""}`],
+    ["reqs", ran || isLight ? "Test results" : "Requirements", total + unchecked, `<div class="wrap">${beforeAfter}${reqView}</div>${watch}${bench}${boardSent}${chipView ? `<div class="wrap">${chipView}</div>` : ""}`],
     ...(insideView ? [["mem", "Memory", 0, `<div class="wrap">${insideView}</div>`] as [string, string, number, string]] : []),
     ["code", "Code", files.length, `<div class="wrap">${codeView}</div>`],
-    ["log", "History", state.evidence.length, `<div class="wrap">${settled ? `<h2>How it got here</h2>${rail}` : ""}${logView}</div>`],
+    ["log", "History", state.evidence.length, `<div class="wrap">${strip && !isLight ? `<h2>How it got here</h2>${rail}` : ""}${logView}</div>`],
   ];
   const writtenAt = new Date().toISOString();
   const search = `A firmware workbench for the ${name} project: what was asked for, each requirement with its result and the words it comes from, and the run played back on a drawn development board beside a logic-analyser timeline and a serial console. Also shows the code and a log of every build and run. Also called a verification report, test dashboard or hardware bench.`;
@@ -815,6 +868,12 @@ p{margin:0}
 .rail .done b::before{content:"✓ ";color:var(--ok)}.rail .bad b::before{content:"! ";color:var(--bad)}
 .rail .now b::after{content:"";display:inline-block;width:8px;height:8px;margin-left:7px;border-radius:50%;background:var(--acc);animation:pulse 1.4s ease-in-out infinite}
 @keyframes pulse{50%{opacity:.2}}
+.made{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.made li{border:1px solid var(--line);border-top:4px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:3px;overflow-wrap:anywhere}
+.made .done{border-top-color:var(--ok)}.made .bad{border-top-color:var(--bad)}.made .now{border-top-color:var(--acc)}
+.made b{font-size:14px}.made span{font-size:15px}.made small{font-size:13px;color:var(--mute);line-height:1.4}.made :is(.wait,.skip) b,.made :is(.wait,.skip) span{color:var(--mute)}
+.made .done b::before{content:"✓ ";color:var(--ok)}.made .bad b::before{content:"✗ ";color:var(--bad)}
+.made button{margin-top:auto;align-self:start;font:600 14px var(--sans);color:var(--acc);background:none;border:0;padding:8px 0 2px;min-height:32px;cursor:pointer;text-decoration:underline;text-underline-offset:3px}
 .next{background:var(--soft);border-radius:10px;padding:10px 14px;font-size:15px}.next b{color:var(--acc)}
 .pcbband{background:var(--desk);color:var(--silk)}.pcbband>.quiet{color:var(--deskink)}
 .bench{max-width:1500px;margin:0 auto;padding-inline:max(16px,2.5vw);display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(14px,1.6vw,24px);align-items:start}
@@ -894,11 +953,11 @@ blockquote{margin:0;padding:2px 0 2px 14px;border-left:4px solid var(--acc);font
 .log li{display:grid;grid-template-columns:3.2em 9.5em minmax(0,1fr) auto;gap:12px;align-items:baseline;padding:9px 14px;border-top:1px solid var(--line);font-size:14px}
 .log li:first-child{border-top:0}.log li.bad b{color:var(--bad)}.log li.ok b::before{content:"✓ ";color:var(--ok)}.log li.bad b::before{content:"✗ "}
 .log li.far b,.log li.far>span{color:var(--mute)}.log em.far{color:var(--mute);background:var(--soft)}.apart{margin:6px 0}.codenote{margin-top:10px;font-size:13px}
-blockquote,h3,.req p,.answers dt,.answers dd,.checks li,.onchip li,.onchip p,.log li>span,.code,.out,.con,.note,.next,.sub,.file,.part small,.chip b,.rail small{unicode-bidi:isolate}
+blockquote,h3,.req p,.answers dt,.answers dd,.checks li,.onchip li,.onchip p,.log li>span,.code,.out,.con,.note,.next,.sub,.file,.part small,.chip b,.rail small,.made span{unicode-bidi:isolate}
 .log time{color:var(--mute);font-size:13px;white-space:nowrap}.log em{font-style:normal;font-size:12px;color:var(--todo);background:var(--todob);border-radius:999px;padding:0 7px}
 footer{color:var(--mute);font-size:12px;padding-block:12px 20px}
-@media (max-width:900px){.bench,.bench:has(.side){grid-template-columns:minmax(0,1fr)}.rail.six{grid-template-columns:repeat(3,minmax(0,1fr))}}
-@media (max-width:540px){.rail,.rail.six{grid-template-columns:repeat(auto-fit,minmax(40px,1fr))}.rail li:not(.now,.bad){font-size:0;padding:0}.rail li:not(.now,.bad)>*{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}.rail li:is(.now,.bad){grid-column:span 3}.tabs button span{display:none}.pcb,.pcb.noin{grid-template-columns:minmax(0,1fr)}.col{grid-auto-flow:column;justify-content:center;grid-auto-columns:68px}.tr{display:none}.lane{min-height:0}.mcu{justify-self:center}.log li{grid-template-columns:3.2em minmax(0,1fr)}.log li>span,.log time{grid-column:2}}
+@media (max-width:900px){.made{grid-template-columns:repeat(2,minmax(0,1fr))}.bench,.bench:has(.side){grid-template-columns:minmax(0,1fr)}.rail.six{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (max-width:540px){.made{gap:6px}.made li{padding:8px 9px}.made small{display:none}.rail,.rail.six{grid-template-columns:repeat(auto-fit,minmax(40px,1fr))}.rail li:not(.now,.bad){font-size:0;padding:0}.rail li:not(.now,.bad)>*{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}.rail li:is(.now,.bad){grid-column:span 3}.tabs button span{display:none}.pcb,.pcb.noin{grid-template-columns:minmax(0,1fr)}.col{grid-auto-flow:column;justify-content:center;grid-auto-columns:68px}.tr{display:none}.lane{min-height:0}.mcu{justify-self:center}.log li{grid-template-columns:3.2em minmax(0,1fr)}.log li>span,.log time{grid-column:2}}
 @media (prefers-reduced-motion:reduce){.rail .now b::after{animation:none}}
 ${LIVE_CSS}${shown ? LOAD_CSS : ""}${insideView ? FOOTPRINT_CSS : ""}</style>
 </head>
@@ -907,8 +966,8 @@ ${LIVE_CSS}${shown ? LOAD_CSS : ""}${insideView ? FOOTPRINT_CSS : ""}</style>
 <div class="head"><div>
 <p class="kicker">${esc(name)} · ${framework ? `${esc(framework)} ` : sketch ? "Arduino " : ""}firmware workbench</p>
 <h1>${esc(headline)}</h1>${where || extra ? `<p class="sub">${esc(where)}${extra ? ` <em>${esc(extra)}</em>` : ""}</p>` : ""}${typeof unsupportedBoard === "string" && unsupportedBoard ? `<p class="quiet">Board: ${show(unsupportedBoard.slice(0, 128))}. Not supported by Deployable; simulated run only.</p>` : ""}${apartNote}
-</div>${tally.length > 1 || notChecked.length ? `<p class="legend">${tally.map(([n, c, w]) => `<span class="${c}"><b>${n}</b> ${w}</span>`).join("")}${notChecked.length ? `<span class="idle apart"><b>${notChecked.length}</b> not checked by Deployable</span>` : ""}</p>` : ""}${shown ? `<button type="button" class="go to" data-to="load">Put it on your board</button>` : ""}</div>
-${settled ? "" : rail}${next && !(settled && shown) ? `<p class="next"><b>Next</b> · ${show(next)}</p>` : ""}
+</div>${tally.length > 1 || unchecked ? `<p class="legend">${tally.map(([n, c, w]) => `<span class="${c}"><b>${n}</b> ${w}</span>`).join("")}${unchecked ? `<span class="idle apart"><b>${unchecked}</b> not checked by Deployable</span>` : ""}</p>` : ""}${shown ? `<button type="button" class="go to" data-to="load">Put it on your board</button>` : ""}</div>
+${strip || rail}${next && !(settled && shown) ? `<p class="next"><b>Next</b> · ${show(next)}</p>` : ""}
 </header>
 <nav class="tabbar"><div class="wrap tabs" role="tablist" aria-label="Views">${tabs.map(([id, label, n]) => tab(id, label, n, id === tabs[0]![0])).join("")}</div></nav>
 <main>
@@ -932,7 +991,7 @@ ${playable ? LIVE_TAG : ""}<script>${PAGE_SCRIPT.replace(/\}$/, () => (playable 
     if (whole) all = all.replace(shown!.html, () => whole.html).replace(shown!.script, () => whole.script);
     await writeWhole((one = await canvasPath(dir, oneName)), all);
   }
-  return { path: out, summary, title: `${name} workbench`, bytes: Buffer.byteLength(html), ...(one ? { one, loads: Boolean(whole) } : {}), ...(beside && script !== undefined ? { live: { script: beside } } : {}) };
+  return { path: out, summary, title: `${name} workbench`, bytes: Buffer.byteLength(html), steps, sources: files.map((f) => f.rel), ...(one ? { one, loads: Boolean(whole) } : {}), ...(beside && script !== undefined ? { live: { script: beside } } : {}) };
 }
 
 const LIVE_TAG = `<script src="live.js"></script>`;

@@ -43,6 +43,9 @@ is sandboxed.
   or was made before this version, is shown as "recorded on another computer, not counted here": it never counts as
   verified, as your word, or as hardware. Run `verify` again on this computer to get results that count. The
   signature shows where a record was made, not that it is true: anyone who can run programs as you can read the key.
+- **A repository cannot turn a check off.** `deployable.json` in a project chooses light or strict mode and nothing else. What counts as a
+  pass, what is asked before a board is touched and what is signed are the same in both. The last light report (`light.json`) is
+  signed like the rest.
 - **Your word is asked for in Deployable's own words.** Before `requirement_witness` records what you saw on the
   board, you are asked where the client can ask. The note and the requirement's title in that question come from
   the model: each is shown as one cleaned line, cut short (the note to 200 characters, the title to 60), and the
