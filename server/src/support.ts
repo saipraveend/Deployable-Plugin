@@ -273,7 +273,7 @@ export function boardToName(name: string, why: string): Unsupported {
     evidence: why,
     scope: "board",
     instead: "No board build is made until one is named. The simulated run is not affected.",
-    carryOn: "ask the person which one they have, then call plan again with that name as board",
+    carryOn: "ask the person which one they have, then call again with that name as board",
   };
 }
 
@@ -287,14 +287,14 @@ export function unknownBoard(name: string, zephyrVersion: string | undefined, ne
     evidence: `Zephyr${zephyrVersion ? ` ${zephyrVersion}` : ""}, which Deployable builds with, has no board of that name`,
     scope: "board",
     instead: `Zephyr has boards with the same chip: ${same.slice(0, 6).join(", ")}${same.length > 6 ? ", …" : ""}. An image built for one of them runs on that chip, with the pins of the person's own board set in an overlay.`,
-    carryOn: "tell the person that, ask which pins their board uses, and call plan again with the nearest of those boards; the overlay then names their pins. Its clock crystal and memory must match theirs, so have them check before they program the board",
+    carryOn: "tell the person that, ask which pins their board uses, and call again with the nearest of those boards; the overlay then names their pins. Its clock crystal and memory must match theirs, so have them check before they program the board",
   };
   return {
     what: `building for "${name}"`,
     evidence: `Zephyr${zephyrVersion ? ` ${zephyrVersion}` : ""}, which Deployable builds with, has no board of that name${near.length ? `; near names it has: ${near.join(", ")}` : ""}`,
     scope: "board",
     instead: "No board build is made for it. The simulated run is not affected, and the rest of the result below stands.",
-    carryOn: `${near.length ? "if the person's board is one of those names, ask them and call plan again with it; otherwise" : "ask the person for the board's Zephyr name if it has one; otherwise"} the image for their board is theirs to build with their own board files`,
+    carryOn: `${near.length ? "if the person's board is one of those names, ask them and call again with it; otherwise" : "ask the person for the board's Zephyr name if it has one; otherwise"} the image for their board is theirs to build with their own board files`,
   };
 }
 

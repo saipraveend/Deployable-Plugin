@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 const SKILL = "plugin/skills/firmware/SKILL.md";
@@ -12,5 +13,12 @@ describe("the skill the server's instructions send the agent to", () => {
     let ignored = true;
     try { execFileSync("git", ["check-ignore", "-q", "--no-index", SKILL]); } catch (e) { ignored = (e as { status?: number }).status !== 1; }
     expect(ignored).toBe(false);
+  });
+
+  it("stays short, and every reference it names is there and is named", () => {
+    const text = readFileSync(SKILL, "utf8");
+    expect(text.split("\n").length).toBeLessThan(120);
+    const linked = new Set([...text.matchAll(/\(references\/([\w-]+\.md)\)/g)].map((m) => m[1]!));
+    expect([...linked].sort()).toEqual(readdirSync(path.join(path.dirname(SKILL), "references")).sort());
   });
 });

@@ -37,7 +37,7 @@ describe("a board Zephyr does not know", () => {
     const t = notSupportedText(unknownBoard("arduino_uno", "4.1.0", ["arduino_uno_r4", "arduino_zero"]));
     expect(t).toMatch(/^NOT SUPPORTED BY DEPLOYABLE: building for "arduino_uno" \(Zephyr 4\.1\.0, which Deployable builds with, has no board of that name; near names it has: arduino_uno_r4, arduino_zero\)\./);
     expect(t).toMatch(/simulated run is not affected/);
-    expect(t).toMatch(/\nCARRY ON: if the person's board is one of those names, ask them and call plan again/);
+    expect(t).toMatch(/\nCARRY ON: if the person's board is one of those names, ask them and call again/);
   });
 });
 
