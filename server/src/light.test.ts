@@ -104,6 +104,34 @@ describe("the page in light mode", () => {
   });
 });
 
+describe("a design the pretend board cannot run", () => {
+  it("is shown as built and not checked: no failure, nothing to fix, and no older run played as if it were this code", async () => {
+    const { dir } = await project();
+    await mkdir(path.join(dir, "src"));
+    await writeFile(path.join(dir, "src", "main.c"), "int main(void){return 0;}");
+    const old = await recordEvidence(dir, { kind: "simulate", level: "simulated", ok: true, summary: "run", command: "sim", actor: "agent", detail: { engine: "native_sim" } }, "out");
+    await writeSignals(dir, { evidence: old.id, run: { seconds: 1, pins: [{ name: "led0", ms: 0, level: 1 }], inputs: [], lines: [] }, checks: [] });
+    await writeFile(path.join(dir, "src", "main.c"), "#include <stm32_ll_tim.h>\nint main(void){return 0;}");
+    await recordEvidence(dir, { kind: "simulate", level: "simulated", ok: false, summary: "native_sim: did not build", command: "sim", actor: "agent", detail: { engine: "native_sim", stage: "build" } }, "stm32_ll_tim.h: No such file");
+    const light = { ran: false, checks: [], notChecked: [{ says: "38 kHz on PA6", why: "the chip's own timer is not simulated" }] };
+    // Without a build for the board it is a program that does not build, and is said to be.
+    await writeLight(dir, { ...light, fingerprint: await fingerprint(dir) });
+    const broken = await writeResultPage(dir, "x", true, { mode: "light" });
+    expect(broken.steps.find((x) => x.id === "run")!.state).toBe("bad");
+    await recordEvidence(dir, { kind: "build", level: "host", ok: true, summary: "zephyr build succeeded", command: "zephyr build", actor: "agent", detail: { system: "zephyr", board: "nucleo_g431rb" } }, "ok");
+    const r = await writeResultPage(dir, "x", true, { mode: "light" }), page = await readFile(r.path, "utf8");
+    expect(page).toContain("<h1>Built for your board, not checked here</h1>");
+    expect(page).toContain("<h3>38 kHz on PA6</h3>");
+    for (const wrong of ["did not build for this", "Watch the test", "waiting for a run", "Claude is fixing"]) expect(page, wrong).not.toContain(wrong);
+    expect(r.summary).toBe("Nothing was checked: the program did not run here.");
+    expect(r.steps.find((x) => x.id === "run")).toMatchObject({ state: "skip" });
+    const said = madeText([{ name: "a", is: "b", use: "c" }], r.steps);
+    expect(said).toContain("– Not run on this computer");
+    expect(said).not.toMatch(/✗|fix/);
+    expect(said).toMatch(/Next: (?:put it|try it) on your/);
+  });
+});
+
 describe("the list of what there is", () => {
   const facts: MadeFacts = { sources: ["blink.ino"], run: { state: "done", what: "2 of 2 checks passed", playable: true }, build: { state: "wait" }, onBoard: { state: "wait", what: "Not yet" } };
   it("names the next step in the person's terms, whatever is there", () => {

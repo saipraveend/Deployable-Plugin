@@ -17,6 +17,9 @@ can pass it. A single run stops at `--max-run-usd` (8). Two failures stop everyt
 command carries on. The agents have a shell: run this in a container or on a machine you can throw away. It needs Linux,
 Claude Code signed in, and Zephyr set up (`check.mjs` does that).
 
+**No run with a model has been made yet.** Until one has, nothing here says that Deployable makes results better, or that light mode is no
+worse than no plugin.
+
 ## How it is kept fair
 
 - Six tasks: a vague request, a detailed one with figures, a screen, a bug fix, typed commands on a named board, and a design that a simulated run

@@ -512,7 +512,12 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   // The saved run is played only when this computer's ledger holds the run it says it is: a signals file alone,
   // such as one that came with a repository, draws nothing.
   const savedRun = savedFile ? ledger.get(savedFile.evidence) : undefined;
-  const run = savedRun && (savedRun.kind === "simulate" || savedRun.kind === "measure") ? savedRun : undefined;
+  // Built for the person's board and not for the pretend one: the design may need the chip's own library or a part that
+  // is not there. In light mode that is no fault to fix, only a program nothing was checked of. An older simulated run
+  // is not played then: it was of other code.
+  const boardOnly = Boolean(light && !light.ran && !lightOld && here.findLast((e) => e.kind === "simulate")?.detail.stage === "build"
+    && here.some((e) => e.kind === "build" && e.ok && e.fingerprint === state.fingerprint && typeof e.detail.board === "string" && !/^native_/.test(e.detail.board)));
+  const run = savedRun && ((savedRun.kind === "simulate" && !boardOnly) || savedRun.kind === "measure") ? savedRun : undefined;
   const saved = run ? savedFile : undefined;
   const secs = saved ? num(saved.run.seconds) : 0;
   const mainFile = files.find((f) => MAIN_FILE.test(f.rel));
@@ -546,7 +551,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   ];
   // The last attempt at a simulated run, where it decided nothing (its build failed, or it did not finish): said as
   // that, whatever an earlier run of other code showed.
-  const stopped = !framework && lastSim && !lastSim.ok && !emulatorOf(lastSim) ? lastSim : undefined;
+  const stopped = !framework && lastSim && !lastSim.ok && !emulatorOf(lastSim) && !boardOnly ? lastSim : undefined;
   if (stopped) stages.push({ name: "Run", state: stopped.fingerprint !== state.fingerprint ? "now" : "bad", note: `${stopped.detail.stage === "build" ? "the build failed" : "did not finish"}${stopped.fingerprint !== state.fingerprint ? "; the code has changed since" : ""}` });
   else if (saved) stages.push({ name: "Run", state: failed ? "bad" : stale && !passed ? "now" : "done", note: failed ? `${failed} failing` : run?.level === "hardware" ? "recorded on the board" : run?.kind === "measure" ? `${secs} s from a recording` : `${secs} s on pretend pins` });
   else if (emuRun) stages.push({ name: "Run", state: !emuRun.ok || failed ? "bad" : emuRun.fingerprint !== state.fingerprint ? "now" : "done", note: !emuRun.ok ? `the run on ${emulator} failed` : failed ? `${failed} failing` : `emulated on ${emulator}${emuRun.fingerprint !== state.fingerprint ? ", out of date" : ""}` });
@@ -579,7 +584,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   const changed = compared ? compared.rows.filter((r) => !r.same) : [];
   const beforeAfter = compared ? `<section class="ba"><h2>Before and after</h2><p class="quiet">Your code as it was (${esc(compared.before)}) and as it is now, given ${compared.inputs ? "the same inputs" : "no inputs"} for ${esc(String(compared.seconds))} s. ${changed.length ? `${plural(changed.length, "signal")} changed, ${compared.rows.length - changed.length} stayed the same.` : "Nothing it does has changed."}</p>${compared.rows.length ? `<table><thead><tr><th scope="col">Signal</th><th scope="col">As it was</th><th scope="col">Now</th></tr></thead><tbody>${[...changed, ...compared.rows.filter((r) => r.same)].map((r) => `<tr class="${r.same ? "kept" : "diff"}"><th scope="row">${show(r.signal)}</th><td>${show(r.before)}</td><td>${r.same ? "the same" : show(r.after)}</td></tr>`).join("")}</tbody></table>` : ""}</section>` : "";
   const headline = started ? "Your code, as it runs now"
-    : isLight ? (stopped ? (stopped.detail.stage === "build" ? "Not run: it does not build for the simulated board" : "The run did not finish") : light && !light.ran ? "Not run on this computer" : !ran ? "Nothing has run yet" : !total ? "Your program runs; nothing was checked by rule" : failed ? `${failed} of ${asked(total)} failing` : stale ? "The code has changed since the last run" : `${passed} of ${asked(total)} passed`)
+    : isLight ? (stopped ? (stopped.detail.stage === "build" ? "Not run: it does not build for the simulated board" : "The run did not finish") : boardOnly ? "Built for your board, not checked here" : light && !light.ran ? "Not run on this computer" : !ran ? "Nothing has run yet" : !total ? "Your program runs; nothing was checked by rule" : failed ? `${failed} of ${asked(total)} failing` : stale ? "The code has changed since the last run" : `${passed} of ${asked(total)} passed`)
     : !request ? "Waiting for a request"
     : !total ? "Request recorded"
     : !ran ? (checked ? `${asked(total)} ready for your approval` : `${asked(total)} not yet checked against your request`)
@@ -592,6 +597,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     ? emulators.every((x): x is string => Boolean(x)) ? `in an emulated run on ${emulators.join(" and ")}` : offBoard.every((e) => e.kind === "simulate" || e.kind === "measure") ? "in a simulated run on pretend pins" : "in runs that are not on hardware"
     : emulator ? `in an emulated run on ${emulator}` : saved && run?.level !== "hardware" ? "in a simulated run on pretend pins" : "";
   const where = stopped && !passed && !failed ? `${stopped.detail.stage === "build" ? "The code did not build for the simulated run" : "The simulated run did not finish"}, so nothing is decided yet (${stopped.id}: ${hideSecretValues(tidy(cleanOutput(stopped.summary)))}).`
+    : boardOnly ? "This program does not run on the simulated board, so nothing about how it behaves was checked. Only your board can show that."
     : !ran ? (request ? "Nothing has been run yet." : "")
     : onHardware ? `${onHardware} shown on real hardware (${[recorded ? `${recorded} read from the board` : "", seen ? `${seen} seen by you` : ""].filter(Boolean).join(", ")})${passed > onHardware && off ? `; the rest ${off}` : ""}.`
     : off ? `Shown ${off}, not on real hardware.`
@@ -617,7 +623,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
         ? `Everything asked for was shown in simulation. Zephyr has no board named ${tidy(cleanOutput(unsupportedBoard)).slice(0, 60)}: tell Claude its Zephyr name, or build the image with your own board files.`
         : "Everything asked for was shown in simulation. Name your board to get a firmware file for it.")
     : "";
-  const summary = isLight ? `${passed} of ${total} check${total === 1 ? "" : "s"} passed.` : `${passed} of ${total} requirement${total === 1 ? "" : "s"} passed${total ? `; ${onHardware} shown on real hardware` : ""}.`;
+  const summary = isLight && light && !light.ran && !total ? "Nothing was checked: the program did not run here." : isLight ? `${passed} of ${total} check${total === 1 ? "" : "s"} passed.` : `${passed} of ${total} requirement${total === 1 ? "" : "s"} passed${total ? `; ${onHardware} shown on real hardware` : ""}.`;
 
   // ── Putting it on the board ──
   // Once the image is built from this code and nothing failed: how it gets onto their board, step by step.
@@ -635,7 +641,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   // firmware project knows what was made, what comes next and what is still missing.
   const runStep = ((): { state: StepState; what: string } => {
     if (framework) return { state: "wait", what: `Not run here: Deployable does not run ${framework} code` };
-    if (light && !light.ran && !stopped) return { state: "wait", what: "Not run here, so nothing was checked" };
+    if (light && !light.ran && !stopped) return { state: boardOnly ? "skip" : "wait", what: "Not run here, so nothing was checked" };
     if (stopped) return { state: stopped.fingerprint === state.fingerprint ? "bad" : "now", what: stopped.detail.stage === "build" ? "It did not build for this" : "It did not finish" };
     if (!ran) return { state: "wait", what: "The run and its results" };
     const said = total ? `${passed} of ${asked(total)} passed` : secs ? `Ran for ${secs} s` : "It ran";
@@ -714,7 +720,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
     const [word, cls] = lightOld ? ["Out of date", "todo"] : c.result === "pass" ? ["Passed", "ok"] : c.result === "fail" ? ["Failed", "bad"] : ["Not judged", "idle"];
     return `<article class="req ${cls}"><header><h3>${show(c.says ?? sayCheck(c.text.replace(/^(?:PASS|FAIL) /, ""))?.what ?? "Check")}</h3><span class="pill ${cls}">${word}</span></header><ul class="checks"><li class="${lightOld ? "" : cls === "idle" ? "" : cls}"${said(c.text.replace(/^(?:PASS|FAIL|NOT JUDGED) /, ""))}</li></ul></article>`;
   };
-  const lightView = `<h2>What was checked</h2>${light?.checks.length ? `<p class="quiet">Each figure was measured in the run and compared by arithmetic. The headings are Claude's account of what you asked.</p><div class="cards">${light.checks.map(lightCard).join("")}</div>` : `<p class="quiet">Nothing has been checked by rule yet.</p>`}${light?.notChecked.length ? `<h2>Not checked</h2><div class="cards">${light.notChecked.map((n) => `<article class="req"><header><h3>${show(n.says)}</h3><span class="pill">Not checked</span></header><p class="how">${show(n.why)}</p></article>`).join("")}</div>` : ""}`;
+  const lightView = `<h2>What was checked</h2>${light?.checks.length ? `<p class="quiet">Each figure was measured in the run and compared by arithmetic. The headings are Claude's account of what you asked.</p><div class="cards">${light.checks.map(lightCard).join("")}</div>` : `<p class="quiet">${boardOnly ? "Nothing: the program did not run here." : "Nothing has been checked by rule yet."}</p>`}${light?.notChecked.length ? `<h2>Not checked</h2><div class="cards">${light.notChecked.map((n) => `<article class="req"><header><h3>${show(n.says)}</h3><span class="pill">Not checked</span></header><p class="how">${show(n.why)}</p></article>`).join("")}</div>` : ""}`;
   const reqView = isLight ? lightView : `<h2>What you asked</h2>${askedView}${contexts.length ? `<p class="quiet">Set aside as context, with nothing to build: ${contexts.map((s) => `“${show(s.quote)}”`).join(", ")}${/[.!?]$/.test(contexts[contexts.length - 1]!.quote.trim()) ? "" : "."}</p>` : ""}<h2>Requirements</h2>${total && !checked ? `<p class="warn">Not yet checked against your request.</p>` : ""}${total ? `<div class="cards">${reqs.map(card).join("")}</div>` : `<p class="quiet">No requirements yet.</p>`}${notCheckedView}`;
 
   // ── The bench ──
@@ -815,6 +821,7 @@ ${data ? `<div class="scope"><div class="controls"><button type="button" id="pla
   const strip = isLight || ran ? `<ol class="made" aria-label="What there is so far">${steps.map((x) => `<li class="${x.state}"><b>${esc(x.title)}</b><span>${show(x.what)}</span>${x.how ? `<small>${show(x.how)}</small>` : ""}${x.tab ? `<button type="button" data-to="${x.tab.id}">${esc(x.tab.label)}</button>` : ""}</li>`).join("")}</ol>` : "";
   const settled = ran && (total > 0 || isLight) && passed === total && (!boardName || buildFresh);
   // One screenful at a time, in the order a person goes: try it, load it, then what stands behind it.
+  if (boardOnly && !data) bench = "";
   const watch = data ? `<div class="wrap"><h2>${run?.kind === "measure" ? "The recording" : "Watch the test"}</h2><p class="quiet">${run?.kind === "measure" ? "What was recorded, played back." : "The inputs the test gave your program, and what it did."} Drag the bar to any moment.</p></div>` : "";
   const tabs: [string, string, number, string][] = [
     ...(playable ? [["try", "Try it", 0, liveSection] as [string, string, number, string]] : []),
@@ -864,7 +871,7 @@ p{margin:0}
 .made{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
 .made li{border:1px solid var(--line);border-top:4px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:3px;overflow-wrap:anywhere}
 .made .done{border-top-color:var(--ok)}.made .bad{border-top-color:var(--bad)}.made .now{border-top-color:var(--acc)}
-.made b{font-size:14px}.made span{font-size:15px}.made small{font-size:13px;color:var(--mute);line-height:1.4}.made .wait b,.made .wait span{color:var(--mute)}
+.made b{font-size:14px}.made span{font-size:15px}.made small{font-size:13px;color:var(--mute);line-height:1.4}.made :is(.wait,.skip) b,.made :is(.wait,.skip) span{color:var(--mute)}
 .made .done b::before{content:"✓ ";color:var(--ok)}.made .bad b::before{content:"✗ ";color:var(--bad)}
 .made button{margin-top:auto;align-self:start;font:600 14px var(--sans);color:var(--acc);background:none;border:0;padding:8px 0 2px;min-height:32px;cursor:pointer;text-decoration:underline;text-underline-offset:3px}
 .next{background:var(--soft);border-radius:10px;padding:10px 14px;font-size:15px}.next b{color:var(--acc)}
