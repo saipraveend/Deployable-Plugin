@@ -15,8 +15,7 @@ is sandboxed.
   `make`, PlatformIO, ESP-IDF and `cargo` builds run whatever those projects say. A project is therefore as trusted
   as anything you would run `make` in. For a repository you do not trust, use a container or a virtual machine.
 - **Tools that act on a device, or record your word, are marked so that Claude Code asks you each time**, whatever
-  permission mode the agent is in: `flash`, `serial_capture`, `requirement_witness` (and `scpi_write` and
-  `serial_record` in the bridge mode). The asking is done by Claude Code, not by Deployable: another client that
+  permission mode the agent is in: `flash`, `serial_capture`, `requirement_witness`, `setup`. The asking is done by Claude Code, not by Deployable: another client that
   ignores the mark would not ask. The plugin's `build` tool has no test action, so a build cannot program a board.
 - The emulators (QEMU, Renode) run firmware images inside the emulator, not as programs of this computer.
 
@@ -62,19 +61,28 @@ is sandboxed.
 
 ## What leaves your machine
 
+**Nothing large is downloaded before your yes.** The first reply that needs a large download says so, and Claude calls
+`setup`, which Claude Code puts to you whatever its permission mode. Your yes is kept for this computer in
+`~/.deployable/downloads-agreed`; delete it to be asked again. `DEPLOYABLE_DOWNLOADS=yes` in the environment says it beforehand.
+The server refuses to start an installer without one of the two. The asking itself is done by Claude Code: another client that
+ignores the mark on the tool would not ask. The small downloads below (chip data, Adafruit's libraries) are not asked about.
+
 - **The first Zephyr run** downloads Zephyr and its modules from github.com (the clone is checked against the commit
-  of release v4.5.1), and Python packages from pypi.org (west, cmake, ninja and two small image tools, pinned, and what
-  Zephyr's build scripts and the chip makers' modules ask for, which Deployable does not pin). Where this computer's Python is too
-  old, one is fetched with uv, also from pypi.org and github.com. A board's compiler comes from the Zephyr SDK
+  of release v4.5.1, and the modules are the commits that release names), and Python packages from pypi.org, each one version
+  held to its SHA-256 (`plugin/zephyr-python.txt`). Two things are not held that way: what a chip maker's module asks for on
+  its own (Espressif's image tool), and the build tools pip fetches for the few packages that come only as source. Where this
+  computer's Python is too old, one is fetched with uv (its SHA-256 pinned) from releases.astral.sh or github.com. A board's compiler comes from the Zephyr SDK
   releases on github.com, each file held to a SHA-256 this plugin pins.
 - **Adafruit's GFX, SSD1306 and BusIO libraries**, where an Arduino sketch includes them and this computer has no
-  copy, come from Adafruit's repositories on github.com at fixed versions.
+  copy, come from Adafruit's repositories on github.com at fixed versions, each checked against its commit.
 - **Libraries and makers' files** a build needs are fetched from where Zephyr's own list says, mostly github.com.
   Files a maker gives only compiled are held to the checksum in that list; under a licence of the maker's own they are
   fetched only after you have said yes. That yes reaches Deployable through the model (`maker_files`).
-- **Renode** (for the register trace) is downloaded from github.com and checked against a fixed SHA-256.
+- **Renode** (for the register trace) is downloaded from github.com and checked against a fixed SHA-256. While it runs, Renode
+  itself fetches register descriptions of the chip from its maker's server, dl.antmicro.com; they are not checked, and only name registers.
 - **Chip data** (SVD files, packs, pin data) is downloaded when a chip is first asked about: the pack index from
-  keil.com, packs from the chip makers' own servers that the index names, and files from the Open-CMSIS-Pack and
+  keil.com (which sends the request on to sadevicepacksdqaus.blob.core.windows.net), packs from the chip makers' own servers that the index names (https only; the index gives no checksums, so they are
+  read as data and never run), and files from the Open-CMSIS-Pack and
   STMicroelectronics repositories on github.com. The request names the chip.
 - **Chip makers' servers** receive nothing until you add one: as a plugin of this marketplace (Claude Code then talks
   to it), by a yes to `knowledge_search`'s offer for the two that want no account (Renesas, Microchip; that yes
@@ -85,10 +93,7 @@ is sandboxed.
   passwords, keys or tokens are shown as "(hidden)", by name only. The same is done where a build's summary, error
   line or last log lines quote such a value, on the page and in `report.md`. A secret under a name that does not
   say so is not recognised: read the page before you share it.
-- Nothing else: no telemetry, and no model calls in the plugin's stdio mode. The model relay in `llm.ts` exists only
-  in the self-hosted bridge mode (`deployable-connector.cjs` without `--stdio`), with a key the bench's owner sets.
-  That mode takes its token from `DEPLOYABLE_BRIDGE_TOKEN` or `~/.deployable/bridge-token`, never from the command
-  line, and prints it only to a terminal.
+- Nothing else: no telemetry and no calls to a model. The plugin's server listens on no port.
 
 ## Where state is kept, and how to delete it
 
@@ -99,6 +104,7 @@ is sandboxed.
   was already there, and one you have edited is left as it is. Evidence holds build and program output as printed: check it for
   anything private before committing. Delete the folder to forget a project's record.
 - **`~/.deployable/`**, a folder readable by you alone (mode 0700; the key, the lessons and the lists in it are 0600):
+  - `downloads-agreed`: your yes to large downloads.
   - `canvas-key`: the signing key. Deleting it makes every existing record read as "recorded on another computer".
   - `zephyr/`, `renode/`: the downloaded tools. `devices/` and `knowledge-cache/`: downloaded chip data and
     vendor answers.
@@ -106,6 +112,13 @@ is sandboxed.
   - `workspaces/.experience/`: `lessons.json`, the settings lines that fixed a board build (shown to later projects
     on that board as data; values of settings named like passwords, keys or tokens are not kept), and `pending/`,
     the last failed board build of each project. `DEPLOYABLE_STATE_DIR` names another folder for these.
-  - `knowledge.json`, `bridge-token`: yours, if you made them.
+  - `knowledge.json`: yours, if you made it.
   Delete `~/.deployable/workspaces/.experience` to forget the lessons, or all of `~/.deployable` to remove
   everything Deployable keeps outside your projects. It is made again when needed.
+
+## The bench in this repository
+
+This repository also holds a bench over HTTP for a Deployable studio (`server/src/cli.ts`, `bridge.ts`, `llm.ts`). It is not in the
+plugin and nothing in the plugin starts it; `npm run bench` builds it into `dist/bench`. It takes its token from
+`DEPLOYABLE_BRIDGE_TOKEN` or `~/.deployable/bridge-token`, never from the command line, and prints it only to a terminal. It passes
+requests to models on to openrouter.ai only where its owner has set a key.

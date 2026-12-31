@@ -15,9 +15,12 @@ import { cleanOutput } from "./clean.js";
 import { readRegular, sign, signedHere, within } from "./safefs.js";
 
 export type Mode = "light" | "strict";
+/** What the person can choose: light, strict, or light without being asked about design ("decide for me"). */
+export type Setting = Mode | "decide";
 /** The file a project or a team commits to ask for a mode: { "mode": "strict" }, in the project's folder or one above it. */
 export const SETTING_FILE = "deployable.json";
-const isMode = (v: unknown): v is Mode => v === "light" || v === "strict";
+const isMode = (v: unknown): v is Setting => v === "light" || v === "strict" || v === "decide";
+const asMode = <W>(v: Setting, why: W): { mode: Mode; why: W; decide?: true } => (v === "decide" ? { mode: "light", why, decide: true } : { mode: v, why });
 const parse = (text: string | undefined): Record<string, unknown> => {
   try { const v: unknown = JSON.parse(text ?? ""); return v && typeof v === "object" ? (v as Record<string, unknown>) : {}; } catch { return {}; }
 };
@@ -26,26 +29,26 @@ const parse = (text: string | undefined): Record<string, unknown> => {
  * The mode a project is worked in, and why. The person's last word on this project comes first, then the project's
  * own setting (the nearest one, no further up than `top`), then a requirement list drawn up earlier. Else light.
  */
-export async function modeOf(dir: string, top: string, planned: boolean): Promise<{ mode: Mode; why: "chosen" | "setting" | "planned" | "default" }> {
+export async function modeOf(dir: string, top: string, planned: boolean): Promise<{ mode: Mode; why: "chosen" | "setting" | "planned" | "default"; decide?: true }> {
   const chosen = parse(await readCanvasText(dir, "mode.json").catch(() => undefined)).mode;
-  if (isMode(chosen)) return { mode: chosen, why: "chosen" };
+  if (isMode(chosen)) return asMode(chosen, "chosen" as const);
   for (let d = path.resolve(dir); ; d = path.dirname(d)) {
     const set = parse(await readRegular(path.join(d, SETTING_FILE), 64 * 1024).catch(() => undefined)).mode;
-    if (isMode(set)) return { mode: set, why: "setting" };
+    if (isMode(set)) return asMode(set, "setting" as const);
     if (d === path.resolve(top) || d === path.dirname(d) || !within(path.resolve(top), d)) break;
   }
   return planned ? { mode: "strict", why: "planned" } : { mode: "light", why: "default" };
 }
-export const setMode = (dir: string, mode: Mode): Promise<unknown> => writeCanvasText(dir, ["mode.json"], `${JSON.stringify({ mode })}\n`);
+export const setMode = (dir: string, mode: Setting): Promise<unknown> => writeCanvasText(dir, ["mode.json"], `${JSON.stringify({ mode })}\n`);
 
 /** The mode a folder's own setting asks for, read once as the server starts: strict is said before anything is written. */
-export function settingAt(dir: string): Mode | undefined {
+export function settingAt(dir: string): Setting | undefined {
   try { const set = parse(readFileSync(path.join(dir, SETTING_FILE), "utf8").slice(0, 64 * 1024)).mode; return isMode(set) ? set : undefined; } catch { return undefined; }
 }
 
 /** One line that says which mode is on, for a reply. */
-export const modeLine = (mode: Mode, why: string): string => mode === "light"
-  ? "MODE: light. The person can ask for strict (each requirement quoted, listed and signed off) at any time; nothing done so far is lost."
+export const modeLine = (mode: Mode, why: string, decide = false): string => mode === "light"
+  ? decide ? "MODE: light, decide for me. Ask nothing about design or trade-offs; name the most important choices just before the END BLOCK. Still stop before anything unsafe, permanent, public or costly, or to drop something asked for." : "MODE: light."
   : `MODE: strict${why === "setting" ? ` (the project's ${SETTING_FILE} asks for it)` : ""}. The person can ask for light at any time; nothing done so far is lost.`;
 
 /** One thing that was asked, with what a check of it gave. */
@@ -82,3 +85,26 @@ export function lightReport(r: LightRecord): string {
     `NOT CHECKED (${open.length})${open.length ? `\n${open.join("\n")}` : `\nNothing was named. If the person asked for something no check above covers, say so in your report.`}`,
   ].join("\n");
 }
+
+/**
+ * What the board itself showed: lines it printed that were checked here, or what the person confirmed they saw.
+ * `fingerprint`: the sources of the program that was on the board; absent where that is not known, and then it
+ * confirms no version.
+ */
+export interface BoardResult { says: string; pass: boolean; by: "board" | "person"; fingerprint?: string }
+const BOARD_FILE = "atboard.json";
+export async function readAtBoard(dir: string): Promise<BoardResult[]> {
+  const { record, mac } = parse(await readCanvasText(dir, BOARD_FILE).catch(() => undefined));
+  if (typeof record !== "string" || !(await signedHere(record, mac))) return [];
+  const list = (parse(record) as { results?: BoardResult[] }).results;
+  return Array.isArray(list) ? list : [];
+}
+/** Adds results; a later one about the same statement on the same program takes the earlier one's place. */
+export async function noteAtBoard(dir: string, results: BoardResult[]): Promise<void> {
+  const next = results.map((r) => ({ ...r, says: line(r.says, 200) })).filter((r) => r.says);
+  const kept = (await readAtBoard(dir)).filter((o) => !next.some((n) => sameWords(n.says, o.says) && n.fingerprint === o.fingerprint));
+  const body = JSON.stringify({ results: [...kept, ...next].slice(-200) });
+  await writeCanvasText(dir, [BOARD_FILE], `${JSON.stringify({ record: body, mac: await sign(body) })}\n`);
+}
+const plain = (s: string): string => s.toLowerCase().replace(/[^\p{L}\p{N}.]+/gu, " ").replace(/\.+(?= |$)/g, "").trim();
+export const sameWords = (a: string, b: string): boolean => plain(a) === plain(b) && plain(a) !== "";

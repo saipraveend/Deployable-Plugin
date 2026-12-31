@@ -8,7 +8,8 @@ import { arduinoMissing, findZephyr, installFailure } from "./build.js";
 import { linkEvidence, readEvidence, recordEvidence, writeRequest, addRequirement } from "./canvas.js";
 import { frameworkOf } from "./framework.js";
 import { partsReadable } from "./parts.js";
-import { buildMcp, chipFits, compilerReason, type BridgeOptions } from "./server.js";
+import { chipFits, compilerReason } from "./replies.js";
+import { buildMcp, type BridgeOptions } from "./server.js";
 import { checkSignals, eventLines, runText, type PinEvent, type SignalRun } from "./signals.js";
 
 /**

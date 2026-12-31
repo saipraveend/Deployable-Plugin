@@ -10,15 +10,15 @@ through the repository's **Security** tab, not a public issue ([SECURITY.md](SEC
 npm install
 npx tsc --noEmit
 npx vitest run        # needs Node 22; a few minutes with Zephyr installed, a minute or two without
-npm run bundle        # rebuilds plugin/deployable-connector.cjs and plugin/THIRD_PARTY_NOTICES.md
+npm run bundle        # writes plugin/server/ and plugin/THIRD_PARTY_NOTICES.md
 npm run skill         # copies the plugin's skill to .claude/skills
 ```
 
 - The source is in `server/src`; the skill is `plugin/skills/firmware/SKILL.md`, kept short, with the
   detail in `references/`. A rule goes in only if it prevents a failure on a real board or is a fact a model gets wrong; one that
   only suits the simulated run is advice in `references/checkable.md`. Never edit
-  `plugin/deployable-connector.cjs` by hand: change the source, run `npm run bundle`, and commit both. CI builds
-  the bundle again and fails if the committed file is not exactly what the source builds.
+  `plugin/server/` by hand: change the source, run `npm run bundle`, and commit both. CI builds
+  it again and fails if the committed files are not exactly what the source builds.
 - Add a test for what you change. Tests that need Zephyr, an Arm compiler or an emulator skip themselves where
   those are missing, so the suite passes on a plain machine.
 - Decisions about a requirement are made by rules over figures from a run, never by a model. A change that lets a

@@ -11,5 +11,6 @@ export { selfTest } from "./selftest.js";
 export { BOARD_PACKS, PACK_CHECK_MAIN, ZEPHYR_CHECK_MAIN, findPack, packCheck, type BoardPack } from "./packs.js";
 export { createShare, readShare, renderSharePage } from "./share.js";
 export { summarize } from "./build.js";
-export { BRIDGE_VERSION, buildMcp, createBridge, type BridgeOptions } from "./server.js";
+export { createBridge } from "./bridge.js";
+export { BRIDGE_VERSION, buildMcp, type BridgeOptions } from "./server.js";
 export { MAX_LIFETIME_S, SESSION_PREFIX, sessionOk, signSession } from "./session.js";

@@ -21,6 +21,28 @@ const ns = linux ? readlinkSync("/proc/self/ns/pid") : "";
 const exited = () => new Promise<number>((done) => { const p = spawn(process.execPath, ["-e", ""]); p.on("exit", () => done(p.pid!)); });
 const since = (t: number) => Date.now() - t;
 
+/**
+ * Runs `body` with a lock module whose file functions are partly replaced. vitest keeps one table of replaced modules
+ * for the whole file, so two tests doing this at once would take each other's replacement, or none: with a slow import
+ * that happened, and the real lock then rightly waited and "ran". So they never overlap, and it is an error if they do.
+ */
+type Fs = typeof import("node:fs/promises");
+let replacing = false;
+async function withFiles(replace: (real: Fs) => Partial<Record<keyof Fs, unknown>>, body: (locked: typeof withFileLock) => Promise<void>): Promise<void> {
+  if (replacing) throw new Error("two tests replace node:fs/promises at the same moment");
+  replacing = true;
+  try {
+    const real = await vi.importActual<Fs>("node:fs/promises");
+    vi.doMock("node:fs/promises", () => ({ ...real, ...replace(real) }));
+    vi.resetModules();
+    await body((await import("./experience.js")).withFileLock);
+  } finally {
+    vi.doUnmock("node:fs/promises");
+    vi.resetModules();
+    replacing = false;
+  }
+}
+
 describe.concurrent("a lock Deployable cannot use is said at once", () => {
   it("a folder where the lock file goes", async () => {
     const file = path.join(await fresh(), "lessons.json");
@@ -28,22 +50,6 @@ describe.concurrent("a lock Deployable cannot use is said at once", () => {
     const t = Date.now();
     await expect(withFileLock(file, async () => "ran")).rejects.toThrow(/is a folder, not a lock Deployable made/);
     expect(since(t)).toBeLessThan(1000);
-  });
-  it.runIf(linux)("a lock another user made", async () => {
-    const file = path.join(await fresh(), "lessons.json");
-    await writeFile(`${file}.lock`, `1\n${hostname()}\n0\nroot`);
-    const fsp = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
-    vi.doMock("node:fs/promises", () => ({ ...fsp, readFile: async (p: string, o: unknown) => { if (String(p).endsWith(".lock")) throw Object.assign(new Error("EACCES"), { code: "EACCES" }); return fsp.readFile(p, o as never); } }));
-    vi.resetModules();
-    try {
-      const { withFileLock: locked } = await import("./experience.js");
-      const t = Date.now();
-      await expect(locked(file, async () => "ran")).rejects.toThrow(/cannot be read \(EACCES\): it belongs to another user/);
-      expect(since(t)).toBeLessThan(1000);
-    } finally {
-      vi.doUnmock("node:fs/promises");
-      vi.resetModules();
-    }
   });
 });
 
@@ -93,26 +99,6 @@ describe.concurrent("a lock someone holds is waited for", () => {
     expect(await withFileLock(file, async () => "ran")).toBe("ran");
     expect(since(t)).toBeGreaterThanOrEqual(22_500);
   }, 40_000);
-  it("another computer's, on a network disk whose clock is a minute behind this computer's", async () => {
-    const dir = await fresh();
-    const file = path.join(dir, "lessons.json");
-    const fsp = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
-    // Every time the disk stamps on a file in this folder is a minute behind.
-    vi.doMock("node:fs/promises", () => ({ ...fsp, stat: async (p: string, o?: unknown) => { const s = await fsp.stat(p, o as never); if (String(p).startsWith(dir)) (s as { mtimeMs: number }).mtimeMs -= 60_000; return s; } }));
-    vi.resetModules();
-    try {
-      const { withFileLock: locked } = await import("./experience.js");
-      await writeFile(`${file}.lock`, `4242\nother-host\n${Date.now()}\nlive`);
-      setTimeout(() => void rm(`${file}.lock`, { force: true }), 3000);
-      const t = Date.now();
-      expect(await locked(file, async () => "ran")).toBe("ran");
-      // Before, the lock looked a minute old and was taken at once, with its holder still at work.
-      expect(since(t)).toBeGreaterThanOrEqual(2900);
-    } finally {
-      vi.doUnmock("node:fs/promises");
-      vi.resetModules();
-    }
-  }, 20_000);
   it("is refreshed by its holder while a slow change runs", async () => {
     const file = path.join(await fresh(), "lessons.json");
     const stamps: number[] = [];
@@ -120,6 +106,32 @@ describe.concurrent("a lock someone holds is waited for", () => {
       for (let i = 0; i < 3; i++) { stamps.push((await stat(`${file}.lock`)).mtimeMs); await new Promise((r) => setTimeout(r, 3500)); }
     });
     expect(stamps.at(-1)!).toBeGreaterThan(stamps[0]!);
+  }, 20_000);
+});
+
+// One after another: see withFiles.
+describe("a lock on files that behave otherwise", () => {
+  it.runIf(linux)("a lock another user made is said at once", async () => {
+    const file = path.join(await fresh(), "lessons.json");
+    await writeFile(`${file}.lock`, `1\n${hostname()}\n0\nroot`);
+    await withFiles((real) => ({ readFile: async (p: string, o: unknown) => { if (String(p).endsWith(".lock")) throw Object.assign(new Error("EACCES"), { code: "EACCES" }); return real.readFile(p, o as never); } }), async (locked) => {
+      const t = Date.now();
+      await expect(locked(file, async () => "ran")).rejects.toThrow(/cannot be read \(EACCES\): it belongs to another user/);
+      expect(since(t)).toBeLessThan(1000);
+    });
+  });
+  it("another computer's is waited for, on a network disk whose clock is a minute behind this computer's", async () => {
+    const dir = await fresh();
+    const file = path.join(dir, "lessons.json");
+    // Every time the disk stamps on a file in this folder is a minute behind.
+    await withFiles((real) => ({ stat: async (p: string, o?: unknown) => { const s = await real.stat(p, o as never); if (String(p).startsWith(dir)) (s as { mtimeMs: number }).mtimeMs -= 60_000; return s; } }), async (locked) => {
+      await writeFile(`${file}.lock`, `4242\nother-host\n${Date.now()}\nlive`);
+      setTimeout(() => void rm(`${file}.lock`, { force: true }), 3000);
+      const t = Date.now();
+      expect(await locked(file, async () => "ran")).toBe("ran");
+      // Before, the lock looked a minute old and was taken at once, with its holder still at work.
+      expect(since(t)).toBeGreaterThanOrEqual(2900);
+    });
   }, 20_000);
 });
 

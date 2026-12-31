@@ -28,7 +28,7 @@ async function one([part, board]) {
   const started = Date.now();
   try {
     const mcp = JSON.parse(readFileSync(path.join(plugin, ".mcp.json"), "utf8")).mcpServers.deployable;
-    await client.connect(new StdioClientTransport({ command: mcp.command, args: mcp.args.map((a) => a.replace("${CLAUDE_PLUGIN_ROOT}", plugin)), cwd: dir, env: process.env, stderr: "ignore" }));
+    await client.connect(new StdioClientTransport({ command: mcp.command, args: mcp.args.map((a) => a.replace("${CLAUDE_PLUGIN_ROOT}", plugin)), cwd: dir, env: { ...process.env, DEPLOYABLE_DOWNLOADS: "yes" }, stderr: "ignore" }));
     const call = async (name, a) => { for (let i = 0; ; i++) { const r = await client.callTool({ name, arguments: a }, undefined, { timeout: 30 * 60_000 }); const text = r.content.map((c) => c.text).join("\n"); if (i > 40 || !/is still being installed|still running/.test(text)) return { ok: !r.isError, text }; await new Promise((done) => setTimeout(done, 5000)); } };
     const said = await call("part_driver", { part, board });
     row.driver = /^DRIVER for [^:]+: (\S+)/m.exec(said.text)?.[1];

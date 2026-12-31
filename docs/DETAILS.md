@@ -7,6 +7,8 @@ downloaded, what is kept where, and how to work on the plugin.
 
 ## The first run
 
+- Before the first large download Claude Code asks you, once for this computer. Without your yes nothing is downloaded and
+  nothing is run.
 - The first Zephyr request sets Zephyr 4.5.1 up on this computer: **about 750 MB on the disk, from github.com and
   pypi.org, once, into `~/.deployable/zephyr`, a few minutes** on a fast line. It needs `git`, `curl` and a C
   compiler (`gcc`). Where one is missing, Claude shows you the one command that installs it (Debian and Ubuntu);
@@ -15,8 +17,7 @@ downloaded, what is kept where, and how to work on the plugin.
 - The page's **Try it** tab has its own compiler: 150 MB to download and about 250 MB on the disk, once, beside the first
   run. `DEPLOYABLE_LIVE=off` in the environment leaves that tab and its compiler out.
 - The first build for a real board also downloads that board's compiler (100 to 200 MB) and the chip maker's files
-  for Zephyr (up to 1.5 GB for the makers with most chips). It starts as soon as you name the board, while the code
-  is being written.
+  for Zephyr (up to 1.5 GB for the makers with most chips). For a Raspberry Pi Pico 2 everything together took 1.6 GB.
 - An Arduino sketch that includes Adafruit's GFX, SSD1306 or BusIO library, and finds no copy on this computer, gets
   it from Adafruit's GitHub, at a fixed version, into `~/.deployable/arduino`.
 - A library the code uses (LVGL, Mbed TLS, a file system) is fetched when a build first needs it. Wi-Fi and Bluetooth
@@ -54,7 +55,7 @@ with stand-ins, but the authors have not run it against the real thing.
 | **Other frameworks**: ESP-IDF, PlatformIO, STM32Cube HAL, FreeRTOS, Mbed, Rust, MicroPython, CircuitPython, the Pico SDK, Linux on a single-board computer | **Does:** holds the requirements to your words; builds the project where its build system is one of `make`, CMake, PlatformIO (`pio run`), ESP-IDF (`idf.py`), `cargo` or, for an Arduino sketch, `arduino-cli compile` for the board you name (uno, nano, esp32, pico and other common names, or arduino-cli's own), and that tool is installed; flash (`arduino-cli upload`, `pio run -t upload`, `idf.py flash`); serial; judges recordings; records your word. Claude writes the code in the framework you asked for. **Does not:** run it simulated. No requirement is decided until the code has run on your board. It does not install these tools: where `arduino-cli`, a board's core or `pio` is missing it says so, lists the exact commands that install it, and carries on. A MicroPython program has nothing to build. | Planning: tested. Builds and uploads with arduino-cli, PlatformIO, ESP-IDF and cargo: not tested by the authors with the real tools or a real board (the arduino-cli and pio commands are tested against stand-ins that record what they are asked). |
 | **Linux** | Everything above. | Tested (x86-64). |
 | **macOS** | No simulated run and no register trace. Deployable still plans, builds for the board, writes the page, flashes, reads serial, and records your word. | Not tested by the authors. |
-| **Windows** | Inside WSL it is Linux. Outside WSL, `verify` installs and runs nothing and says so. | Not tested by the authors. |
+| **Windows** | Inside WSL it is Linux: start `claude` in a WSL terminal (the desktop app's own WSL sessions load no plugins). The page is opened on Windows, where the USB ports are. Outside WSL, `verify` installs and runs nothing and says so. | Not tested by the authors. |
 | **Claude Code on the web** | A cloud session has no board: flash and serial are not possible there. Claude sends you the firmware file and records what you see. | Tested. |
 
 When Deployable cannot do a part of a request, its reply has a line starting `NOT SUPPORTED BY DEPLOYABLE`, says
@@ -137,9 +138,24 @@ its folder or one above:
 { "mode": "strict" }
 ```
 
+Say "change settings" to choose between three ways: build freely (light), strict, or "decide for me" (light, and Claude asks
+nothing about design; it names the main choices it made). The setting is kept with the project.
+
 You can switch either way at any time. The code, the runs and the list stay, and the reply says which mode is on. A project that
 already has a requirement list from an earlier version stays strict until you say otherwise. What counts as a pass is the same in
 both: arithmetic on a run's own figures, never a judgement, and never a simulated run called a run on hardware.
+
+### How a report ends
+
+A report on firmware ends with a block that Deployable writes from its record and the files that exist: the version, one of six
+statuses, the files, the checks and the next step. "Confirmed on your board" is given only when everything you asked
+for that needs the board was shown there, for that exact version: by lines it printed after Deployable loaded it, or by your own
+confirmed word. Until then the heading says how much is, such as "1 of 4 confirmed on your board". The version goes up when the code changes
+after you were given one, and is kept in `.deployable/project.json` for the next chat.
+
+Two hooks belong to the plugin. When a turn that worked on firmware ends without the block, or with a changed one, the first
+asks Claude once to add it. The second only notes that hooks work in your client. They run nothing else, send nothing out, and
+do nothing in other chats. If a client does not run them, only the skill's text asks for the block.
 
 ## The chip makers' own servers
 
@@ -211,15 +227,15 @@ npm run check
 bare-metal program must keep time in Renode and QEMU. It needs the tools above, `gcc-arm-none-eabi` and
 `qemu-system-arm`.
 
-`npm run bundle` rebuilds `plugin/deployable-connector.cjs` from `server/src`; the plugin is installed straight
-from this repository, so that file is what people run. A change to `server/src` is committed together with the
-rebuilt bundle, and CI builds the bundle again from the source and fails if the committed file differs, so the
-bundle can never hold anything the source does not. [CONTRIBUTING.md](../CONTRIBUTING.md) has the short version.
+`npm run bundle` writes `plugin/server/` from `server/src`: readable code, one file for each source file, with the npm
+packages it uses in `vendor/`. The plugin is installed straight from this repository, so those files are what people run. A change to `server/src` is committed together with the
+files it writes, and CI writes them again from the source and fails if the committed ones differ, so they
+can never hold anything the source does not. [CONTRIBUTING.md](../CONTRIBUTING.md) has the short version.
 `.claude/skills/firmware/` is a copy of the plugin's skill, kept in step by `npm run skill`, so that a
 session opened on this repository has the skill too. Opening this repository in Claude Code asks before starting
 its own copy of the server (`.mcp.json`).
 
-The self-hosted bridge mode (the same file without `--stdio`) takes its token from `DEPLOYABLE_BRIDGE_TOKEN`, or
+The bench over HTTP is not part of the plugin: `npm run bench` builds it into `dist/bench`. It takes its token from `DEPLOYABLE_BRIDGE_TOKEN`, or
 makes one in `~/.deployable/bridge-token`; it is not accepted on the command line, and is printed only to a
 terminal. A relative `mcpJson` path in `knowledge.json` is read from that file's own folder.
 

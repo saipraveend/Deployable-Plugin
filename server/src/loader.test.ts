@@ -1,8 +1,7 @@
-import { describe, expect, it } from "vitest";
-import { ESPTOOL_JS, ESP_JS } from "./espjs.js";
-import { dfuTarget, espChip, espTarget, loadSection, loadSteps, LOADER_JS, setupFor, WINDOWS_STEPS, type LoadWay } from "./loader.js";
+import { describe,expect,it } from "vitest";
+import { ESPTOOL_JS,espScript } from "./espjs.js";
+import { dfuTarget,espChip,espTarget,loadSection,loadSteps,LOADER_JS,setupFor,WINDOWS_STEPS,type LoadWay } from "./loader.js";
 import { readFileSync } from "node:fs";
-import { inflateSync } from "node:zlib";
 
 type Load = (dev: unknown, image: Uint8Array, start: number, say: (k: string, f: number) => void, log?: (t: string) => void, waiting?: () => void, patience?: number) => Promise<{ checked: boolean }>;
 /** The section and its script, as the page has them. */
@@ -196,6 +195,6 @@ describe("one page for every board", () => {
   it("carries the esptool-js of package.json", () => {
     const at = (p: string) => readFileSync(new URL(p, import.meta.url), "utf8");
     expect((JSON.parse(at("../../package.json")) as { devDependencies: Record<string, string> }).devDependencies["esptool-js"]).toBe(ESPTOOL_JS);
-    expect(inflateSync(Buffer.from(ESP_JS, "base64")).toString("utf8")).toContain("loadEsp");
+    expect(espScript()).toContain("loadEsp");
   });
 });

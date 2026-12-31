@@ -17,7 +17,7 @@ async function session(name, work) {
   const client = new Client({ name: "e2e", version: "1" });
   try {
     const mcp = JSON.parse(readFileSync(path.join(plugin, ".mcp.json"), "utf8")).mcpServers.deployable;
-    await client.connect(new StdioClientTransport({ command: mcp.command, args: mcp.args.map((a) => a.replace("${CLAUDE_PLUGIN_ROOT}", plugin)), cwd, env: process.env, stderr: "ignore" }));
+    await client.connect(new StdioClientTransport({ command: mcp.command, args: mcp.args.map((a) => a.replace("${CLAUDE_PLUGIN_ROOT}", plugin)), cwd, env: { ...process.env, DEPLOYABLE_DOWNLOADS: "yes" }, stderr: "ignore" }));
     await work(async (tool, args) => {
       const r = await client.callTool({ name: tool, arguments: args }, undefined, { timeout: 15 * 60_000 });
       return { ok: !r.isError, text: r.content.map((c) => c.text).join("\n") };
@@ -73,7 +73,7 @@ int main(void)
   check(`${name}: the program can be tried on the page, and the checks pass there too`, /TRY IT: the page now runs/.test(v.text + page.text) && !/came out differently/.test(v.text + page.text) && existsSync(path.join(dir, ".deployable", "live.js")), v.text + page.text);
   const one = /^FIRMWARE FOR THE PERSON: (.+\.html)$/m.exec(v.text)?.[1], html = one ? readFileSync(one, "utf8") : "";
   check(`${name}: one page has the program to try, the firmware and what it takes on the chip`, html.includes("globalThis.DEPLOYABLE_LIVE = {") && html.includes('id="ld-go"') && /Program memory[\s\S]*Working memory/.test(html) && /For Nucleo G431RB/.test(html), `${one}\n${v.text}`);
-  check(`${name}: the reply says what each kind of computer needs`, /- Windows: [\s\S]*- Mac: [\s\S]*- Linux: /.test(v.text), v.text);
+  check(`${name}: the reply says what each kind of computer needs`, /ON ANY COMPUTER: |- Windows: [\s\S]*- Mac: [\s\S]*- Linux: /.test(v.text), v.text);
   check(`${name}: Renode traces the chip's registers`, /The image wrote registers of: .*GPIO/.test(page.text), page.text);
 });
 
@@ -87,7 +87,7 @@ const light = () => session("light", async (call, cwd) => {
   check("light: a wrong figure fails, and the page is not pushed", /FAILED \(1\)\n- twice a second:/.test(bad.text) && /no need to show it now/.test(bad.text) && /PASSED \(0\)/.test(bad.text), bad.text);
   const v = await call("verify", ask(500));
   check("light: no plan is wanted, and what was not checked is said", /PASSED \(1\)\n- twice a second:/.test(v.text) && /NOT CHECKED \(1\)\n- over Wi-Fi/.test(v.text) && /MODE: light/.test(v.text) && !/call plan|requirements? pass/.test(v.text), v.text);
-  check("light: the reply ends with what there is", /WHAT YOU HAVE[\s\S]*blink\/blink\.ino[\s\S]*Next: /.test(v.text), v.text);
+  check("light: the reply ends with the END BLOCK, made from the record", /\nEND BLOCK[^\n]*\n## blink v1\.0: ready to try\n[\s\S]*Tested in simulation, not on a real board\.[\s\S]*blink-v1\.0\.html[\s\S]*\*\*Checks:\*\* 1 passed · 0 failed · 1 needs a real board \(over Wi-Fi\)[\s\S]*\*\*Next:\*\* [^\n]+$/.test(v.text), v.text);
 });
 
 const bareMetal = () => session("bare metal", async (call, cwd, client) => {

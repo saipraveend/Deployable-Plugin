@@ -103,8 +103,8 @@ export function openSteps(a: EditorAsk, name: string): string {
 
 const LEAVE = /^(?:build.*|\.deployable|\.git|\.pio|node_modules|target|managed_components|twister-out.*|__pycache__|\.env.*|.*\.(?:pem|key))$/;
 
-/** A zip of the project's own files (no build output, no record, no key files), kept in .deployable for sending. */
-export async function zipProject(dir: string, name: string): Promise<{ file: string; count: number } | undefined> {
+/** A zip of the project's own files (no build output, no record, no key files), kept in .deployable for sending. `more`: files to add, such as the firmware; `as`: the zip's own name. */
+export async function zipProject(dir: string, name: string, more: { rel: string; file: string }[] = [], as = name): Promise<{ file: string; count: number } | undefined> {
   const files: { rel: string; data: Buffer }[] = [];
   let total = 0;
   const walk = async (rel: string, depth: number): Promise<void> => {
@@ -117,7 +117,8 @@ export async function zipProject(dir: string, name: string): Promise<{ file: str
   };
   await walk("", 0);
   if (!files.length) return undefined;
-  const at = await canvasPath(dir, `${name}.zip`);
+  for (const m of more) { const t = await readRegularBytes(m.file, 32 * 1024 * 1024).catch(() => undefined); if (t && !files.some((f) => f.rel === m.rel)) files.push({ rel: m.rel, data: t }); }
+  const at = await canvasPath(dir, `${as}.zip`);
   await writeWhole(at, zipOf(files.map((f) => ({ name: `${name}/${f.rel}`, data: f.data }))));
   return { file: at, count: files.length };
 }

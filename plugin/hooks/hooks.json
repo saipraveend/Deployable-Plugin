@@ -1,0 +1,24 @@
+{
+  "description": "Deployable: a report about firmware ends with the block made from its record. Both call the plugin's own running server, and do nothing in a chat that has not used it.",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "mcp__plugin_deployable_deployable__(verify|build|existing_code|result_page)",
+        "hooks": [{ "type": "mcp_tool", "server": "plugin:deployable:deployable", "tool": "turn", "input": { "event": "ran" }, "timeout": 10 }]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:deployable:deployable",
+            "tool": "turn",
+            "input": { "event": "end", "said": "${last_assistant_message}", "again": "${stop_hook_active}", "tasks": "${background_tasks}", "transcript": "${transcript_path}" },
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -25,7 +25,9 @@ sim/
 trace-*.elf
 result.html
 light.json
-mode.json
+atboard.json
+*-v*.html
+*-v*.zip
 checked.json
 lessons-shown.json
 build-failure.json

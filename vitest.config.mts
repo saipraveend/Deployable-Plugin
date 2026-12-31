@@ -13,6 +13,7 @@ export default defineConfig({
     testTimeout: 60_000,
     globalSetup: ["tests/setup.ts"],
     env: {
+      DEPLOYABLE_DOWNLOADS: "yes",
       DEPLOYABLE_LL_ROOT: path.resolve("tests/fixtures/none"),
       DEPLOYABLE_KEY_FILE: path.join(scratch, "canvas-key"),
       DEPLOYABLE_STATE_DIR: path.join(scratch, "state"),

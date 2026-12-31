@@ -183,11 +183,11 @@ export function sketchCpp(files: { file: string; text: string }[]): string {
 
 // ── Libraries ───────────────────────────────────────────────────────────────────────────────────────────────────
 
-/** Libraries fetched when the person has no copy: their makers' own files at a fixed version (BSD and MIT licensed). */
-const FETCHED: { header: string; name: string; repo: string; tag: string }[] = [
-  { header: "Adafruit_GFX.h", name: "Adafruit_GFX_Library", repo: "https://github.com/adafruit/Adafruit-GFX-Library", tag: "2.0.1" },
-  { header: "Adafruit_SSD1306.h", name: "Adafruit_SSD1306", repo: "https://github.com/adafruit/Adafruit_SSD1306", tag: "2.5.18" },
-  { header: "Adafruit_I2CDevice.h", name: "Adafruit_BusIO", repo: "https://github.com/adafruit/Adafruit_BusIO", tag: "1.17.4" },
+/** Libraries fetched when the person has no copy: their makers' own files at a fixed version and commit (BSD and MIT licensed). */
+const FETCHED: { header: string; name: string; repo: string; tag: string; commit: string }[] = [
+  { header: "Adafruit_GFX.h", name: "Adafruit_GFX_Library", repo: "https://github.com/adafruit/Adafruit-GFX-Library", tag: "2.0.1", commit: "2f0b8dfb1ac8f1d8efefe6eca3d9b04dd8df4cf3" },
+  { header: "Adafruit_SSD1306.h", name: "Adafruit_SSD1306", repo: "https://github.com/adafruit/Adafruit_SSD1306", tag: "2.5.18", commit: "67dee7c809a9b1442362f1ba331cf4105e222526" },
+  { header: "Adafruit_I2CDevice.h", name: "Adafruit_BusIO", repo: "https://github.com/adafruit/Adafruit_BusIO", tag: "1.17.4", commit: "3b8364267c3ee6e16bad91bc2101aefbd5b5915f" },
 ];
 /** Headers of the C and C++ libraries and of chips' own code: not looked for among Arduino libraries. */
 const SYSTEM = /^(?:std\w+|string|strings|math|ctype|limits|float|time|errno|assert|setjmp|signal|locale|wchar|inttypes|stdarg|sys\/\w+)\.h$|^[a-z_]+$/;
@@ -267,7 +267,7 @@ async function librariesFor(dir: string, own: { file: string; text: string }[], 
 const codeKeepingIncludes = (text: string) => text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (m) => m.replace(/[^\n]/g, " "));
 
 /** Fetches one of the known libraries once for this computer, whole or not at all. */
-async function fetchLibrary(k: { name: string; repo: string; tag: string }, home: string): Promise<string | { problem: string }> {
+async function fetchLibrary(k: { name: string; repo: string; tag: string; commit: string }, home: string): Promise<string | { problem: string }> {
   const root = path.join(home, ".deployable", "arduino");
   const to = path.join(root, `${k.name}-${k.tag}`);
   if (existsSync(path.join(to, "library.properties"))) return to;
@@ -278,6 +278,12 @@ async function fetchLibrary(k: { name: string; repo: string; tag: string }, home
   if (r.exitCode !== 0) {
     await rm(part, { recursive: true, force: true });
     return { problem: `The library ${k.name} ${k.tag} is not on this computer and could not be fetched from ${k.repo}: ${r.spawnError ?? r.output.trim().split("\n").pop() ?? "no answer"}. Install it in the Arduino IDE or put it in the project's lib folder, then run again.` };
+  }
+  // A tag can be moved to other code: only the commit it named when this was written is used.
+  const got = await run("git", ["-c", "core.hooksPath=/dev/null", "-C", part, "rev-parse", "HEAD"], { cwd: root, timeoutMs: 10_000 });
+  if (got.output.trim() !== k.commit) {
+    await rm(part, { recursive: true, force: true });
+    return { problem: `The library ${k.name} at ${k.repo} is not release ${k.tag} as Deployable knows it (expected commit ${k.commit}), so it was not used. Install it in the Arduino IDE or put it in the project's lib folder, then run again.` };
   }
   await rename(part, to).catch(async (e: Error) => { await rm(part, { recursive: true, force: true }); if (!existsSync(to)) throw e; });
   return to;

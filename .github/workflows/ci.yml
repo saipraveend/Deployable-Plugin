@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   # The plugin is run by the Node on a person's computer, 20 or newer: the types are checked and the bundle is built
-  # on 20. The bundle people install is the committed file, so it must be exactly what the source builds.
+  # on 20. What people install is the committed files, so it must be exactly what the source builds.
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -29,7 +29,7 @@ jobs:
       - run: npx tsc --noEmit
       - run: npm run bundle
       - name: The committed bundle and notices are what the source builds
-        run: git diff --exit-code plugin/
+        run: git add -N plugin && git diff --exit-code plugin/
       - name: The repository's copy of the skill is the plugin's
         run: npm run skill && git diff --exit-code .claude/skills
       - name: The bundle starts on Node 20

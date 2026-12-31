@@ -49,7 +49,7 @@ int main(void)
 }
 `;
 
-const env = { ...process.env };
+const env = { ...process.env, DEPLOYABLE_DOWNLOADS: "yes" };
 async function buildFor(board) {
   const dir = path.join(root, board.replace(/[^A-Za-z0-9]+/g, "_"));
   mkdirSync(path.join(dir, "src"), { recursive: true });

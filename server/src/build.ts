@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { askFirst, downloadsAgreed } from "./agree.js";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -226,6 +227,8 @@ export const installsFinished = (): number => finished;
  * the next call finds it done or still going rather than half done.
  */
 function installOnce(script: string, args: string[], timeoutMs: number, onOutput?: (chunk: string) => void, signal?: AbortSignal, waitMs?: number): Promise<Installed | { waiting: number }> {
+  // The last word on it: whoever calls this, no installer starts without the person's yes.
+  if (!downloadsAgreed()) return Promise.reject(new Error(askFirst("what this needs")!));
   const key = [script, ...args].join(" ");
   let job = jobs.get(key);
   const failed = job ? undefined : failures.get(key);
@@ -339,6 +342,8 @@ export async function ensureRenode(signal?: AbortSignal, waitMs?: number): Promi
   const script = beside("install-renode.sh");
   if (existsSync(path.join(own, ".installed")) || (!script && existsSync(path.join(own, "renode")))) { onPath(own); return undefined; }
   if (!script) return "the emulator (Renode) is not installed on this machine";
+  const ask = askFirst("the emulator Renode (about 85 MB)");
+  if (ask) return ask;
   const r = await installOnce(script, [], 10 * 60_000, undefined, signal, waitMs);
   if ("waiting" in r) return stillInstalling("The emulator (Renode)", r.waiting);
   if (r.exitCode !== 0 || !existsSync(path.join(own, ".installed"))) return `the emulator (Renode) could not be installed: ${installFailure(r.output, "builds.renode.io or github.com (Renode's releases)")}.${notRetried(r)}`;
@@ -799,6 +804,8 @@ export async function ensureToolchain(board: string, onOutput?: (chunk: string) 
   const base = findZephyr();
   const b = base ? zephyrBoard(base, board) : undefined;
   if (!script || !b?.toolchain || !base || path.resolve(base) !== path.join(zephyrRoot(), "ws", "zephyr")) return problem;
+  const ask = askFirst(`the compiler for ${board} (100 to 200 MB)`);
+  if (ask) return ask;
   onOutput?.(`No compiler for ${board} here yet: installing ${b.toolchain} (first time only)…\n`);
   const r = await installOnce(script, ["--sdk", b.toolchain], 30 * 60_000, onOutput, signal, waitMs);
   if ("waiting" in r) return stillInstalling(`The compiler for ${board} (${b.toolchain})`, r.waiting);
@@ -817,6 +824,7 @@ export async function liveToolchain(onOutput?: (chunk: string) => void, signal?:
   if (there) return there;
   const script = installer(), base = findZephyr();
   if (!script || !base || path.resolve(base) !== path.join(root, "ws", "zephyr")) return `the compiler for its processor (${LIVE_COMPILER} of the Zephyr SDK) is not on this computer`;
+  if (!downloadsAgreed()) return "the compiler for its processor (150 MB) is downloaded only after the person has agreed (setup)";
   const r = await installOnce(script, ["--live"], 30 * 60_000, onOutput, signal);
   if ("waiting" in r) return "the compiler for its processor is still being installed";
   return have() ?? `the compiler for its processor could not be installed: ${installFailure(r.output, "github.com (the Zephyr SDK's releases)")}`;
@@ -876,13 +884,18 @@ export async function ensureZephyr(board?: string, onOutput?: (chunk: string) =>
   let base = findZephyr();
   if (script && (!base || path.resolve(base) === ownBase) && !zephyrDone(root)) {
     const older = olderZephyr(root);
-    if (older) onOutput?.(`This Deployable builds with Zephyr ${zephyrRelease()}; the ${older} an earlier one installed is replaced now (once)…\n`);
-    const r = await installOnce(script, [], 30 * 60_000, onOutput, signal, waitMs);
-    if ("waiting" in r) return stillInstalling(`Zephyr ${zephyrRelease()} (about 750 MB, once)`, r.waiting);
-    base = findZephyr();
-    // An update that could not be fetched (no network just now) leaves the older release whole, and it still builds.
-    if (r.exitCode !== 0 && base && olderZephyr(root)) onOutput?.(`Zephyr ${zephyrRelease()} could not be fetched (${installFailure(r.output)}), so ${olderZephyr(root)} is used for now.\n`);
-    else if (r.exitCode !== 0 || !base) return `Zephyr could not be installed: ${installFailure(r.output)}.${notRetried(r)}\n\n${ZEPHYR_MISSING()}`;
+    const ask = askFirst(`Zephyr ${zephyrRelease().replace(/^v/, "")} (about 750 MB on the disk, from github.com and pypi.org)`);
+    // An older one that is whole still builds: it is used until the person has agreed.
+    if (ask && !(older && base)) return ask;
+    if (!ask) {
+      if (older) onOutput?.(`This Deployable builds with Zephyr ${zephyrRelease()}; the ${older} an earlier one installed is replaced now (once)…\n`);
+      const r = await installOnce(script, [], 30 * 60_000, onOutput, signal, waitMs);
+      if ("waiting" in r) return stillInstalling(`Zephyr ${zephyrRelease()} (about 750 MB, once)`, r.waiting);
+      base = findZephyr();
+      // An update that could not be fetched (no network just now) leaves the older release whole, and it still builds.
+      if (r.exitCode !== 0 && base && olderZephyr(root)) onOutput?.(`Zephyr ${zephyrRelease()} could not be fetched (${installFailure(r.output)}), so ${olderZephyr(root)} is used for now.\n`);
+      else if (r.exitCode !== 0 || !base) return `Zephyr could not be installed: ${installFailure(r.output)}.${notRetried(r)}\n\n${ZEPHYR_MISSING()}`;
+    }
   }
   if (!base) return ZEPHYR_MISSING();
   if (!board || /^(native_|qemu_x86|unit_testing)/.test(board) || !script || path.resolve(base) !== ownBase) return undefined;
@@ -891,6 +904,8 @@ export async function ensureZephyr(board?: string, onOutput?: (chunk: string) =>
   const paths = modulePaths(base);
   const missing = [...(zephyrBoard(base, board)?.modules ?? []), ...(other ? ["picolibc"] : [])].filter((m) => paths.has(m) && !moduleFetched(base!, m, paths));
   if (!missing.length) return undefined;
+  const ask = askFirst(`the chip support for ${board} (${missing.join(", ")}: up to 1.5 GB for the makers with most chips)`);
+  if (ask) return ask;
   // Said before it starts: a chip maker's module is some hundred MB, and the wait is otherwise unexplained.
   onOutput?.(`Fetching the Zephyr modules ${board} needs (${missing.join(", ")}) from github.com: first time only, and a chip maker's module can be several hundred MB…\n`);
   const r = await installOnce(script, missing, 30 * 60_000, onOutput, signal, waitMs);
@@ -922,6 +937,8 @@ export async function ensureLibraries(symbols: string[], onOutput?: (chunk: stri
   if (!names.length) return { fetched: arrived };
   const script = installer();
   if (!script || path.resolve(base) !== path.join(zephyrRoot(), "ws", "zephyr")) return { fetched: [], problem: `The code needs ${names.join(", ")}, which the Zephyr in ${base} does not have yet. It is the person's own Zephyr, so nothing was changed in it: \`west update ${names.join(" ")}\`, run there, fetches ${names.length === 1 ? "it" : "them"}.` };
+  const ask = askFirst(names.join(", "));
+  if (ask) return { fetched: [], problem: ask };
   onOutput?.(`The code uses ${names.join(", ")}: fetching ${names.length === 1 ? "it" : "them"} from github.com (once)…\n`);
   const at = (n: string) => path.join(base, "..", paths.get(n)!);
   for (const n of names) arrivals.set(at(n), 0);
@@ -947,6 +964,8 @@ export async function ensureClosedFiles(base: string, output: string, agreed?: s
   if (!c || !script || theirOwn(base) || isThere(c)) return {};
   const free = needNoYes(c);
   if (!free && agreed !== c.module) return {};
+  const ask = askFirst(`what ${c.maker} gives only compiled (${c.module})`);
+  if (ask) return { problem: ask };
   onOutput?.(`The program uses files ${c.maker} gives only compiled: fetching ${c.count === 1 ? "one" : c.count} (once)…\n`);
   const r = await installOnce(script, ["--maker-files", c.module, ...(c.only ? ["--only", c.only] : [])], 30 * 60_000, onOutput, signal, waitMs);
   if ("waiting" in r) return { problem: stillInstalling(`What ${c.maker} gives only compiled (${c.module})`, r.waiting) };
@@ -986,7 +1005,7 @@ export async function buildWithLibraries<T extends { ok: boolean }>(first: T, bu
 /**
  * Starts what a first run on this computer still has to download (Zephyr, the board's chip support, its compiler), so
  * that it goes on while the code is being written, and says what that is; empty where nothing is missing or nothing
- * can be installed here. A build or run waits for what is still going on, and reports what failed.
+ * can be installed here. Without the person's yes nothing is started, only said. A build or run waits for what is still going on, and reports what failed.
  */
 export function prepareZephyr(board?: string): string[] {
   const root = zephyrRoot();
@@ -1002,7 +1021,7 @@ export function prepareZephyr(board?: string): string[] {
     ...(real && (!done || modules.length) ? [`the chip support for ${real} (up to 1.5 GB for the makers with most chips)`] : []),
     ...(real && (!done || toolchainProblem(real)) ? ["its compiler (100 to 200 MB)"] : []),
   ];
-  if (lacking.length) void (async () => {
+  if (lacking.length && downloadsAgreed()) void (async () => {
     if (process.platform === "linux" && await ensureZephyr()) return;
     if (real && !(await ensureZephyr(real))) await ensureToolchain(real);
   })().catch(() => undefined);
@@ -1021,6 +1040,9 @@ export function boardFilesChanged(dir: string, board: string, buildDir = path.jo
   const kept = (name: string) => (new RegExp(`^${name}:[A-Z]+=(.*)$`, "m").exec(cache)?.[1] ?? "").split(/[;\s]+/).filter(Boolean).map((f) => path.resolve(dir, f));
   const listed = new Set([...kept("DTC_OVERLAY_FILE"), ...kept("CONF_FILE")]);
   if ([...listed].some((f) => !existsSync(f))) return true;
+  // Zephyr remembers the shield too, also when CMakeLists.txt no longer sets it, or sets it for the real board only.
+  const at = (f: string) => { try { return statSync(f).mtimeMs; } catch { return 0; } };
+  if (/^(?:CACHED_)?SHIELD:[A-Z]+=\S/m.test(cache) && at(path.join(dir, "CMakeLists.txt")) > at(path.join(buildDir, "CMakeCache.txt"))) return true;
   // Set up with another release of Zephyr (Deployable was updated since) or another compiler: neither carries over.
   const made = field(parseYaml(readText(path.join(buildDir, "build_info.yml"))), "cmake");
   const release = text(field(field(made, "zephyr"), "version"));

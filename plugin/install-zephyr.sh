@@ -13,6 +13,7 @@
 # step writes a mark that the install is complete; Deployable trusts nothing before it. Deployable runs this by
 # itself when it is needed.
 set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="${DEPLOYABLE_ZEPHYR_DIR:-$HOME/.deployable/zephyr}"
 case "$ROOT" in /*) ;; *) ROOT="$PWD/$ROOT" ;; esac
 VERSION="${ZEPHYR_VERSION:-v4.5.1}"
@@ -33,7 +34,7 @@ IMGTOOL_VERSION="2.5.2"
 UV_VERSION="0.14.0"
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 DONE="$ROOT/.installed-$VERSION"
-sdk=""; live=""; blobs=""; only=""; modules=()
+sdk=""; live=""; extra=""; blobs=""; only=""; modules=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --sdk) sdk="${2:-}"; shift 2 || { echo "--sdk needs a processor kind, such as --sdk arm"; exit 2; } ;;
@@ -173,10 +174,14 @@ if [ ! -f "$DONE" ]; then
   # An environment made for an older Zephyr may hold a Python that is too old for this one: it is made again.
   if [ -x "$ROOT/venv/bin/python" ] && ! "$ROOT/venv/bin/python" -I -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; then rm -rf "$ROOT/venv"; fi
   [ -x "$ROOT/venv/bin/pip" ] || make_venv
+  # For the release Deployable builds with, every Python package is one version, held to its SHA-256 (the two lists beside
+  # this file). For another release there is no such list: the versions named above, and what that Zephyr asks for.
+  locked=""; [ "$VERSION" != v4.5.1 ] || [ ! -f "$HERE/zephyr-python.txt" ] || locked=1
   tools=("west==$WEST_VERSION")
-  cmake --version 2>/dev/null | awk 'NR == 1 { split($3, v, "."); ok = v[1] > 3 || (v[1] == 3 && v[2] >= 28) } END { exit !ok }' || tools+=("cmake==$CMAKE_VERSION")
-  command -v ninja >/dev/null || tools+=("ninja==$NINJA_VERSION")
-  "$ROOT/venv/bin/pip" install --quiet "${tools[@]}"
+  cmake --version 2>/dev/null | awk 'NR == 1 { split($3, v, "."); ok = v[1] > 3 || (v[1] == 3 && v[2] >= 28) } END { exit !ok }' || { tools+=("cmake==$CMAKE_VERSION"); extra=1; }
+  command -v ninja >/dev/null || { tools+=("ninja==$NINJA_VERSION"); extra=1; }
+  if [ -n "$locked" ]; then "$ROOT/venv/bin/pip" install --quiet --require-hashes -r "$HERE/zephyr-python.txt" ${extra:+-r "$HERE/zephyr-tools.txt"}
+  else "$ROOT/venv/bin/pip" install --quiet "${tools[@]}"; fi
   if [ -d "$ROOT/ws.new" ]; then
     rm -f "$ROOT"/.installed-*
     if [ -n "$old" ] && [ -n "$(changed "$ROOT/ws")" ]; then
@@ -193,7 +198,7 @@ if [ ! -f "$DONE" ]; then
   [ -f "$ROOT/ws/.west/config" ] || (cd "$ROOT/ws" && "$ROOT/venv/bin/west" init -l zephyr >/dev/null)
   # Two small tools some images are finished with, which Zephyr lists only for its own developers: lpc_checksum (NXP's
   # LPC11U6x) and imgtool (Infineon's PSOC Edge, and any image signed for the MCUboot bootloader).
-  "$ROOT/venv/bin/pip" install --quiet -r "$ROOT/ws/zephyr/scripts/requirements-base.txt" "lpc-checksum==$LPC_CHECKSUM_VERSION" "imgtool==$IMGTOOL_VERSION"
+  [ -n "$locked" ] || "$ROOT/venv/bin/pip" install --quiet -r "$ROOT/ws/zephyr/scripts/requirements-base.txt" "lpc-checksum==$LPC_CHECKSUM_VERSION" "imgtool==$IMGTOOL_VERSION"
   touch "$DONE"
 fi
 if [ "${#modules[@]}" -gt 0 ]; then
