@@ -30,7 +30,7 @@
 
 | What | Result |
 |---|---|
-| Unit tests | 1213 passed, 16 skipped (skipped before too) |
+| Unit tests | 1224 passed, 5 skipped (16 were skipped before the Arm compiler and QEMU were installed) |
 | End to end with real toolchains | 18 of 18 passed (three needed `arm-none-eabi-gcc` and QEMU, installed in the container first) |
 | Pico 2, Arduino GIGA, ESP32-C3: run in simulation, built, page and block | Right for each way of loading (drive, USB, serial) |
 | Arduino sketch without a board; a `make` project that is not simulated | Right block; "Only built, not tested" |
