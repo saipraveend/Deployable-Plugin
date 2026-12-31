@@ -41,10 +41,10 @@ There is no command to learn. Say what the device should do, with your board, pa
 | | Runs on simulated pins | File for your board |
 |---|---|---|
 | **Arduino sketches** | Yes, with common displays, LED strips, servos and sensors | With `arduino-cli`, or the Arduino IDE |
-| **Zephyr** | Yes, with displays, touch, LED strips and sensors | Yes, for 1,191 boards: ESP32, Pico, STM32, Nordic, NXP and more |
+| **Zephyr** | Yes, with displays, touch, LED strips and sensors | Yes, for 1,191 boards: ESP32, Pico, STM32 and more |
 | **ESP-IDF, STM32Cube, PlatformIO, MicroPython, Rust and others** | No. Claude writes the code, and you check it on the board | With the tools you have installed |
 
-The page shows how to load your board. ESP32 boards, and Arduino and STM32 boards that load over USB, load straight from it in Chrome or Edge. For a Pico or most Nucleo boards, you save a file onto the board's USB drive.
+The page shows how to load your board. Many load from it in Chrome or Edge, or by copying a file.
 
 ## Limits
 
