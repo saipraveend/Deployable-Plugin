@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { frameworkNamed, frameworkOfFolder } from "./framework.js";
 import { BOARD_PACKS } from "./packs.js";
 import { analyze, pickAnalyzer, type Analyzer } from "./analyze.js";
-import { settleBoard } from "./boards.js";
+import { catalogue, settleBoard } from "./boards.js";
 import { librariesLacking } from "./drivers.js";
 import { whyNotBuilt } from "./linked.js";
 import { arduinoBoard, arduinoMissing, coreListed, saysCoreMissing, which, boardFilesChanged, detectBuildSystem, detectToolchains, buildWithLibraries, ensureClosedFiles, ensureToolchain, ensureZephyr, foreignWestNote, hostTestProblem, installsFinished, planBuild, planFlash, ensureRenode, runSteps, safeArg, type BuildAction, type BuildSystem } from "./build.js";
@@ -300,7 +300,7 @@ export class Engine {
    * here, or the board's core is not installed in it. Neither says anything about the sketch, so nothing is recorded.
    */
   private async arduinoLimit(dir: string, board: string | undefined, doing: "building" | "uploading", ctx: ActionContext): Promise<string | undefined> {
-    const b = arduinoBoard(board), zephyr = Boolean(doing === "building" && board && settleBoard(board).board);
+    const b = arduinoBoard(board), zephyr = Boolean(doing === "building" && board && catalogue() && settleBoard(board).board);
     if (!which("arduino-cli")) return arduinoMissing("tool", b, doing, zephyr);
     if (!b) return undefined;
     const list = await run("arduino-cli", ["core", "list"], { cwd: dir, timeoutMs: 60_000, signal: ctx.signal });

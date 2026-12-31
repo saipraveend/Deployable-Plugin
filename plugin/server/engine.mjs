@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { frameworkNamed, frameworkOfFolder } from "./framework.mjs";
 import { BOARD_PACKS } from "./packs.mjs";
 import { analyze, pickAnalyzer } from "./analyze.mjs";
-import { settleBoard } from "./boards.mjs";
+import { catalogue, settleBoard } from "./boards.mjs";
 import { librariesLacking } from "./drivers.mjs";
 import { whyNotBuilt } from "./linked.mjs";
 import { arduinoBoard, arduinoMissing, coreListed, saysCoreMissing, which, boardFilesChanged, detectBuildSystem, detectToolchains, buildWithLibraries, ensureClosedFiles, ensureToolchain, ensureZephyr, foreignWestNote, hostTestProblem, installsFinished, planBuild, planFlash, ensureRenode, runSteps, safeArg } from "./build.mjs";
@@ -234,7 +234,7 @@ export class Engine {
      * here, or the board's core is not installed in it. Neither says anything about the sketch, so nothing is recorded.
      */
     async arduinoLimit(dir, board, doing, ctx) {
-        const b = arduinoBoard(board), zephyr = Boolean(doing === "building" && board && settleBoard(board).board);
+        const b = arduinoBoard(board), zephyr = Boolean(doing === "building" && board && catalogue() && settleBoard(board).board);
         if (!which("arduino-cli"))
             return arduinoMissing("tool", b, doing, zephyr);
         if (!b)
