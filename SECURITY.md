@@ -82,7 +82,7 @@ ignores the mark on the tool would not ask. The small downloads below (chip data
 - **Renode** (for the register trace) is downloaded from github.com and checked against a fixed SHA-256. While it runs, Renode
   itself fetches register descriptions of the chip from its maker's server, dl.antmicro.com; they are not checked, and only name registers.
 - **Chip data** (SVD files, packs, pin data) is downloaded when a chip is first asked about: the pack index from
-  keil.com, packs from the chip makers' own servers that the index names (https only; the index gives no checksums, so they are
+  keil.com (which sends the request on to sadevicepacksdqaus.blob.core.windows.net), packs from the chip makers' own servers that the index names (https only; the index gives no checksums, so they are
   read as data and never run), and files from the Open-CMSIS-Pack and
   STMicroelectronics repositories on github.com. The request names the chip.
 - **Chip makers' servers** receive nothing until you add one: as a plugin of this marketplace (Claude Code then talks

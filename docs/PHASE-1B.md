@@ -100,4 +100,5 @@ The form also asks for a contact email and four acknowledgements, which only the
 - Mac, Windows, WSL and Arm computers with the new installer lists.
 - The new packaging with a real board. The GIGA test was made with the version before it.
 - The directory's own scan and policy review.
-- A download from a chip maker's pack server.
+- A download from a chip maker's pack server. The index of those servers could not be read from here either, so they are not listed
+  by name.

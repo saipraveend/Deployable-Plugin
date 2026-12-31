@@ -51,7 +51,7 @@ Each began with a failing test.
 | Any closing question got past the hook | A question kept with the project passes. With a result of this version, only a message that is nothing but a question passes. While work is open, an offer ("Want me to…") or a claim to be finished does not |
 | "Nothing measured" and "only built" were only in the sentence | They are in the heading, and Next offers a test first where one can be made |
 | A failed check could be left out of a message that ended in a question | The message has to tell of it, by the measured figure or by saying that it fails. Otherwise it is sent back once, also when the question is a recorded one, unless the message is only that question. An edit nobody checked does not clear a failure |
-| Two tests of the lock file failed under load | The tests were wrong, not the lock: they ran at once and took each other's stand-in for the file functions. They now run apart, and overlap is an error |
+| Two tests of the lock file failed under load | The tests were wrong, not the lock: they ran at once and took each other's stand-in for the file functions. They now run apart, and overlap is an error. This was reproduced for "a lock another user made". "Is refreshed by its holder" replaces nothing and expects no refusal, and its failure could not be reproduced |
 | Found on the way: the same statement with a full stop did not match itself | It matches |
 | Found on the way: after a shield was limited to the real board, as Deployable itself advises, the simulated build kept the old one and failed for ever | The build folder is set up anew |
 

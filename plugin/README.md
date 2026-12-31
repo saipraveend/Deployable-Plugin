@@ -62,7 +62,7 @@ You need Node.js 20 or newer, `git`, `curl` and a C compiler (`gcc`).
 | Compiler for your board (Zephyr SDK) | github.com | 1.0.1, by SHA-256 |
 | Renode, for the register trace | github.com; chip descriptions from dl.antmicro.com | 1.15.3, by SHA-256; the descriptions are not checked |
 | Adafruit GFX, SSD1306, BusIO, if a sketch uses them | github.com | 2.0.1, 2.5.18, 1.17.4, by commit |
-| Data about your chip | www.keil.com, chip makers' servers it names, github.com | Newest; read as data, never run |
+| Data about your chip | www.keil.com (which sends on to sadevicepacksdqaus.blob.core.windows.net), chip makers' servers it names, github.com | Newest; read as data, never run |
 | Fonts on the page | fonts.googleapis.com, fonts.gstatic.com | Not checked |
 | Chip questions, only if you agree | api.renesas.com, ai.microchip.com, api.microchip.com | - |
 
