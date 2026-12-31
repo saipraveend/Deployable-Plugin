@@ -631,7 +631,7 @@ export function readTrace(log, regions, registers, limit = 4000, clearing = [], 
         ...(stimuli.length ? { phases, applied } : {}),
     };
 }
-/** The programs as a trace starts them on this bench. */
+/** The programs as a trace starts them on this computer. */
 const BENCH_TOOLS = { run: (command, ...rest) => run(armTool(command), ...rest), oneEmulator: process.platform !== "win32", keepEmulator: true };
 /**
  * How the emulator is started. Its log goes to the access log only (--hide-log): written to the console as well, a
@@ -892,7 +892,7 @@ function keepSpare(emulator) {
 }
 /**
  * Starts an emulator ahead of a trace that is likely to come (a board build whose image is traced once it is made),
- * so that the trace does not wait seconds for it to start. Only on a bench where traces keep their emulator, and
+ * so that the trace does not wait seconds for it to start. Only on a computer where traces keep their emulator, and
  * where the emulator has not just failed to work that way; one already waiting is enough. It is let go if no trace
  * comes within SPARE_MS.
  */
@@ -960,7 +960,7 @@ export async function traceFirmware(req, tools = BENCH_TOOLS) {
         }
         const headers = await tools.run("arm-none-eabi-readelf", ["-lW", image], { timeoutMs: 30_000 });
         if (headers.spawnError || headers.exitCode !== 0)
-            return none(headers.spawnError ? "the Arm binary tools are not installed on this bench" : "the firmware image could not be read");
+            return none(headers.spawnError ? "the Arm binary tools are not installed on this computer" : "the firmware image could not be read");
         // The image as one flat binary runs from its lowest stored address to its highest: parts stored far apart (an
         // image with a part in external memory, or one made to look so) would make a binary of gigabytes. Such an
         // image is refused before the binary is made.
@@ -1125,7 +1125,7 @@ export async function traceFirmware(req, tools = BENCH_TOOLS) {
                     monitorFailures.delete(tools.run);
             }
             if (r.spawnError)
-                return { fail: none("the emulator (Renode) is not installed on this bench") };
+                return { fail: none("the emulator (Renode) is not installed on this computer") };
             const text = await readHead(log, logLimit);
             const lines = withoutPauses(text.slice(0, text.lastIndexOf("\n") + 1));
             // What is read of the run is decided by the log alone, not by the moment the run was stopped: up to where it
@@ -1136,7 +1136,7 @@ export async function traceFirmware(req, tools = BENCH_TOOLS) {
             // doing, and a busier one would have got less far. Nothing of such a run is judged or reported.
             if (r.timedOut && !upTo.waited && !cut) {
                 const accesses = lines.split("[cpu:").length - 1;
-                return { fail: none(`the emulator did not get through the run in the ${limitMs / 1000} seconds of real time a run is allowed on this bench (run ${runs} of the trace; ${accesses} register access${accesses === 1 ? "" : "es"} had been logged when it was stopped). Nothing is concluded from part of a run stopped this way, because how far it gets depends on how fast and how busy the bench is: there is no result, and the trace can be made again`, { expired: true, runs }) };
+                return { fail: none(`the emulator did not get through the run in the ${limitMs / 1000} seconds of real time a run is allowed on this computer (run ${runs} of the trace; ${accesses} register access${accesses === 1 ? "" : "es"} had been logged when it was stopped). Nothing is concluded from part of a run stopped this way, because how far it gets depends on how fast and how busy the computer is: there is no result, and the trace can be made again`, { expired: true, runs }) };
             }
             if (!text)
                 return { fail: none(`the emulator wrote no access log (exit code ${r.exitCode})`) };
@@ -1166,7 +1166,7 @@ export async function traceFirmware(req, tools = BENCH_TOOLS) {
         //
         // How many waits are looked into is a count (MAX_ASSUMPTIONS), never the real time the runs took. A run that
         // could not be made (stopped by its real-time limit, or cancelled) ends the trace with no result: the runs
-        // before it are not reported in its place, since a bench that was less busy would have reported more.
+        // before it are not reported in its place, since a computer that was less busy would have reported more.
         const clearing = [];
         const waits = [];
         let done = await pass(clearing, waits);

@@ -232,7 +232,7 @@ describe("a signals file that came with the folder", () => {
     expect(html).not.toContain('id="run"');
     expect(html).not.toContain("checks measured");
     expect(html).toContain("waiting for a run");
-    // A build is not a run either: the bench plays only a simulated run or a recording.
+    // A build is not a run either: Deployable plays only a simulated run or a recording.
     const build = await recordEvidence(dir, { kind: "build", level: "host", ok: true, summary: "built", command: "b", actor: "agent", detail: {} }, "ok");
     await plant(dir, { evidence: build.id, run: goodRun, checks: [] });
     expect(await pageOf(dir)).not.toContain('id="run"');

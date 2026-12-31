@@ -239,7 +239,7 @@ describe("ST's pin data", () => {
   });
 });
 
-// ── The vendor's database of clock limits, where the bench's owner points to it ────────────────
+// ── The vendor's database of clock limits, where Deployable's owner points to it ────────────────
 
 describe("clock limits from the vendor's database", () => {
   const pins = G4_PINS.replace('<IP InstanceName="TIM2" Name="TIM"/>', '<IP InstanceName="ADC1" Name="ADC" Version="aditf5_v3_0_Cube"/>');

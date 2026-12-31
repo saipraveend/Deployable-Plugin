@@ -1,6 +1,6 @@
 /**
  * The workbench: one self-contained page per project. At the top, what was found (how many requirements passed)
- * and the stages of the work; then the bench, drawn as a development board whose lamps, buttons and dials play the
+ * and the stages of the work; then Deployable, drawn as a development board whose lamps, buttons and dials play the
  * recorded run back beside a logic-analyser timeline and the serial console; then the requirements (each with the
  * person's words it comes from and what showed it), the code, and the log of every build and run.
  *
@@ -754,7 +754,7 @@ export async function writeResultPage(dir, projectName, checked, facts = {}) {
     };
     const lightView = `<h2>What was checked</h2>${light?.checks.length ? `<p class="quiet">Each figure was measured in the run and compared by arithmetic. The headings are Claude's account of what you asked.</p><div class="cards">${light.checks.map(lightCard).join("")}</div>` : `<p class="quiet">${boardOnly ? "Nothing: the program did not run here." : "Nothing has been checked by rule yet."}</p>`}${light?.notChecked.length ? `<h2>Not checked</h2><div class="cards">${light.notChecked.map((n) => `<article class="req"><header><h3>${show(n.says)}</h3><span class="pill">Not checked</span></header><p class="how">${show(n.why)}</p></article>`).join("")}</div>` : ""}`;
     const reqView = isLight ? lightView : `<h2>What you asked</h2>${askedView}${contexts.length ? `<p class="quiet">Set aside as context, with nothing to build: ${contexts.map((s) => `“${show(s.quote)}”`).join(", ")}${/[.!?]$/.test(contexts[contexts.length - 1].quote.trim()) ? "" : "."}</p>` : ""}<h2>Requirements</h2>${total && !checked ? `<p class="warn">Not yet checked against your request.</p>` : ""}${total ? `<div class="cards">${reqs.map(card).join("")}</div>` : `<p class="quiet">No requirements yet.</p>`}${notCheckedView}`;
-    // ── The bench ──
+    // ── Deployable ──
     const words = `${request?.request ?? ""} ${(light?.checks ?? []).map((c) => c.says ?? "").join(" ")} ${reqs.map((r) => `${r.title} ${r.statement}`).join(" ")}`.toLowerCase();
     // The run goes into the page as data a script reads: cleaned like every other text, and its paths shortened.
     const bench0 = saved ? benchData(saved, words) : undefined;
@@ -780,7 +780,7 @@ ${await termOf(emuRun, "What the program printed", 14)}
 </div></div></section>`;
     }
     else if (framework && !saved) {
-        // Nothing is simulated for this framework: the bench is the person's own board, and what was read from it.
+        // Nothing is simulated for this framework: Deployable is the person's own board, and what was read from it.
         const read = here.findLast((e) => e.kind === "serial");
         bench = `<section class="band pcbband" aria-label="Your board"><div class="bench idle">
 <div class="board"><span class="silk">${esc(`your board${boardName ? ` · ${boardSaid}` : ""} · ${framework}`)}</span>
@@ -1057,7 +1057,7 @@ const jsonForPage = (value) => JSON.stringify(value).replace(/[<>&\u2028\u2029]/
 const AXIS_TICKS = "if(!(T>0)||!isFinite(T))return[];var want=Math.max(2,Math.floor((W-66)/95));if(!isFinite(want))want=2;var raw0=T/want,p10=Math.pow(10,Math.floor(Math.log10(raw0))),st=0,ks=[1,2,5,10],i,k,out=[];for(i=0;i<4;i++)if(ks[i]*p10>=raw0){st=ks[i]*p10;break}if(!(st>0)||!isFinite(st))st=T;for(k=0;k<60;k++){if(k*st>T+1e-6)break;out.push(k*st)}return out";
 // A constant of this file, never text from outside: made a function here so the tests run what the page runs.
 export const axisTicks = new Function("T", "W", AXIS_TICKS);
-/** The page's own script: tabs, code colouring, local times, and the run played back on the bench and the timeline. */
+/** The page's own script: tabs, code colouring, local times, and the run played back on Deployable and the timeline. */
 const PAGE_SCRIPT = String.raw `{
 const $=(q,r=document)=>r.querySelector(q),$$=(q,r=document)=>[...r.querySelectorAll(q)];
 const E=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);

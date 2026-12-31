@@ -11,7 +11,7 @@ export class WorkspaceStore {
     mounts;
     /**
      * @param mounts Existing directories exposed as projects (name -> absolute path). Used when another
-     *   agent edits the files itself and the bridge only builds, simulates and flashes them.
+     *   agent edits the files itself and Deployable only builds, simulates and flashes them.
      */
     constructor(root, mounts = {}) {
         this.root = root;
@@ -55,7 +55,7 @@ export class WorkspaceStore {
             }
             catch { /* a link to nothing */ }
             if (!inside)
-                throw new Error(`The project "${project}" is a link that leads out of the bench's workspace, so it is not used. Remove the link.`);
+                throw new Error(`The project "${project}" is a link that leads out of Deployable's workspace, so it is not used. Remove the link.`);
         }
         return dir;
     }

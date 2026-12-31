@@ -1062,7 +1062,7 @@ export function resolveValue(m, base, value, instance) {
 /**
  * The selections the code writes (a number in a field whose values the vendor's driver names), resolved for the
  * instance written, and the registers it writes with the settings the driver lists for their fields. Data for the
- * conductor's checks; nothing is judged here.
+ * code checks; nothing is judged here.
  */
 export function selectionsOf(map, m, uses) {
     if (!m)
@@ -1936,7 +1936,7 @@ export class Devices {
         if (!header)
             return { missing: `the board support code could not be read (${locator.source(where)})` };
         const parts = locator.parse(header, (await read("c")) ?? "", where);
-        return parts.length ? { source: locator.source(where), parts } : { missing: `the board support code names no LEDs or buttons the bench could read (${locator.source(where)})` };
+        return parts.length ? { source: locator.source(where), parts } : { missing: `the board support code names no LEDs or buttons Deployable could read (${locator.source(where)})` };
     }
     /**
      * What a vendor's board file says of a board: the first source that covers the part and has a file for the
@@ -1978,7 +1978,7 @@ export class Devices {
             const parts = src.parse(text);
             if (parts.length)
                 return { source, parts, name: use.board };
-            reason ??= { missing: `the board file names no pins the bench could read (${src.source(use)})`, name: use.board };
+            reason ??= { missing: `the board file names no pins Deployable could read (${src.source(use)})`, name: use.board };
         }
         return reason;
     }
@@ -2094,25 +2094,25 @@ export class Devices {
     }
     /**
      * The code's register accesses checked against the SVD (see checkRegisterUses), and what each means in the
-     * vendor's words (see describeRegisterUses), where the bench has the chip's CMSIS header and its family's LL headers.
+     * vendor's words (see describeRegisterUses), where Deployable has the chip's CMSIS header and its family's LL headers.
      */
     async checkCode(part, uses) {
         const lookup = await this.svd(part.trim().toUpperCase());
         const map = lookup.found ? parseSvd(lookup.found.xml) : undefined;
         const vendor = await this.vendor(part).catch(() => undefined);
         const meanings = describeRegisterUses(map, vendor, uses);
-        // The waits the vendor's driver requires for the peripherals these accesses are on, as data for the conductor's check.
+        // The waits the vendor's driver requires for the peripherals these accesses are on, as data for the code check.
         const waits = waitsFor(vendor, uses.map((u) => u.instance));
         // The selections the code writes, by the driver's name for each on the instance written, and the settings the
-        // driver lists for the fields of the registers written: data for the conductor's checks.
+        // driver lists for the fields of the registers written: data for the code checks.
         const chosen = selectionsOf(map, vendor, uses);
         if (!map)
             return { checked: false, reason: `nothing was checked against the SVD: ${lookup.why}`, problems: [], meanings, waits, ...chosen };
-        // What the registers written whole hold after reset: data for the conductor's check of what such a write clears.
+        // What the registers written whole hold after reset: data for the code check of what such a write clears.
         // The fields of the registers used in which the SVD marks a value as reserved or not allowed, with all their values:
-        // data for the conductor's check of a field written with, or awaited at, such a value.
-        // How each peripheral with clock limits takes a clock chosen in the clock controller: data for the conductor's
-        // check of that clock against the limits (none where the bench has no limits for the chip).
+        // data for the code check of a field written with, or awaited at, such a value.
+        // How each peripheral with clock limits takes a clock chosen in the clock controller: data for the code
+        // check of that clock against the limits (none where Deployable has no limits for the chip).
         const limits = (await this.facts(part).catch(() => undefined))?.clockLimits ?? [];
         return { checked: true, problems: checkRegisterUses(map, uses), meanings, waits, resets: registerResets(map, vendor, uses), enumerated: enumeratedRegisters(map, vendor, uses), kernelClocks: kernelClocks(map, vendor, limits, uses), ...chosen };
     }
@@ -2120,8 +2120,8 @@ export class Devices {
     vendorFetches = new Map();
     /**
      * What register values mean for a chip, from its CMSIS device header and its family's LL driver headers
-     * (see vendor.ts), read once per chip. The headers come from the bench image where it has them; for any other
-     * family, and to follow the vendor's releases, the bench fetches them itself into its data folder.
+     * (see vendor.ts), read once per chip. The headers come from Deployable image where it has them; for any other
+     * family, and to follow the vendor's releases, Deployable fetches them itself into its data folder.
      */
     vendor(part) {
         const key = part.trim().toUpperCase();
@@ -2159,7 +2159,7 @@ export class Devices {
         const files = (await readdir(dir).catch(() => [])).filter((f) => /_ll_\w+\.h$/.test(f));
         return (await Promise.all(files.map((f) => readFile(path.join(dir, f), "utf8").catch(() => "")))).filter(Boolean);
     }
-    /** The chip's device header and its family's LL headers: the bench's own fetched copy first (it follows the vendor), else the image's. */
+    /** The chip's device header and its family's LL headers: Deployable's own fetched copy first (it follows the vendor), else the image's. */
     async vendorHeaders(part) {
         const { stem, family } = stPart(part);
         if (!stem || !family)
@@ -2257,7 +2257,7 @@ export class Devices {
         const svd = (await this.svd(part.trim().toUpperCase())).found;
         if (!svd)
             return [];
-        // ST's CMSIS device header for the part, where the bench has it: stm32g431xx.h for STM32G431RB.
+        // ST's CMSIS device header for the part, where Deployable has it: stm32g431xx.h for STM32G431RB.
         const header = (await this.cmsisHeader(part.trim().toUpperCase()))?.text ?? "";
         const defined = header ? (n) => new RegExp(`^\\s*#\\s*define\\s+${escapeRe(n)}\\b`, "m").test(header) : undefined;
         return symbolHints(parseSvd(svd.xml), names, defined, header ? headerPositions(header) : undefined);
@@ -2405,26 +2405,26 @@ export class Devices {
                     if (pins.afMissing.transient)
                         settled = false;
                 }
-                // The clocks each peripheral may be given, where the bench's owner has pointed it at the vendor's database.
+                // The clocks each peripheral may be given, where Deployable's owner has pointed it at the vendor's database.
                 if (this.cubeDb) {
                     const { limits, unreachable } = await this.clockLimits(pins.file).catch((e) => ({ limits: [], unreachable: failureText(e) }));
                     if (limits.length) {
                         facts.clockLimits = limits;
-                        facts.sources.push(`peripheral clock limits: ST's STM32CubeMX database (${[...new Set(limits.map((l) => l.peripheral))].join(", ")}; read from ${/^https?:/i.test(this.cubeDb) ? new URL(this.cubeDb).host : "a folder on the bench"})`);
+                        facts.sources.push(`peripheral clock limits: ST's STM32CubeMX database (${[...new Set(limits.map((l) => l.peripheral))].join(", ")}; read from ${/^https?:/i.test(this.cubeDb) ? new URL(this.cubeDb).host : "a folder on this computer"})`);
                     }
                     if (unreachable) {
                         facts.missing.push(`peripheral clock limits: some of the vendor's database could not be read (${unreachable})`);
                         settled = false;
                     }
                     else if (!limits.length)
-                        facts.missing.push("peripheral clock limits: the vendor's database the bench is set up with gives none for this chip's peripherals in a form Deployable reads");
+                        facts.missing.push("peripheral clock limits: the vendor's database set up here gives none for this chip's peripherals in a form Deployable reads");
                 }
             }
         }
         else
             facts.missing.push("pins: no pin data published for this vendor yet");
         // What register values mean in the vendor's words comes from its device header and driver headers (see vendor.ts).
-        // The bench knows where one vendor publishes them; for any other, the checks that read them are not made.
+        // Deployable knows where one vendor publishes them; for any other, the checks that read them are not made.
         if (!stPart(part).stem) {
             facts.missing.push("device header: no source known for this vendor's CMSIS device header yet, so names the compiler does not know are looked up in the SVD alone");
             facts.missing.push("vendor driver headers: no source known for this vendor's driver headers yet, so register values are not explained in the vendor's words");
@@ -2498,7 +2498,7 @@ export class Devices {
                 return { found: old, ...(problems.length || this.opts.offline ? { stale: true } : {}) };
             }
             if (this.opts.offline)
-                return { why: "the bench works offline, and neither a CMSIS pack installed on this machine nor a module of the Zephyr workspace has this part", transient: true };
+                return { why: "Deployable works offline, and neither a CMSIS pack installed on this machine nor a module of the Zephyr workspace has this part", transient: true };
             if (problems.length)
                 return { why: `not found, and not every source could be asked (${problems.join("; ")}): this says nothing about the chip, and it is looked up again on the next request`, transient: true };
             return { why: "no CMSIS pack found for this part (looked in the packs installed on this machine, the Zephyr workspace's modules, Open-CMSIS-Pack on GitHub and Arm's pack index); check the part number", transient: false };
@@ -2663,7 +2663,7 @@ export class Devices {
             throw new Said(`the SVD ${hit.svd} from GitHub came incomplete`);
         return { xml, device: hit.device, vendor: hit.vendor, family: familyInPdsc(pdsc, hit.device), svdPath: hit.svd, origin: `Keil.${repo} (Open-CMSIS-Pack on GitHub)` };
     }
-    /** Where the bench's owner keeps the vendor's configuration database: a folder or an address (see clocklimits.ts). */
+    /** Where Deployable's owner keeps the vendor's configuration database: a folder or an address (see clocklimits.ts). */
     get cubeDb() {
         const at = (this.opts.cubeDb ?? process.env.DEPLOYABLE_CUBEMX_DB ?? "").trim().replace(/\/+$/, "");
         return at || undefined;
@@ -2767,7 +2767,7 @@ export class Devices {
         catch { /* not listed yet */ }
         if (!files?.length) {
             if (this.opts.offline)
-                return { why: "the bench works offline and has no copy of ST's pin data", transient: true };
+                return { why: "Deployable works offline and has no copy of ST's pin data", transient: true };
             files = await relist(false);
             age = 0;
         }
@@ -2795,7 +2795,7 @@ export class Devices {
                 near = files.filter((f) => pinFileMatches(f, part.slice(0, k))).slice(0, 6);
             const named = near.map((f) => f.replace(/\.xml$/, ""));
             return {
-                why: `no file of ST's pin data matches ${part}${named.length ? ` (the nearest: ${named.join(", ")})` : ""}, so pins and alternate functions were not checked${behind ? `; the bench's list of ST's files is ${Math.round(age / DAY)} days old and could not be fetched again` : ""}`,
+                why: `no file of ST's pin data matches ${part}${named.length ? ` (the nearest: ${named.join(", ")})` : ""}, so pins and alternate functions were not checked${behind ? `; the list of ST's files is ${Math.round(age / DAY)} days old and could not be fetched again` : ""}`,
                 transient: behind,
             };
         }
@@ -2810,12 +2810,12 @@ export class Devices {
         let xml = await readFile(local, "utf8").catch(() => undefined);
         if (xml === undefined || !/<Pin\b/.test(xml)) {
             if (this.opts.offline)
-                return { why: `the bench works offline and has not fetched ST's pin data for ${file.replace(/\.xml$/, "")}`, transient: true };
+                return { why: `Deployable works offline and has not fetched ST's pin data for ${file.replace(/\.xml$/, "")}`, transient: true };
             const res = await this.get(`https://raw.githubusercontent.com/STMicroelectronics/STM32_open_pin_data/master/mcu/${encodeURIComponent(file).replace(/%2F/g, "/")}`);
             // Listed but not there: the list is out of date. It is asked for again now, for the next request.
             if (!res) {
                 await relist(true).catch(() => undefined);
-                return { why: `ST's pin data no longer has ${file.replace(/\.xml$/, "")}, which the bench's list of its files named`, transient: true };
+                return { why: `ST's pin data no longer has ${file.replace(/\.xml$/, "")}, which the list of its files named`, transient: true };
             }
             xml = await res.text();
             await this.folder(dir);
@@ -2843,7 +2843,7 @@ export class Devices {
                 }
             }
             else if (!modes)
-                afMissing = { why: "the bench works offline and has not fetched ST's GPIO data for this chip", transient: true };
+                afMissing = { why: "Deployable works offline and has not fetched ST's GPIO data for this chip", transient: true };
             if (modes)
                 af = parseGpioModes(modes);
         }

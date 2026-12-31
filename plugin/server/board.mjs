@@ -122,7 +122,7 @@ export function locateBoardSupport(board) {
     }
     return undefined;
 }
-/** Said when no locator knows a board: its LEDs and buttons are then not facts the bench has. */
+/** Said when no locator knows a board: its LEDs and buttons are then not facts Deployable has. */
 export const NO_BOARD_SUPPORT = "no board support code source known for this board";
 /** The body of a C function, by name. */
 function body(source, name) {

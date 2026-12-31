@@ -9,16 +9,16 @@ import { privateDir } from "./safefs.js";
  * chip family starts from code that already works instead of from a model's memory.
  *
  * Code is a customer's property, so it is never pooled: every library belongs to one owner (a random key the
- * studio keeps in that person's browser) and is only ever read back with the same key. The bench stores it under
- * a hash of the key, so the key itself is not on disk. An operator of a bench used by one team can pool on
+ * caller keeps) and is only ever read back with the same key. Deployable stores it under
+ * a hash of the key, so the key itself is not on disk. An operator of a computer used by one team can pool on
  * purpose with BENCH_SHARED_EXAMPLES=1.
  *
  * What is kept improves by outcome, like the lessons: a module shown to a run that then passed is credited, one
  * shown to a run that failed is debited, and the weakest are dropped when the library is full.
  *
- * Files: .experience/examples/<hash of owner>.json under the bench's workspace directory, written atomically and
- * changed under the file's lock (several servers, one per Claude Code window or studio, can share a bench's folder).
- * The folders and the files are readable by the person running the bench alone.
+ * Files: .experience/examples/<hash of owner>.json under Deployable's workspace directory, written atomically and
+ * changed under the file's lock (several servers, one per Claude Code window, can share a computer's folder).
+ * The folders and the files are readable by the person running Deployable alone.
  */
 
 export interface ProvenModule {
@@ -110,7 +110,7 @@ export async function recordExamples(workspaceDir: string, owner: string, input:
   const file = fileOf(workspaceDir, owner);
   return serial(file, async () => {
   const all = await loadForUpdate(file);
-  // A bound on how many libraries a bench keeps, so that made-up owner keys cannot fill its disk.
+  // A bound on how many libraries a computer keeps, so that made-up owner keys cannot fill its disk.
   if (!all.length && (await readdir(path.dirname(file)).catch(() => [] as string[])).filter((n) => n.endsWith(".json")).length >= MAX_LIBRARIES) return { kept: 0 };
   const byPath = new Map(input.files.map((f) => [f.path, f.content]));
   let kept = 0;

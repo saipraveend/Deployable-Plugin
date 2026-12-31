@@ -6,7 +6,7 @@ const kinds = (input: EngineInput) => checkRequirements(input).map((f) => f.kind
 const problems = (input: EngineInput) => checkRequirements(input).map((f) => f.problem);
 const req = (from: string, statement = "led0 completes a cycle every BLINK_PERIOD_MS") => ({ title: "R", statement, from });
 
-describe("the words of the request a list leaves out (REQ-9)", () => {
+describe("the words of the request a list leaves out", () => {
   it("reports one word that changes what is asked: a negation, a condition, a number", () => {
     const never = { request: "Blink the LED twice a second. Never print anything.", stated: st('S1 | "Blink the LED twice a second" | 2 Hz', 'S2 | "print anything" | -'), requirements: [req("S1"), req("S2", "The LED state is printed")], values: [{ name: "BLINK_PERIOD_MS", value: "500", unit: "ms", from: "S1" }] };
     expect(problems(never)).toContainEqual(expect.stringContaining("“Never”"));
@@ -20,7 +20,7 @@ describe("the words of the request a list leaves out (REQ-9)", () => {
   });
 });
 
-describe("words listed as context (REQ-10)", () => {
+describe("words listed as context", () => {
   it("may not hide a figure the device is to keep", () => {
     const input = { request: "Blink the LED twice a second and print the count every 500 ms", stated: st('S1 | "Blink the LED twice a second" | 2 Hz', 'S2 | "and print the count every 500 ms" | context'), requirements: [req("S1")], values: [{ name: "BLINK_PERIOD_MS", value: "500", unit: "ms", from: "S1" }] };
     expect(kinds(input)).toEqual(["context-figure"]);
@@ -31,7 +31,7 @@ describe("words listed as context (REQ-10)", () => {
   });
 });
 
-describe("words the request says twice (REQ-11)", () => {
+describe("words the request says twice", () => {
   const request = "Blink the LED. Wait 2 s. Blink the LED.";
   const values = [{ name: "WAIT_MS", value: "2000", unit: "ms", from: "S2" }];
   it("are covered by two statements that quote them", () => {
@@ -42,7 +42,7 @@ describe("words the request says twice (REQ-11)", () => {
   });
 });
 
-describe("a request in a language written without spaces (REQ-12)", () => {
+describe("a request in a language written without spaces", () => {
   const request = "让LED每秒闪烁两次，并且每500毫秒打印计数。";
   const values = [{ name: "BLINK_PERIOD_MS", value: "500", unit: "ms", from: "S1" }, { name: "PRINT_MS", value: "500", unit: "ms", from: "S2" }];
   it("is quoted by parts of a clause", () => {
@@ -56,7 +56,7 @@ describe("a request in a language written without spaces (REQ-12)", () => {
   });
 });
 
-describe("long statements and long lists (REQ-13)", () => {
+describe("long statements and long lists", () => {
   it("are read whole: a statement of 450 characters, and 32 statements", () => {
     const long = `Blink the LED ${Array.from({ length: 70 }, (_, i) => `step${i}`).join(" ")} end`;
     expect(long.length).toBeGreaterThan(400);
@@ -70,7 +70,7 @@ describe("long statements and long lists (REQ-13)", () => {
   });
 });
 
-describe("figures as people and models write them (REQ-14)", () => {
+describe("figures as people and models write them", () => {
   it("reads thousands marks, unit spellings, and figures in words", () => {
     expect(readFigure("1,000 ms")).toEqual({ value: 1000, unit: "ms" });
     expect(readFigure("115,200 baud")).toEqual({ value: 115200, unit: "baud" });
@@ -115,7 +115,7 @@ describe("figures as people and models write them (REQ-14)", () => {
   });
 });
 
-describe("an answer that asks for nothing to be built (REQ-15)", () => {
+describe("an answer that asks for nothing to be built", () => {
   const input = { request: "Blink the LED twice a second", answers: 2, stated: st('S1 | "Blink the LED twice a second" | 2 Hz'), requirements: [req("S1"), req("A2", "led0 starts on")], values: [{ name: "BLINK_PERIOD_MS", value: "500", unit: "ms", from: "S1" }] };
   it("needs no requirement when it is marked as context", () => {
     expect(kinds({ ...input, contextAnswers: [1] })).toEqual([]);
@@ -126,7 +126,7 @@ describe("an answer that asks for nothing to be built (REQ-15)", () => {
   });
 });
 
-describe("source references (REQ-26)", () => {
+describe("source references", () => {
   it("are read in either case, and as ranges", () => {
     expect(refsOf("s1")).toEqual({ s: [1], a: [] });
     for (const range of ["S1-S3", "S1–S3", "S1..S3", "S1 to S3", "S1-3"]) expect(refsOf(range), range).toEqual({ s: [1, 2, 3], a: [] });
@@ -145,7 +145,7 @@ describe("source references (REQ-26)", () => {
   });
 });
 
-describe("a requirement whose source quotes the request (REQ-27)", () => {
+describe("a requirement whose source quotes the request", () => {
   const base = { request: "Blink the LED twice a second", stated: st('S1 | "Blink the LED twice a second" | 2 Hz') };
   it("counts for the statement whose words it quotes", () => {
     expect(kinds({ ...base, requirements: [req('"Blink the LED twice a second"')], values: [{ name: "BLINK_PERIOD_MS", value: "500", unit: "ms", from: '"twice a second"' }] })).toEqual([]);
@@ -162,7 +162,7 @@ describe("a requirement whose source quotes the request (REQ-27)", () => {
   });
 });
 
-describe("a stated figure and the words it is said to come from (SIG-11)", () => {
+describe("a stated figure and the words it is said to come from", () => {
   const check = (quote: string, figure: string, value?: { value: string; unit: string }) => kinds({ request: `${quote}.`, stated: st(`S1 | "${quote}" | ${figure}`), requirements: [req("S1", "as stated")], values: [{ name: "FIGURE", ...(value ?? { value: "1", unit: "s" }), from: "S1" }] });
   it("must be a figure the words give", () => {
     expect(check("print a counter once a second", "5 s", { value: "5000", unit: "ms" })).toEqual(["figure-not-quoted"]);
@@ -197,7 +197,7 @@ describe("a stated figure and the words it is said to come from (SIG-11)", () =>
   });
 });
 
-describe("a figure a requirement writes out (REQ-6)", () => {
+describe("a figure a requirement writes out", () => {
   const base = { request: "Blink the LED twice a second", stated: st('S1 | "Blink the LED twice a second" | 2 Hz'), values: [{ name: "BLINK_PERIOD_MS", value: "500", unit: "ms", from: "S1" }, { name: "BLINK_HALF_MS", value: "250", unit: "ms", from: "S1" }] };
   it("is one a named value carries", () => {
     expect(kinds({ ...base, requirements: [req("S1", "led0 toggles every 300 ms")] })).toEqual(["figure-literal"]);

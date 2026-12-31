@@ -50,7 +50,7 @@ export async function readTarget(dir) {
 }
 /**
  * Sets the board and chip the project is for. When the board changes or is dropped, the failed build kept for the
- * old one (see noteBuildFailure) is forgotten: it has nothing left to teach. `root` is where the bench keeps its state.
+ * old one (see noteBuildFailure) is forgotten: it has nothing left to teach. `root` is where Deployable keeps its state.
  */
 export async function writeTarget(dir, t, root = stateRoot()) {
     const before = await readTarget(dir);
@@ -331,7 +331,7 @@ const dropOldRecord = (dir) => removeCanvasFile(dir, "build-failure.json").catch
 /**
  * A failed build for the board is kept until a build succeeds: the first failure, since that is what the fix answered.
  * Only a failure in the board's settings (its devicetree or Kconfig) is kept: a missing compiler or module, or a
- * fault in the program, is not something lines in the settings fixed. `root` is where the bench keeps its state
+ * fault in the program, is not something lines in the settings fixed. `root` is where Deployable keeps its state
  * (its workspace folder); the record goes under it, never into the project.
  */
 export async function noteBuildFailure(dir, board, report, root = stateRoot()) {
@@ -359,7 +359,7 @@ export async function forgetBuildFailure(dir, root = stateRoot()) {
 /**
  * After a build that succeeded: the lesson of the failure before it, where the settings changed in between and the
  * program did not (a fix that also changed the program cannot be put down to the settings lines alone). The failure
- * is the one this computer noted (see noteBuildFailure), read from the bench's own folder under `root`.
+ * is the one this computer noted (see noteBuildFailure), read from Deployable's own folder under `root`.
  */
 export async function lessonOfBuild(dir, board, root = stateRoot()) {
     await dropOldRecord(dir);

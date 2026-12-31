@@ -25,7 +25,7 @@ case "$VERSION" in
   v4.1.0) COMMIT="${ZEPHYR_COMMIT:-7823374e872145b5bd018bfe447839eb36042611}" ;;
   *) COMMIT="${ZEPHYR_COMMIT:-}" ;;
 esac
-# The versions this was tested with: the newest ones are not taken unseen.
+# Fixed versions: the newest ones are not taken unseen.
 WEST_VERSION="1.5.0"
 CMAKE_VERSION="3.31.10"
 NINJA_VERSION="1.13.0"

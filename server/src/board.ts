@@ -26,7 +26,7 @@ const shown = (s: string, max = 60): string => cleanOutput(s).replace(/\s+/g, " 
 const MAX_BOARD_LINES = 400;
 
 export interface BoardSupport {
-  /** The vendor's repository on GitHub that holds the code (with the folder in it, where the vendor keeps one per board); also where the bench caches it. */
+  /** The vendor's repository on GitHub that holds the code (with the folder in it, where the vendor keeps one per board); also where Deployable caches it. */
   repo: string;
   /** Base name of its header and source file. */
   file: string;
@@ -50,7 +50,7 @@ export function stBoardSupport(board: string): BoardSupport | undefined {
 
 /**
  * Where one vendor publishes the support code of its boards, and how to read it. Adding a vendor is adding an
- * entry to `boardSupportLocators`: nothing else in the bench names a vendor's boards.
+ * entry to `boardSupportLocators`: nothing else in Deployable names a vendor's boards.
  */
 export interface BoardSupportLocator {
   /** Who publishes the code, for the wording of sources: "ST". */
@@ -145,7 +145,7 @@ export function locateBoardSupport(board: string): { locator: BoardSupportLocato
   return undefined;
 }
 
-/** Said when no locator knows a board: its LEDs and buttons are then not facts the bench has. */
+/** Said when no locator knows a board: its LEDs and buttons are then not facts Deployable has. */
 export const NO_BOARD_SUPPORT = "no board support code source known for this board";
 
 /** The body of a C function, by name. */
@@ -219,7 +219,7 @@ export interface BoardFile {
 
 /**
  * Where one vendor publishes a file per board, and how to read one. Adding a vendor is adding an entry to
- * `boardFileSources`: nothing else in the bench names a vendor's board files.
+ * `boardFileSources`: nothing else in Deployable names a vendor's board files.
  */
 export interface BoardFileSource {
   /** Who publishes the files, for the wording of sources: "ST". */
@@ -230,7 +230,7 @@ export interface BoardFileSource {
   repo: string;
   /** The folder in it that holds one file per board. */
   folder: string;
-  /** The folder under the bench's cache that holds what is fetched. */
+  /** The folder under Deployable's cache that holds what is fetched. */
   cache: string;
   /** What a file name in the folder says; undefined for a file that is not a board file. */
   entry(file: string): BoardFile | undefined;

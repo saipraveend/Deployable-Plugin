@@ -3,7 +3,7 @@ import path from "node:path";
 import { lessonIds, readForUpdate, withFileLock, writeAtomic, type Lesson } from "./experience.js";
 
 /**
- * The learning graph: what every run on this bench teaches, connected so it carries over.
+ * The learning graph: what every run on this computer teaches, connected so it carries over.
  *
  *   (chip family) -uses-> (peripheral kind)          STM32G4 uses FDCAN, TIM
  *   (model) -does well / badly at-> (step, family, kind)    reward counts per step
@@ -17,7 +17,7 @@ import { lessonIds, readForUpdate, withFileLock, writeAtomic, type Lesson } from
  * tried. Evidence is pooled from the most specific context to the broadest (step + family + kind,
  * step + family, step), so a little specific evidence counts without being over-trusted.
  *
- * File: .experience/graph.json under the bench's workspace directory. Written atomically, and changed under its lock,
+ * File: .experience/graph.json under Deployable's workspace directory. Written atomically, and changed under its lock,
  * since every Claude Code window runs its own server on the same file.
  */
 

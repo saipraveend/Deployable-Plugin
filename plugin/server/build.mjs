@@ -155,7 +155,7 @@ const onPath = (dir) => {
 export const which = (cmd) => (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter).filter(Boolean).flatMap((d) => (process.platform === "win32" ? [`${path.join(d, cmd)}.exe`, path.join(d, cmd)] : [path.join(d, cmd)])).find((f) => existsSync(f));
 /**
  * Where Zephyr is, found when it is first needed, so that installing it during a session needs no restart.
- * ZEPHYR_BASE wins; otherwise the place Deployable's installer uses, then the hosted bench's. Which compiler a
+ * ZEPHYR_BASE wins; otherwise the place Deployable's installer uses, then /opt/zephyr. Which compiler a
  * board is built with is chosen per build (toolchainEnv).
  */
 export function findZephyr() {
@@ -1262,14 +1262,14 @@ export function planBuild(action, p, dir = process.cwd()) {
             }
             if (action === "clean")
                 return [{ removeDir: "build" }];
-            throw new Error("Running tests is not supported for Zephyr projects through the bridge yet.");
+            throw new Error("Running tests is not supported for Zephyr projects yet.");
         case "espidf": {
             const t = board ? [`-DIDF_TARGET=${board}`] : [];
             if (action === "build")
                 return [{ cmd: "idf.py", args: [...t, "build"] }];
             if (action === "clean")
                 return [{ cmd: "idf.py", args: ["fullclean"] }];
-            throw new Error("Running tests is not supported for ESP-IDF projects through the bridge yet.");
+            throw new Error("Running tests is not supported for ESP-IDF projects yet.");
         }
         case "cmake": {
             const build = [

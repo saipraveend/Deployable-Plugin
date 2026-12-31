@@ -49,7 +49,7 @@ export function expandVars(value, vars) {
     return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (_, name, fallback) => vars[name] ?? fallback ?? "");
 }
 /**
- * `$NAME`, `${NAME}` and `${NAME:-default}` anywhere in a value take NAME from the bench's environment: "Bearer
+ * `$NAME`, `${NAME}` and `${NAME:-default}` anywhere in a value take NAME from Deployable's environment: "Bearer
  * $ACME_TOKEN". `$$` is a `$` of the value's own ("pa$$word" is pa$word).
  */
 export const fromEnv = (v, env = process.env) => v.replace(/\$(?:(\$)|\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))/g, (_, dollar, braced, fallback, bare) => (dollar ? "$" : (env[braced ?? bare] ?? fallback ?? "")));
@@ -63,7 +63,7 @@ const PEOPLE = /^(experts?|engineers?|fae|support|community|forums?|humans?|peop
 /**
  * A tool that changes something on the vendor's side (opens a ticket, posts feedback, deletes a document) or hands
  * the question to people (ask_expert, contact_support), by what the server says of it or by the first verb of its name
- * ("create_task", "kb_delete_doc"; not "get_post"). The bench only reads, and a look-up calls tools with the user's
+ * ("create_task", "kb_delete_doc"; not "get_post"). Deployable only reads, and a look-up calls tools with the user's
  * question: such a tool is never called, whatever else its name says.
  */
 const writes = (t) => {
@@ -604,7 +604,7 @@ export class Knowledge {
     /** How long a vendor's server is given to answer one request. */
     callTimeoutMs = CALL_TIMEOUT_MS;
     constructor(sources, cacheDir, 
-    /** The folder of the file the sources were read from: a relative `mcpJson` is a path from there, wherever the bench was started. */
+    /** The folder of the file the sources were read from: a relative `mcpJson` is a path from there, wherever Deployable was started. */
     baseDir) {
         this.sources = sources;
         this.cacheDir = cacheDir;
@@ -723,14 +723,14 @@ export class Knowledge {
             }
             else if (cfg.command) {
                 servers.push({ name, process: true, secrets: [...new Set(Object.entries(values(cfg.env)).filter(([k]) => /TOKEN|KEY|SECRET|PASS|AUTH|CRED|PRIVATE|SESSION/i.test(k)).flatMap(([, v]) => secret(v)))], open: async (c) => {
-                        // The bench's environment without its secrets, as builds get it; what the entry names is passed as it says.
+                        // Deployable's environment without its secrets, as builds get it; what the entry names is passed as it says.
                         const env = Object.fromEntries(Object.entries(toolEnv()).filter((e) => e[1] !== undefined));
                         await c.connect(new StdioClientTransport({ command: cfg.command, args: cfg.args ?? [], env: { ...env, ...values(cfg.env) }, cwd: cfg.cwd, stderr: "ignore" }), { timeout: this.callTimeoutMs });
                     } });
             }
         };
         if (s.mcpJson) {
-            // A relative path is one from the knowledge file's own folder, not from wherever the bench was started: started
+            // A relative path is one from the knowledge file's own folder, not from wherever Deployable was started: started
             // inside a project, it would otherwise read that project's .mcp.json and start the servers it names.
             const mcpJson = path.resolve(this.baseDir ?? process.cwd(), s.mcpJson);
             const json = JSON.parse(await readFile(mcpJson, "utf8"));
@@ -833,7 +833,7 @@ export class Knowledge {
         return { text: textOf(result), error: Boolean(result.isError) };
     }
     /**
-     * The server's tags, asked once per bench start. A look-up made while they are being asked waits for them: searched
+     * The server's tags, asked once per start. A look-up made while they are being asked waits for them: searched
      * without them, it would find other chips' pages, and that answer would be kept for a week. Where they could not
      * be had this throws, and they are asked for again by the next look-up.
      */
@@ -928,7 +928,7 @@ export class Knowledge {
             return { source: cleanOutput(cite ? `${server.name} · ${cite}` : server.name).slice(0, 300), vendor: s.vendor, tool, text: cleanOutput(condense(p.text, query, label ? SNIPPET_CHARS : 900)) };
         });
     }
-    /** Looks a question up in every source that covers the board. Cached on the bench. */
+    /** Looks a question up in every source that covers the board. Cached on Deployable. */
     async search(target, query, opts = {}) {
         const sources = this.sourcesFor(target);
         if (!sources.length)
@@ -1048,7 +1048,7 @@ export class Knowledge {
     }
     /**
      * The known hardware problems (errata) of a part in the peripherals named, from the maker's own errata tool, where
-     * a source that covers the board offers one. Cached on the bench like a search. An empty list carries the reason
+     * a source that covers the board offers one. Cached on Deployable like a search. An empty list carries the reason
      * where the reason is not simply "none are listed".
      */
     async errata(target, peripherals, opts = {}) {
@@ -1057,7 +1057,7 @@ export class Knowledge {
         const empty = (status, reason) => ({ status, part, peripherals: names, errata: [], reason, cached: false });
         const sources = this.sourcesFor(target);
         if (!sources.length)
-            return empty("no-source", `This bench has no knowledge source for the maker of the ${part}, so it has no errata for it.`);
+            return empty("no-source", `There is no knowledge source for the maker of the ${part}, so it has no errata for it.`);
         if (!names.length)
             return empty("ok", "No peripheral was named.");
         // v2: answers kept before then may be a tool's error taken for "none listed", and are not read.
@@ -1119,7 +1119,7 @@ export class Knowledge {
             }
         }
         if (!offered)
-            return errors.length ? empty("error", `The maker's knowledge source could not be reached (${errors.join("; ").slice(0, 200)}).`) : empty("no-source", `No knowledge source on this bench offers an errata tool for the ${part}.`);
+            return errors.length ? empty("error", `The maker's knowledge source could not be reached (${errors.join("; ").slice(0, 200)}).`) : empty("no-source", `No knowledge source here offers an errata tool for the ${part}.`);
         // "None listed" is said only when every source asked answered: with one that failed, an empty list is not known
         // to be empty, and errata that were found come with the reason the list may be incomplete.
         const said = errors.join("; ").slice(0, 200);
@@ -1180,8 +1180,8 @@ export class Knowledge {
     }
     /**
      * Everything needed to set a vendor up in one go: every tool in full, and real answers to the
-     * kinds of questions a run asks, with the argument variants the bench might use, then the
-     * snippets the bench would hand a model. Long answers are shortened but their shape is kept.
+     * kinds of questions a run asks, with the argument variants Deployable might use, then the
+     * snippets Deployable would hand a model. Long answers are shortened but their shape is kept.
      */
     async probe(target) {
         const L = [];
@@ -1248,7 +1248,7 @@ export class Knowledge {
                 for (const t of tools)
                     L.push(`TOOL ${t.name}`, `  description: ${(t.description ?? "").replace(/\s+/g, " ")}`, `  input: ${JSON.stringify(t.inputSchema)}`);
                 const search = await this.searchTools(server, s);
-                L.push(`bench chooses: search ${JSON.stringify(search)}; fetch ${JSON.stringify(server.fetchTool)}; errata ${JSON.stringify(server.errataTool)}; tags tool ${server.tagsTool}`);
+                L.push(`Deployable chooses: search ${JSON.stringify(search)}; fetch ${JSON.stringify(server.fetchTool)}; errata ${JSON.stringify(server.errataTool)}; tags tool ${server.tagsTool}`);
                 if (server.tagsTool) {
                     const r = await timed(server, server.tagsTool, {});
                     L.push(`--- ${server.tagsTool}() (${r.ms} ms): ${cut(r.text.replace(/\s+/g, " "), 2500)}`);
@@ -1265,7 +1265,7 @@ export class Knowledge {
                     show(`${t.tool} ${JSON.stringify(base)} (no tags)`, await timed(server, t.tool, base));
                     if (tags.length)
                         show(`${t.tool} with the board's tags ${JSON.stringify(tags)}`, await timed(server, t.tool, { ...base, tags }));
-                    // The same as keywords, for comparison: the bench asks questions, as the tool's description advises.
+                    // The same as keywords, for comparison: Deployable asks questions, as the tool's description advises.
                     show(`${t.tool} as keywords`, await timed(server, t.tool, { ...base, [t.queryArg]: `${mcu} USART UART transmit configuration example`, ...(tags.length ? { tags } : {}) }));
                     for (const q of questions.slice(1))
                         show(`${t.tool} "${q}"${tags.length ? ` tags ${JSON.stringify(tags)}` : ""}`, await timed(server, t.tool, { ...(t.extra ?? {}), [t.queryArg]: q, ...(tags.length ? { tags } : {}) }));
@@ -1286,7 +1286,7 @@ export class Knowledge {
                 }
             }
         }
-        L.push("", "=============== What the bench would give the model");
+        L.push("", "=============== What Deployable would give the model");
         for (const q of [questions[0], questions[1], questions[3]]) {
             const r = await this.search(target, q, { fresh: true });
             L.push(`search "${q}": ${r.snippets.length} snippet(s)${r.cached ? " (cached)" : ""}${r.errors.length ? `; errors: ${r.errors.join("; ")}` : ""}`);
@@ -1295,7 +1295,7 @@ export class Knowledge {
         }
         return L;
     }
-    /** Closes every connection, also one still being opened and those closed after a failure, so no vendor process outlives the bench. */
+    /** Closes every connection, also one still being opened and those closed after a failure, so no vendor process outlives Deployable. */
     async close() {
         // All at once: a process that does not end when its input does is stopped only after a few seconds.
         await Promise.all([...this.servers.values()].flat().map(async (s) => {

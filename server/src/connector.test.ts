@@ -16,7 +16,7 @@ import { artifactsIn } from "./workspace.js";
 
 /**
  * The tools as an agent run on its own meets them (the plugin: stdio, lean): what it may and may not record, and
- * what it is told. No Zephyr build is made here; runs are recorded as the bench records them.
+ * what it is told. No Zephyr build is made here; runs are recorded as Deployable records them.
  */
 
 const REQUEST = "Blink the green LED twice a second and print the count on the serial port every 500 ms.";
@@ -534,7 +534,7 @@ describe("what the person is asked, and what the tools say of themselves", () =>
     expect(actions(full)).toEqual(["build", "test", "clean"]);
     for (const name of ["verify", "build"]) {
       const t = lean.find((x) => x.name === name)!;
-      expect(t.description, name).toMatch(/runs the project's own build scripts and its program on this computer, with the person's rights/);
+      expect(t.description, name).toMatch(/runs the project's own build scripts and program on this computer, with the person's rights/);
       expect(t.description, name).toMatch(/downloads Zephyr \(about 750 MB on the disk\) from github\.com and pypi\.org/);
       expect(t.annotations?.readOnlyHint, name).toBe(false);
       expect(t.annotations?.openWorldHint, name).toBe(true);

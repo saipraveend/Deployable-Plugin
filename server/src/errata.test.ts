@@ -194,7 +194,7 @@ describe("errata from a maker's server whose back end fails for a moment", () =>
       await writeFile(mode, "part-error");
       const report = (await st.probe(board)).join("\n");
       expect(report).toMatch(/exact part number for STM32G431RB: NOT LOOKED UP: st: the errata tool answered with an error \(503/);
-      expect(report).toMatch(/What the bench would give the model/);
+      expect(report).toMatch(/What Deployable would give the model/);
     } finally { await st.close(); }
   });
 

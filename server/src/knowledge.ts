@@ -13,15 +13,15 @@ import { cleanOutput } from "./clean.js";
 
 /**
  * Vendor knowledge: the chip makers' own MCP servers (ST, Nordic, Espressif, …), reached from the
- * bench so that code is written from the vendor's documentation and reference code instead of
+ * here so that code is written from the vendor's documentation and reference code instead of
  * from a model's memory.
  *
  * Deployable, not the model, asks the questions: a run looks up what its requirements need, and a
  * failed build looks up the names the compiler did not know. Only short, cited snippets go to the
- * model, so it works with free models that cannot call tools, and answers are cached on the bench
+ * model, so it works with free models that cannot call tools, and answers are cached on Deployable
  * so the same question costs nothing the second time.
  *
- * Adding a vendor is configuration, not code: one entry in the bench's knowledge file.
+ * Adding a vendor is configuration, not code: one entry in Deployable's knowledge file.
  *
  *   {
  *     "sources": [
@@ -37,8 +37,8 @@ import { cleanOutput } from "./clean.js";
  *
  * `mcpJson` reads the servers an installer wrote for coding agents (ST's `cube agentic-ai setup`
  * writes one). Without `search`, the search tool is found by its name and its text argument.
- * `$NAME` and `${NAME}` in env and headers ("Bearer $ACME_TOKEN") are taken from the bench's own environment, so
- * secrets stay out of the file; `$$` is a `$` of the value's own. A server started as a command gets the bench's environment without its secrets
+ * `$NAME` and `${NAME}` in env and headers ("Bearer $ACME_TOKEN") are taken from Deployable's own environment, so
+ * secrets stay out of the file; `$$` is a `$` of the value's own. A server started as a command gets Deployable's environment without its secrets
  * (tokens, keys, passwords), plus what its entry names in `env`: a vendor's code is given only the secrets it is meant to have.
  */
 
@@ -84,7 +84,7 @@ interface Server {
   secrets?: string[];
   /** Connects the client given to the server, and initializes the session. */
   open: (c: Client) => Promise<void>;
-  /** The server runs as a process the bench started. */
+  /** The server runs as a process Deployable started. */
   process?: boolean;
   client?: Client;
   /** The connection being opened, shared by look-ups that ask for it at the same moment, and its client, so close() can end it without waiting. */
@@ -138,7 +138,7 @@ export function expandVars(value: string, vars: Record<string, string | undefine
 }
 
 /**
- * `$NAME`, `${NAME}` and `${NAME:-default}` anywhere in a value take NAME from the bench's environment: "Bearer
+ * `$NAME`, `${NAME}` and `${NAME:-default}` anywhere in a value take NAME from Deployable's environment: "Bearer
  * $ACME_TOKEN". `$$` is a `$` of the value's own ("pa$$word" is pa$word).
  */
 export const fromEnv = (v: string, env: Record<string, string | undefined> = process.env) =>
@@ -163,7 +163,7 @@ const PEOPLE = /^(experts?|engineers?|fae|support|community|forums?|humans?|peop
 /**
  * A tool that changes something on the vendor's side (opens a ticket, posts feedback, deletes a document) or hands
  * the question to people (ask_expert, contact_support), by what the server says of it or by the first verb of its name
- * ("create_task", "kb_delete_doc"; not "get_post"). The bench only reads, and a look-up calls tools with the user's
+ * ("create_task", "kb_delete_doc"; not "get_post"). Deployable only reads, and a look-up calls tools with the user's
  * question: such a tool is never called, whatever else its name says.
  */
 const writes = (t: ToolInfo) => {
@@ -595,7 +595,7 @@ export interface Erratum {
 export interface ErrataResult {
   /** Says whose text the errata are; present whenever there are any. */
   note?: string;
-  /** ok: the maker's tool answered (the list may be empty). no-source: nothing on this bench reports errata for this chip. unknown-part: the tool does not know the part. error: the source could not be reached, or its tool answered with an error (never cached). */
+  /** ok: the maker's tool answered (the list may be empty). no-source: nothing on this computer reports errata for this chip. unknown-part: the tool does not know the part. error: the source could not be reached, or its tool answered with an error (never cached). */
   status: "ok" | "no-source" | "unknown-part" | "error";
   part: string;
   /** The peripheral names the tool was asked about. */
@@ -700,7 +700,7 @@ export class Knowledge {
   constructor(
     private readonly sources: SourceConfig[],
     private readonly cacheDir: string,
-    /** The folder of the file the sources were read from: a relative `mcpJson` is a path from there, wherever the bench was started. */
+    /** The folder of the file the sources were read from: a relative `mcpJson` is a path from there, wherever Deployable was started. */
     private readonly baseDir?: string,
   ) {}
 
@@ -800,14 +800,14 @@ export class Knowledge {
         } });
       } else if (cfg.command) {
         servers.push({ name, process: true, secrets: [...new Set(Object.entries(values(cfg.env)).filter(([k]) => /TOKEN|KEY|SECRET|PASS|AUTH|CRED|PRIVATE|SESSION/i.test(k)).flatMap(([, v]) => secret(v)))], open: async (c) => {
-          // The bench's environment without its secrets, as builds get it; what the entry names is passed as it says.
+          // Deployable's environment without its secrets, as builds get it; what the entry names is passed as it says.
           const env = Object.fromEntries(Object.entries(toolEnv()).filter((e): e is [string, string] => e[1] !== undefined));
           await c.connect(new StdioClientTransport({ command: cfg.command!, args: cfg.args ?? [], env: { ...env, ...values(cfg.env) }, cwd: cfg.cwd, stderr: "ignore" }), { timeout: this.callTimeoutMs });
         } });
       }
     };
     if (s.mcpJson) {
-      // A relative path is one from the knowledge file's own folder, not from wherever the bench was started: started
+      // A relative path is one from the knowledge file's own folder, not from wherever Deployable was started: started
       // inside a project, it would otherwise read that project's .mcp.json and start the servers it names.
       const mcpJson = path.resolve(this.baseDir ?? process.cwd(), s.mcpJson);
       const json = JSON.parse(await readFile(mcpJson, "utf8")) as { mcpServers?: Record<string, { url?: string; type?: string; headers?: Record<string, string>; command?: string; args?: string[]; env?: Record<string, string> }>; servers?: Record<string, never> };
@@ -910,7 +910,7 @@ export class Knowledge {
   }
 
   /**
-   * The server's tags, asked once per bench start. A look-up made while they are being asked waits for them: searched
+   * The server's tags, asked once per start. A look-up made while they are being asked waits for them: searched
    * without them, it would find other chips' pages, and that answer would be kept for a week. Where they could not
    * be had this throws, and they are asked for again by the next look-up.
    */
@@ -990,7 +990,7 @@ export class Knowledge {
       });
   }
 
-  /** Looks a question up in every source that covers the board. Cached on the bench. */
+  /** Looks a question up in every source that covers the board. Cached on Deployable. */
   async search(target: string, query: string, opts: { fresh?: boolean; /** The chip's own peripheral names (device_facts), so errata are asked for by them. */ chip?: ChipNames } = {}): Promise<{ /** Says whose text the snippets are; present whenever there are any. */ note?: string; snippets: Snippet[]; errors: string[]; cached: boolean }> {
     const sources = this.sourcesFor(target);
     if (!sources.length) return { snippets: [], errors: [], cached: false };
@@ -1091,7 +1091,7 @@ export class Knowledge {
 
   /**
    * The known hardware problems (errata) of a part in the peripherals named, from the maker's own errata tool, where
-   * a source that covers the board offers one. Cached on the bench like a search. An empty list carries the reason
+   * a source that covers the board offers one. Cached on Deployable like a search. An empty list carries the reason
    * where the reason is not simply "none are listed".
    */
   async errata(target: string, peripherals: string[], opts: { fresh?: boolean; /** The chip's own peripheral names (device_facts). */ chip?: ChipNames } = {}): Promise<ErrataResult> {
@@ -1099,7 +1099,7 @@ export class Knowledge {
     const names = errataNames(peripherals, opts.chip);
     const empty = (status: ErrataResult["status"], reason: string): ErrataResult => ({ status, part, peripherals: names, errata: [], reason, cached: false });
     const sources = this.sourcesFor(target);
-    if (!sources.length) return empty("no-source", `This bench has no knowledge source for the maker of the ${part}, so it has no errata for it.`);
+    if (!sources.length) return empty("no-source", `There is no knowledge source for the maker of the ${part}, so it has no errata for it.`);
     if (!names.length) return empty("ok", "No peripheral was named.");
     // v2: answers kept before then may be a tool's error taken for "none listed", and are not read.
     const key = createHash("sha256").update(JSON.stringify(["errata-v2", target.trim().toLowerCase(), sources.map((s) => s.id), names])).digest("hex").slice(0, 32);
@@ -1143,7 +1143,7 @@ export class Knowledge {
         }
       }
     }
-    if (!offered) return errors.length ? empty("error", `The maker's knowledge source could not be reached (${errors.join("; ").slice(0, 200)}).`) : empty("no-source", `No knowledge source on this bench offers an errata tool for the ${part}.`);
+    if (!offered) return errors.length ? empty("error", `The maker's knowledge source could not be reached (${errors.join("; ").slice(0, 200)}).`) : empty("no-source", `No knowledge source here offers an errata tool for the ${part}.`);
     // "None listed" is said only when every source asked answered: with one that failed, an empty list is not known
     // to be empty, and errata that were found come with the reason the list may be incomplete.
     const said = errors.join("; ").slice(0, 200);
@@ -1199,8 +1199,8 @@ export class Knowledge {
 
   /**
    * Everything needed to set a vendor up in one go: every tool in full, and real answers to the
-   * kinds of questions a run asks, with the argument variants the bench might use, then the
-   * snippets the bench would hand a model. Long answers are shortened but their shape is kept.
+   * kinds of questions a run asks, with the argument variants Deployable might use, then the
+   * snippets Deployable would hand a model. Long answers are shortened but their shape is kept.
    */
   async probe(target: string): Promise<string[]> {
     const L: string[] = [];
@@ -1263,7 +1263,7 @@ export class Knowledge {
         }
         for (const t of tools) L.push(`TOOL ${t.name}`, `  description: ${(t.description ?? "").replace(/\s+/g, " ")}`, `  input: ${JSON.stringify(t.inputSchema)}`);
         const search = await this.searchTools(server, s);
-        L.push(`bench chooses: search ${JSON.stringify(search)}; fetch ${JSON.stringify(server.fetchTool)}; errata ${JSON.stringify(server.errataTool)}; tags tool ${server.tagsTool}`);
+        L.push(`Deployable chooses: search ${JSON.stringify(search)}; fetch ${JSON.stringify(server.fetchTool)}; errata ${JSON.stringify(server.errataTool)}; tags tool ${server.tagsTool}`);
         if (server.tagsTool) {
           const r = await timed(server, server.tagsTool, {});
           L.push(`--- ${server.tagsTool}() (${r.ms} ms): ${cut(r.text.replace(/\s+/g, " "), 2500)}`);
@@ -1278,7 +1278,7 @@ export class Knowledge {
           const base = { ...(t.extra ?? {}), [t.queryArg]: questions[0]! };
           show(`${t.tool} ${JSON.stringify(base)} (no tags)`, await timed(server, t.tool, base));
           if (tags.length) show(`${t.tool} with the board's tags ${JSON.stringify(tags)}`, await timed(server, t.tool, { ...base, tags }));
-          // The same as keywords, for comparison: the bench asks questions, as the tool's description advises.
+          // The same as keywords, for comparison: Deployable asks questions, as the tool's description advises.
           show(`${t.tool} as keywords`, await timed(server, t.tool, { ...base, [t.queryArg]: `${mcu} USART UART transmit configuration example`, ...(tags.length ? { tags } : {}) }));
           for (const q of questions.slice(1)) show(`${t.tool} "${q}"${tags.length ? ` tags ${JSON.stringify(tags)}` : ""}`, await timed(server, t.tool, { ...(t.extra ?? {}), [t.queryArg]: q, ...(tags.length ? { tags } : {}) }));
         }
@@ -1296,7 +1296,7 @@ export class Knowledge {
         }
       }
     }
-    L.push("", "=============== What the bench would give the model");
+    L.push("", "=============== What Deployable would give the model");
     for (const q of [questions[0]!, questions[1]!, questions[3]!]) {
       const r = await this.search(target, q, { fresh: true });
       L.push(`search "${q}": ${r.snippets.length} snippet(s)${r.cached ? " (cached)" : ""}${r.errors.length ? `; errors: ${r.errors.join("; ")}` : ""}`);
@@ -1305,7 +1305,7 @@ export class Knowledge {
     return L;
   }
 
-  /** Closes every connection, also one still being opened and those closed after a failure, so no vendor process outlives the bench. */
+  /** Closes every connection, also one still being opened and those closed after a failure, so no vendor process outlives Deployable. */
   async close() {
     // All at once: a process that does not end when its input does is stopped only after a few seconds.
     await Promise.all([...this.servers.values()].flat().map(async (s) => {

@@ -70,7 +70,7 @@ export function vendorDelays(headers: string[]): VendorDelay[] {
  * The waits the vendor's driver requires for the peripherals named (instances as the code or the SVD writes them:
  * ADC1, ADC12_COMMON), as data: the driver's constant, the peripheral kind, the number, its unit and the driver's
  * own description. The kind is the instance's name without its number and suffix, compared with the kind in the
- * constant's name. Empty where the bench has no driver headers for the chip.
+ * constant's name. Empty where Deployable has no driver headers for the chip.
  */
 export function waitsFor(vendor: Pick<VendorMeanings, "delays"> | undefined, instances: string[]): VendorDelay[] {
   const kinds = new Set(instances.map((p) => p.replace(/_.*$/, "").replace(/\d+$/, "").toUpperCase()));

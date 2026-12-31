@@ -26,7 +26,7 @@ Usage: deployable-connector --stdio [options]
                           The Claude Code plugin starts it this way.
   --mount <name=dir>      Expose an existing directory as a project (repeatable). The current directory is mounted
                           as "default" unless you mount something else.
-  --instrument <spec>     Bench instrument as name=tcp://host[:port] (repeatable; port defaults to 5025)
+  --instrument <spec>     Instrument as name=tcp://host[:port] (repeatable; port defaults to 5025)
   --workspace-dir <dir>   Where Deployable keeps its state (default ~/.deployable/workspaces)
   --knowledge <file>      Chip makers' MCP servers to look documentation up in (default: ~/.deployable/knowledge.json).
                           Give it before --knowledge-check or --knowledge-probe to check another file
@@ -115,7 +115,7 @@ async function main() {
   const names = Object.keys(o.mounts);
   if (o.sim) o.instruments.push(...(await startSimulatedBench()).instruments);
   await ownFolders(home, o.workspaceDir);
-  // Chip makers' knowledge sources, as for a bench: --knowledge <file>, or knowledge.json beside the projects
+  // Chip makers' knowledge sources, as for a computer: --knowledge <file>, or knowledge.json beside the projects
   // folder (~/.deployable/knowledge.json). A file that cannot be read is reported and the server starts without it.
   const knowledgeFile = o.knowledgeFile ?? (existsSync(path.join(path.dirname(o.workspaceDir), "knowledge.json")) ? path.join(path.dirname(o.workspaceDir), "knowledge.json") : undefined);
   const cache = path.join(path.dirname(o.workspaceDir), "knowledge-cache");
@@ -125,7 +125,7 @@ async function main() {
   });
   const server = buildMcp({ ...o, defaultProject: names.length === 1 ? names[0] : undefined, knowledge });
   await server.connect(new StdioServerTransport());
-  console.error(`deployable-bridge ${BRIDGE_VERSION} on stdio; projects: ${names.map((n) => `${n}=${o.mounts[n]}`).join(", ")}${knowledge?.list().length ? `; knowledge: ${knowledge.list().map((k) => k.vendor).join(", ")}` : ""}`);
+  console.error(`deployable ${BRIDGE_VERSION} on stdio; projects: ${names.map((n) => `${n}=${o.mounts[n]}`).join(", ")}${knowledge?.list().length ? `; knowledge: ${knowledge.list().map((k) => k.vendor).join(", ")}` : ""}`);
   // When the session that started this process ends, the builds, simulations and emulators it started end with
   // it: a background build or a native_sim run left behind would keep a core busy for nothing. Vendor servers the
   // knowledge look-ups started are closed too. The wait is a few seconds: the SDK closes a vendor server's input,

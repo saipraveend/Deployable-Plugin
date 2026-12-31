@@ -14,7 +14,7 @@ export interface AnalysisResult {
 
 /** Where a Make board package's build writes the compiler's predefined macros (see the Makefile in packs.ts). */
 const PREDEFINED = "build/predefined.h";
-/** Where vendor headers live: the bench's shared copy, or the project's own fetched copy. */
+/** Where vendor headers live: Deployable's shared copy, or the project's own fetched copy. */
 const VENDOR_HEADERS = ["*/cmsis/*", "cmsis/*"];
 
 export function pickAnalyzer(dir: string): Analyzer {

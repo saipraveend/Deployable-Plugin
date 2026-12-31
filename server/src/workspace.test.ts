@@ -54,7 +54,7 @@ describe("the bench's own project folders", () => {
     await mkdir(root);
     await symlink(outside, path.join(root, "evil"));
     const store = new WorkspaceStore(root);
-    expect(() => store.projectDir("evil")).toThrow(/is a link that leads out of the bench's workspace/);
+    expect(() => store.projectDir("evil")).toThrow(/is a link that leads out of Deployable's workspace/);
     expect(await store.exists("evil")).toBe(false);
     const dir = path.join(root, "real");
     await mkdir(dir);

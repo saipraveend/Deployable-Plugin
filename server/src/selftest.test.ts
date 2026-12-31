@@ -6,7 +6,7 @@ import { selfTest, tickTiming, ticksOf } from "./selftest.js";
 const has = (cmd: string) => spawnSync("sh", ["-c", `command -v ${cmd}`]).status === 0;
 const lines = (from: number, step: number, n: number) => Array.from({ length: n }, (_, i) => `tick ${from + i} at ${(from + i) * step} ms`).join("\r\n");
 
-describe("tickTiming (PK-5)", () => {
+describe("tickTiming", () => {
   // The check application's own count reads the same however fast its tick runs: only an outside clock tells.
   it("reads the tick lines of a run's output", () => {
     expect(ticksOf(`boot ok\r\n${lines(1, 200, 3)}\r\ndone\r\n`)).toEqual([{ n: 1, ms: 200 }, { n: 2, ms: 400 }, { n: 3, ms: 600 }]);
@@ -35,7 +35,7 @@ describe("tickTiming (PK-5)", () => {
   });
 });
 
-describe("selfTest (PK-5)", () => {
+describe("selfTest", () => {
   const ready = has("arm-none-eabi-gcc") && has("make");
   const f100 = BOARD_PACKS.find((p) => p.id === "stm32f100-baremetal")!;
   const f405 = BOARD_PACKS.find((p) => p.id === "stm32f405-baremetal")!;

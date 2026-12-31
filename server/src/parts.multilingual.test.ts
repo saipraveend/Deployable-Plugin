@@ -77,7 +77,7 @@ describe("an answer the agent marks as declined", () => {
   });
 });
 
-describe("parts named in Russian and Hindi requests (REQ-8)", () => {
+describe("parts named in Russian and Hindi requests", () => {
   it("cover the board's names for them", () => {
     expect(unaskedKinds("led0 completes a full on-off cycle every BLINK_PERIOD_MS", "Мигай светодиодом два раза в секунду")).toEqual([]);
     expect(unaskedKinds("A line with the counter is printed every PRINT_PERIOD_MS", "печатай счётчик каждую секунду")).toEqual([]);

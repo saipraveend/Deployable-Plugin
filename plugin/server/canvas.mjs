@@ -9,8 +9,7 @@ import { LinkRefused, appendRegular, canvasPath, canvasPathForRead, readRegular,
  * The canvas: what the device must do, and the evidence that it does.
  *
  * It is plain data in the project's `.deployable/` folder, so it travels with the
- * code, diffs in git, and reads the same from the VS Code extension, the web studio
- * and any agent. Nothing here calls a model.
+ * code, diffs in git, and reads the same from any agent. Nothing here calls a model.
  *
  *   requirements.json   the cards
  *   evidence.jsonl      append-only ledger of every build, test, emulation, flash and measurement
@@ -306,7 +305,7 @@ export async function readEvidenceOutput(dir, id) {
     return readCapped(dir, MAX_OUTPUT_BYTES, "evidence", `${id}.log`);
 }
 /**
- * What the program itself printed in a run, where the bench kept it apart from its own report. A requirement's
+ * What the program itself printed in a run, where Deployable kept it apart from its own report. A requirement's
  * output pattern is matched against this: the report quotes the checks ("FAIL lines matching /hello/"), and a
  * pattern must not pass on that echo. An empty text is an answer too: the program printed nothing.
  */
@@ -318,7 +317,7 @@ export async function readProgramOutput(dir, id) {
 /** Numbers of records from elsewhere above this do not move this computer's numbering (a line can claim any number). */
 const FOREIGN_NUMBER_FOLLOWED = 1_000_000;
 export async function recordEvidence(dir, entry, output, 
-/** What the program itself printed, kept apart from the bench's report (see readProgramOutput). */
+/** What the program itself printed, kept apart from Deployable's report (see readProgramOutput). */
 own) {
     // A step that ran a while should pass the fingerprint taken when it started (the sources it really used).
     const print = entry.fingerprint ?? (await fingerprint(dir));
@@ -682,8 +681,8 @@ export async function linkEvidence(dir, input) {
             link = { evidence: evidence.id, verdict: "inconclusive", by: "check", at, note: note ?? "Nothing was received from the board, so the output could not be checked. Check the port and press RESET while reading." };
         }
         else if (req.expect) {
-            // What the program printed, where the bench kept that apart. Only a record that has no such text (one made
-            // before it was kept) is matched on the bench's report; a program that printed nothing matches nothing.
+            // What the program printed, where Deployable kept that apart. Only a record that has no such text (one made
+            // before it was kept) is matched on Deployable's report; a program that printed nothing matches nothing.
             const output = (await readProgramOutput(dir, evidence.id)) ?? (await readEvidenceOutput(dir, evidence.id)) ?? "";
             // Case does not decide a requirement: "Heartbeat 1" meets /^heartbeat \d+/. A model fix for a capital letter wastes a run.
             // The pattern is run within a time limit: one that does not finish on this output decides nothing, and is never a pass.

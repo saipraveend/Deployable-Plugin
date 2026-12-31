@@ -22,7 +22,7 @@ describe("a part the person never mentioned", () => {
   });
 });
 
-describe("the person's own names for a part (REQ-8)", () => {
+describe("the person's own names for a part", () => {
   it("cover the board's name for it in a requirement", () => {
     expect(unaskedKinds("led0 is on while sw0 is active", "Light the LED while the switch is closed")).toEqual([]);
     expect(unaskedKinds("ain0 millivolts are printed", "Read the battery voltage and print it")).toEqual([]);
@@ -67,7 +67,7 @@ describe("the person's own names for a part (REQ-8)", () => {
   });
 });
 
-describe("the person's words (REQ-7)", () => {
+describe("the person's words", () => {
   const request = "Blink the LED while the button is held.";
   const record = (question: string, answer: string) => ({ request, answers: [{ question, answer }] });
   const added = (requirement: string, question: string, answer: string) => unaskedKinds(requirement, personsWords(record(question, answer)));

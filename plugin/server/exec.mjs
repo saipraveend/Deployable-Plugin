@@ -35,8 +35,8 @@ export function stopAllRuns() {
     live.clear();
 }
 /**
- * The environment for the tools the bridge runs: its own, without its secrets. Builds compile and
- * run code and scripts an AI model wrote (PlatformIO scripts, table generators), so the bench's
+ * The environment for the tools Deployable runs: its own, without its secrets. Builds compile and
+ * run code and scripts an AI model wrote (PlatformIO scripts, table generators), so Deployable's
  * access token and API keys must not be readable from them.
  */
 export function toolEnv(env = process.env) {

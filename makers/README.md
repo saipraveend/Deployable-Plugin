@@ -1,6 +1,6 @@
 # The chip makers' own servers
 
-Several chip makers run a server that coding agents can ask about their chips (over MCP, the Model Context Protocol): data sheets, reference manuals, SDK documentation. Each plugin below adds one of them to Claude Code. A plugin here holds nothing but the address the maker gives; the server is the maker's, and so are its answers, its accounts and its terms.
+Several chip makers run a server that Claude can ask about their chips. Each plugin below adds one to Claude Code. It holds only the maker's address: the server, its answers, accounts and terms are the maker's. You need none of them to use Deployable, so add only the one for your chip.
 
 | Plugin | Run by | What can be asked | Signing in |
 |---|---|---|---|
@@ -23,7 +23,7 @@ Then `/mcp` shows the server and, where it wants an account, signs you in.
 ## In Claude Code on the web
 
 - **No account wanted (Renesas, Microchip):** nothing to add. Tell Claude it may ask that maker, and Deployable does.
-- **An account wanted:** open [claude.ai/customize/connectors](https://claude.ai/customize/connectors) and connect the maker's own entry if it is listed, or add a custom connector with the address below. Sign in there, then start a new session. We have not gone through these sign-ins.
+- **An account wanted:** open [claude.ai/customize/connectors](https://claude.ai/customize/connectors) and connect the maker's own entry if it is listed, or add a custom connector with the address below. Sign in there, then start a new session.
 
 | Maker | Address |
 |---|---|
@@ -35,17 +35,9 @@ Then `/mcp` shows the server and, where it wants an account, signs you in.
 
 Look at who publishes an entry before you add it: "Zephyr" is also the name of a test management tool and of a web hosting service, which have nothing to do with the Zephyr RTOS.
 
-## Why Deployable does not require them
-
-A plugin that another one depends on is always installed with it. Everyone would then get every maker's server, with its sign-in, whatever their chip. Deployable instead names the one that fits your chip, once, and uses its tools when they are there.
-
 ## Makers with their own installer
-
-Two makers install their own way:
 
 - **ST**: [STM32Cube for Agentic AI](https://dev.st.com/stm32cube-agentic-ai/stm32cube-agentic-ai-start/agent-install.html), an installer of ST's own.
 - **Texas Instruments** (MSPM0, MSPM33, AM13, AM62L): `/plugin marketplace add TexasInstruments/ti-agentic-skills`, then `/plugin install ti-zephyr-sdk-skills@ti-agentic-skills` ([its repository](https://github.com/TexasInstruments/ti-agentic-skills)).
-
-Tried on 25 December 2026: Renesas's server and Microchip's product and document server answered questions; Microchip's MPLAB documentation server did not answer. Nordic's, Espressif's, NXP's, Silicon Labs' and Zephyr's answered by asking for a sign-in, which was not gone through.
 
 What you ask one of these servers goes to the company that runs it. Do not put into a question what that company should not read.

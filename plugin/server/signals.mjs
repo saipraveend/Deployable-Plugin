@@ -1930,7 +1930,7 @@ async function runIn(dir, probeDir, command, p) {
     await put(["sim-parts.conf"], `${SIM_PARTS_CONF}${touch ? touchConf(fingers) : ""}`);
     // Builds run code and scripts an AI model wrote: they get the environment without its secrets.
     const env = toolEnv({ ...process.env, ZEPHYR_TOOLCHAIN_VARIANT: "host" });
-    // An earlier version kept a marker here that, once set by any failed build, left Deployable's pins out for good.
+    // A marker may have been left here that, once set by any failed build, left Deployable's pins out for good.
     const stale = await canvasPathForRead(dir, "sim", "own-pins");
     if (stale)
         await rm(stale, { force: true });
