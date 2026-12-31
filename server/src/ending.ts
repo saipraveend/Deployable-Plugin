@@ -40,10 +40,20 @@ export interface EndFacts {
   /** What failed. `stated`: the person asked for it; the others are the agent's own extra checks. */
   failed: { what: string; stated: boolean }[];
   undecided: string[];
+  /** Extra checks of the agent's own that could not be decided: named, and no bar to a confirmation. */
+  undecidedOwn?: string[];
   /** What only the board, or the person at it, can show. */
   needBoard: string[];
   /** What the board itself showed of this very version: what it printed, or what the person confirmed they saw. */
   onBoard: string[];
+  /** What the board showed that is none of the things asked for: it is said, and confirms nothing. */
+  boardExtra?: string[];
+  /** What was asked for was never listed, so nobody can say that all of it was shown. */
+  unlisted?: boolean;
+  /** The project's own tests passed; they are among `passed`, and measure nothing of the program as it runs. */
+  ownTests?: boolean;
+  /** A simulated run of this project can be made here. */
+  canTest?: boolean;
   files: EndFile[];
   /** The page to open, as the person reaches it, and how it loads the board. */
   page?: string;
@@ -62,12 +72,25 @@ const LOOKALIKE: Record<string, string> = { "`": "'", "|": "/", "*": "", "<": "�
 const words = (s: string, max = 160): string => one(s.replace(/[`|*<>]/g, (c) => LOOKALIKE[c]!), max);
 const sentence = (s: string): string => (/[.!?…]$/.test(s) ? s : `${s}.`);
 
+const fromBoard = (f: EndFacts): number => f.onBoard.length + (f.boardExtra?.length ?? 0);
+/** Whether any figure or behaviour of the running program was measured in simulation. */
+const measured = (f: EndFacts): boolean => f.ran && f.passed.length - (f.ownTests ? 1 : 0) + f.failed.length > 0;
+
+/** What the heading adds, so that nobody takes "ready to try" for more than it is. */
+function howFar(f: EndFacts, status: EndStatus): string {
+  if (status !== "ready" && status !== "try") return "";
+  const n = fromBoard(f);
+  if (n) return f.unlisted ? ` · ${n} result${n === 1 ? "" : "s"} from your board` : ` · ${f.onBoard.length} of ${f.onBoard.length + f.needBoard.length + f.undecided.length} confirmed on your board`;
+  return measured(f) ? "" : f.ran ? " · nothing measured" : " · only built, not tested";
+}
+
 /** The first that fits. A result of older code decides nothing. */
 export function statusOf(f: EndFacts): EndStatus {
   if (f.question) return "question";
-  if (f.stale || f.stopped || f.failed.some((x) => x.stated) || (!f.ran && !f.built && !f.onBoard.length)) return "broken";
+  if (f.stale || f.stopped || f.failed.some((x) => x.stated) || (!f.ran && !f.built && !fromBoard(f))) return "broken";
   if (f.failed.length) return "known";
-  if (f.onBoard.length) return "confirmed";
+  // Everything asked for that needs the board was shown there, and nothing asked for is open.
+  if (f.onBoard.length && !f.unlisted && !f.needBoard.length && !f.undecided.length) return "confirmed";
   return f.board && !f.noFile ? "ready" : "try";
 }
 
@@ -75,8 +98,10 @@ export function statusOf(f: EndFacts): EndStatus {
 export function shownHow(f: EndFacts): string {
   if (f.stale) return "The code changed after the last check, so nothing is shown about it yet.";
   if (f.stopped) return sentence(f.stopped);
-  if (f.onBoard.length) return `Shown on the real board: ${f.onBoard.slice(0, 3).map((x) => words(x, 80)).join("; ")}${f.onBoard.length > 3 ? `; and ${f.onBoard.length - 3} more` : ""}.${f.ran && f.passed.length ? " The rest was tested in simulation." : ""}`;
-  if (f.ran) return f.passed.length + f.failed.length ? "Tested in simulation, not on a real board." : "It ran in simulation, and nothing was measured.";
+  const shown = [...f.onBoard, ...(f.boardExtra ?? [])];
+  if (shown.length) return `Shown on the real board: ${shown.slice(0, 3).map((x) => words(x, 80)).join("; ")}${shown.length > 3 ? `; and ${shown.length - 3} more` : ""}.${f.unlisted ? " What else you asked for is not recorded, so this does not confirm the whole program." : measured(f) ? ` ${f.passed.length} more ${f.passed.length === 1 ? "check" : "checks"} passed in simulation only.` : ""}`;
+  if (f.ran) return measured(f) ? "Tested in simulation, not on a real board." : "It ran in simulation, and nothing was measured.";
+  if (f.built && f.ownTests) return "Only built. The project's own tests passed; the program itself was not run.";
   if (f.built) return f.place === "mac" ? "Only built, not tested: a Mac cannot make a simulated run." : "Only built, not tested.";
   return "Written, but not built or tested here.";
 }
@@ -86,7 +111,9 @@ export function nextStep(f: EndFacts, status: EndStatus = statusOf(f)): string {
   const board = f.board ? words(f.board, 60) : "board";
   if (status === "question") return `answer this: ${words(f.question!, 300)}`;
   if (status === "broken") return f.stale ? "say \"check it\" and I test this version." : "say \"carry on\" and I keep working on it.";
-  if (status === "confirmed") return f.needBoard.length ? `check on the board: ${words(f.needBoard[0]!, 100)}.` : "use it, or ask for the next change.";
+  if (status === "confirmed") return "use it, or ask for the next change.";
+  if (fromBoard(f)) return f.unlisted ? "tell me what else it has to do, and I list what is still to be checked on the board." : f.needBoard.length ? `check on the board: ${sentence(words(f.needBoard[0]!, 100))} Then tell me what you see.` : "say \"carry on\" and I check what could not be decided.";
+  if (f.canTest && !measured(f)) return `say "test it" and I test it in simulation first${f.load ? ", before you load it" : ""}.`;
   if (!f.board) return "tell me which board you have, to get a file for it.";
   if (f.noFile) return `say "carry on" and I make the file for your ${board}.`;
   if (f.since && !f.since.reload) return `nothing to load if v${f.since.version} is on your board: the program is the same.`;
@@ -101,15 +128,15 @@ const listed = (label: string, items: string[]): string => `${items.length} ${la
 function checksLine(f: EndFacts): string {
   // Results of older code are no results: they are not counted.
   if (f.stale) return "none on this version yet";
-  return [`${f.passed.length + f.onBoard.length} passed`, listed("failed", f.failed.map((x) => x.what)), ...(f.undecided.length ? [listed("could not be decided", f.undecided)] : []), listed(f.board ? `need${f.needBoard.length === 1 ? "s" : ""} your board` : `need${f.needBoard.length === 1 ? "s" : ""} a real board`, f.needBoard)].join(" · ");
+  return [`${f.passed.length + fromBoard(f)} passed`, listed("failed", f.failed.map((x) => x.what)), ...(f.undecided.length + (f.undecidedOwn?.length ?? 0) ? [listed("could not be decided", [...f.undecided, ...(f.undecidedOwn ?? [])])] : []), listed(f.board ? `need${f.needBoard.length === 1 ? "s" : ""} your board` : `need${f.needBoard.length === 1 ? "s" : ""} a real board`, f.needBoard)].join(" · ");
 }
 
 export interface EndBlock { status: EndStatus; /** With a table. */ block: string; /** Without one, for a client that shows plain text. */ plain: string; /** For a small change to a version the person has. */ short?: string }
 
 export function endBlock(f: EndFacts): EndBlock {
-  const status = statusOf(f), next = nextStep(f, status), title = `${words(f.title, 60)} v${f.version}: ${STATUS_WORDS[status]}`;
+  const status = statusOf(f), next = nextStep(f, status), title = `${words(f.title, 60)} v${f.version}: ${STATUS_WORDS[status]}${howFar(f, status)}`;
   // What it does is the agent's own sentence: while that is not shown, it is what it is meant to do.
-  const meant = f.stale || (!f.ran && !f.onBoard.length) || status === "broken";
+  const meant = f.stale || (!measured(f) && !fromBoard(f)) || status === "broken";
   const said = `${f.about ? `${meant ? "Meant to do this: " : ""}${sentence(words(f.about, 200))} ` : ""}${shownHow(f)}`;
   const checks = checksLine(f);
   // Exactly one file is where to start, and it stands first: the one marked, else the first.
@@ -139,15 +166,32 @@ export const endText = (e: EndBlock, plain = false): string => `${e.short && !pl
 const even = (s: string): string => s.replace(/\r\n?/g, "\n").split("\n").map((l) => l.trimEnd()).filter(Boolean).join("\n");
 export const holdsBlock = (said: string, e: EndBlock): boolean => [e.block, e.plain, e.short].some((b) => b !== undefined && even(said).includes(even(b)));
 
-/**
- * A message that puts a question to the person: its last lines ask something. A list of choices may follow the
- * question. Code is no question.
- */
-export function asksPerson(said: string): boolean {
+/** The last thing a message asks, and what else it says. A list of choices may follow the question; code is no question. */
+function asked(said: string): { question: string; rest: string[] } | undefined {
   const lines = said.replace(/```[\s\S]*?(?:```|$)/g, "").split("\n").map((l) => l.replace(/[*_\s]+$/, "").trim()).filter(Boolean);
   let i = lines.length - 1;
   while (i > 0 && /^(?:[-*•]|\d+[.)])\s/.test(lines[i]!)) i--;
-  return /[?？؟]["”’')\]]*$/.test(lines[i] ?? "");
+  if (!/[?？؟]["”’')\]]*$/.test(lines[i] ?? "")) return undefined;
+  const parts = lines[i]!.split(/(?<=[.!?？؟。！])\s+/);
+  return { question: parts.pop()!, rest: [...lines.slice(0, i), ...parts] };
+}
+const OFFER = /\b(?:want me to|would you like|shall i|should i also|do you want|anything else|need anything|interested in|how about|like me to|what do you think|what(?:'s| is) next)\b/i;
+const FINISHED = /\b(?:all done|done|finished|complete[d]?|all set|everything works|works now|is ready)\b/i;
+const tokens = (s: string): Set<string> => new Set(s.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) ?? []);
+
+/**
+ * Whether the message stops for an answer the work needs. The record decides first: a question kept with the project,
+ * when it is the one asked, passes; and with a result of this very version the work is a report, whatever it ends in,
+ * unless the message is nothing but the question. Only where the work is open do the words decide, and there a claim of
+ * having finished, or an offer of more, is no such question. The words are English; the record is any language's.
+ */
+export function waitsForPerson(said: string, e: { end: EndBlock; question?: string }): boolean {
+  const q = asked(said);
+  if (!q) return false;
+  if (e.question) { const want = tokens(e.question), has = tokens(said); if (want.size && [...want].filter((w) => has.has(w)).length / want.size >= 0.6) return true; }
+  if (OFFER.test(q.question)) return false;
+  if (!q.rest.length) return true;
+  return e.end.status === "broken" && !FINISHED.test(q.rest.join("\n"));
 }
 
 /* ───── versions ───── */
@@ -209,28 +253,16 @@ export interface TurnEnd { said: string; /** The client is already going on beca
 export interface TurnMemory { /** This turn has been sent back once. */ sentBack: boolean; /** The block last passed on, by project. */ passed: Map<string, string> }
 
 /**
- * Whether the turn may end, and if not, what is said to the agent. At most once per turn; never where the message
- * asks the person something, nor for a block they already have.
+ * Whether the turn may end, and if not, what is said to the agent. At most once per turn: a turn that already goes on
+ * because of a hook always ends, so nothing here can hold the person up. Never for a question the work waits for, nor
+ * for a block they already have.
  */
-export function judgeEnd(t: TurnEnd, ends: { key: string; end: EndBlock; stale: boolean }[], m: TurnMemory): string | undefined {
+export function judgeEnd(t: TurnEnd, ends: { key: string; end: EndBlock; stale: boolean; question?: string }[], m: TurnMemory): string | undefined {
   if (!t.again) m.sentBack = false;
   for (const e of ends) if (holdsBlock(t.said, e.end)) m.passed.set(e.key, e.end.block);
-  const missing = ends.filter((e) => m.passed.get(e.key) !== e.end.block);
-  if (!missing.length || m.sentBack || t.busy || asksPerson(t.said)) return undefined;
+  const missing = ends.filter((e) => m.passed.get(e.key) !== e.end.block && !waitsForPerson(t.said, e));
+  if (!missing.length || m.sentBack || t.again || t.busy) return undefined;
   m.sentBack = true;
   const stale = missing.some((e) => e.stale);
-  return `${stale ? "The firmware changed after it was last checked. If you can, call verify (build, for a framework that is not simulated) and end with the block in its reply. If not, reply" : "Your report lacks the current END BLOCK, or changed it. The person still sees what you wrote, so do not repeat it. Reply"} with only this, exactly as it is:\n\n${missing.map((e) => e.end.block).join("\n\n")}`;
-}
-
-/** Whether the agent itself could have changed files since the person last wrote, read from the end of the chat's record. */
-export function changedFilesThisTurn(transcript: string): boolean {
-  const lines = transcript.split("\n");
-  for (let i = lines.length - 1; i >= 0; i--) {
-    let m: { type?: string; isMeta?: boolean; isSidechain?: boolean; message?: { content?: unknown } };
-    try { m = JSON.parse(lines[i]!) as typeof m; } catch { continue; }
-    const content = Array.isArray(m?.message?.content) ? (m.message.content as { type?: string; name?: string }[]) : [];
-    if (m?.type === "assistant" && content.some((c) => c?.type === "tool_use" && /^(?:Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|Task|Agent)$/.test(c.name ?? ""))) return true;
-    if (m?.type === "user" && !m.isMeta && !m.isSidechain && !content.some((c) => c?.type === "tool_result")) return false;
-  }
-  return false;
+  return `${stale ? "The firmware changed after it was last checked. If you can, call verify (build, for a framework that is not simulated) and end with the block in its reply. If not, reply" : "Your report lacks the current END BLOCK, or changed it. The person still sees what you wrote, so do not repeat it. Reply"} with only this, exactly as it is:\n\n${missing.map((e) => e.end.block).join("\n\n")}${asked(t.said) ? "\n\nOnly if the work cannot go on without the person's answer: call result_page with it as question instead, and end with the block that gives." : ""}`;
 }

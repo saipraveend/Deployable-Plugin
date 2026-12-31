@@ -45,6 +45,8 @@ Paste these one at a time:
 
 `/mcp` then lists `deployable` as connected.
 
+Not sure what to ask? Type `/deployable:start`. You can also just say what you want to build.
+
 </details>
 
 <details>

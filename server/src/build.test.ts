@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -284,6 +284,19 @@ describe("the steps of a build", () => {
       writeFileSync(path.join(dir, "build", "zephyr_modules.txt"), '"cmsis_6":"/w/modules/hal/cmsis_6":"x"\n"hal_stm32":"/w/modules/hal/stm32":"/w/modules/hal/stm32/zephyr"\n');
       expect(boardFilesChanged(dir, "nucleo_g431rb")).toBe(false);
     } finally { if (kept === undefined) delete process.env.ZEPHYR_BASE; else process.env.ZEPHYR_BASE = kept; }
+  });
+  it("sets a folder up anew when CMakeLists.txt changed after a shield was remembered in it", () => {
+    const dir = tmp("shield");
+    mkdirSync(path.join(dir, "build"));
+    writeFileSync(path.join(dir, "build", "CMakeCache.txt"), "SHIELD:STRING=some_screen\n");
+    const at = (f: string, s: number) => utimesSync(path.join(dir, f), s, s);
+    writeFileSync(path.join(dir, "CMakeLists.txt"), "x");
+    at("build/CMakeCache.txt", 2000); at("CMakeLists.txt", 1000);
+    expect(boardFilesChanged(dir, "native_sim/native/64")).toBe(false);
+    at("CMakeLists.txt", 3000);
+    expect(boardFilesChanged(dir, "native_sim/native/64")).toBe(true);
+    writeFileSync(path.join(dir, "build", "CMakeCache.txt"), "SHIELD:STRING=\n"); at("build/CMakeCache.txt", 2000);
+    expect(boardFilesChanged(dir, "native_sim/native/64")).toBe(false);
   });
   it("start the build folder afresh once the board's overlay or settings files are not the ones it was set up with", () => {
     // Zephyr lists these files once, when it sets the folder up: an overlay written after a failed build is otherwise never read.

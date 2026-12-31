@@ -290,7 +290,7 @@ export class Engine {
   /** The build system given, else the one the folder's files show, else arduino-cli for a project planned as an Arduino one. */
   private system(dir: string, given?: BuildSystem, framework?: string): BuildSystem {
     const system = given ?? detectBuildSystem(dir) ?? (framework === "arduino" ? "arduino-cli" : undefined);
-    if (!system) throw new Error("Could not tell which build system this project uses. Pass `system` explicitly (platformio, zephyr, espidf, cmake, make, cargo or arduino-cli).");
+    if (!system) throw new Error("Could not tell which build system this project uses: its folder holds no file that names one (CMakeLists.txt with prj.conf, platformio.ini, a Makefile, Cargo.toml, a sketch…). If the code is not written yet, write it first. If it is in another folder, name that one as project. Else pass `system` (platformio, zephyr, espidf, cmake, make, cargo or arduino-cli).");
     return system;
   }
 

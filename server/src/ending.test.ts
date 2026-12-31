@@ -5,7 +5,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it, vi } from "vitest";
-import { asksPerson, changedFilesThisTurn, endBlock, holdsBlock, judgeEnd, keptOf, versionFor, type EndFacts, type TurnMemory } from "./ending.js";
+import { changedFilesThisTurn } from "./claude.js";
+import { endBlock, holdsBlock, judgeEnd, keptOf, versionFor, type EndFacts, type TurnMemory } from "./ending.js";
 import { boardLine, placeLine, placeOf, windowsPath } from "./place.js";
 
 const sent: { text: string } = { text: "" };
@@ -13,9 +14,9 @@ vi.mock("./serial.js", async (original) => ({
   ...(await original<typeof import("./serial.js")>()),
   captureSerial: async (o: { onData?: (ms: number, d: Buffer) => void }) => { sent.text.split("\n").filter(Boolean).forEach((l, i) => o.onData?.(i * 1000, Buffer.from(`${l}\n`))); return sent.text; },
 }));
-const { buildMcp, briefRun, openerFor, TURN_TOOL } = await import("./server.js");
+const { buildMcp, briefLog, briefRun, openerFor, TURN_TOOL } = await import("./server.js");
 const { fingerprint, recordEvidence } = await import("./canvas.js");
-const { readAtBoard } = await import("./light.js");
+const { readAtBoard, writeLight } = await import("./light.js");
 
 const FACTS: EndFacts = { title: "lamp", version: "1.0", place: "linux", stale: false, ran: true, built: true, board: "Pico 2", passed: ["blinks twice a second"], failed: [], undecided: [], needBoard: ["bright enough"], onBoard: [], files: [{ name: "/p/main.c", use: "Your program" }, { name: "/p/lamp-v1.0.html", use: "Open it", start: true }], page: "/p/lamp-v1.0.html", load: "button" };
 const end = (f: Partial<EndFacts> = {}) => endBlock({ ...FACTS, ...f });
@@ -24,7 +25,7 @@ describe("the END block", () => {
   it("takes the first status that fits", () => {
     expect(end().status).toBe("ready");
     expect(end({ board: undefined }).status).toBe("try");
-    expect(end({ onBoard: ["blinks"] }).status).toBe("confirmed");
+    expect(end({ onBoard: ["blinks"], needBoard: [] }).status).toBe("confirmed");
     expect(end({ onBoard: ["blinks"], failed: [{ what: "x", stated: false }] }).status).toBe("known");
     expect(end({ failed: [{ what: "x", stated: true }, { what: "y", stated: false }] }).status).toBe("broken");
     expect(end({ stale: true, onBoard: ["blinks"] }).status).toBe("broken");
@@ -85,13 +86,83 @@ describe("before a turn ends", () => {
     expect(judgeEnd(turn("Building.", false, true), one, fresh())).toBeUndefined();
     const m = fresh(); judgeEnd(turn(end().block), one, m);
     expect(judgeEnd(turn("It is on PA5."), one, m)).toBeUndefined();
-    expect(asksPerson("Why? Because.\nDone.")).toBe(false);
-    expect(asksPerson("Done.\n```\nx?\n```")).toBe(false);
+    expect(judgeEnd(turn("Why? Because.\nIt blinks."), one, fresh())).toBeDefined();
+    expect(judgeEnd(turn("It blinks.\n```\nx?\n```"), one, fresh())).toBeDefined();
   });
   it("tells the agent's edits from the person's", () => {
     const l = (o: unknown) => JSON.stringify(o), user = l({ type: "user", message: { content: "hi" } }), use = (name: string) => l({ type: "assistant", message: { content: [{ type: "tool_use", name }] } }), result = l({ type: "user", message: { content: [{ type: "tool_result" }] } });
     expect(changedFilesThisTurn([user, use("Edit"), result].join("\n"))).toBe(true);
     expect(changedFilesThisTurn([use("Edit"), result, user, use("Read"), result].join("\n"))).toBe(false);
+  });
+});
+
+describe("confirmed on your board", () => {
+  const partly = { onBoard: ["prints hello"], needBoard: ["beeps", "wakes on touch", "survives a restart"], passed: [] };
+  it("needs everything that needs the board, not one line", () => {
+    const e = end(partly);
+    expect(e.status).toBe("ready");
+    expect(e.block.split("\n")[0]).toBe("## lamp v1.0: ready to try on your board · 1 of 4 confirmed on your board");
+    expect(e.block).toContain("**Next:** check on the board: beeps");
+  });
+  it("is not given while something asked for is undecided", () => {
+    const e = end({ onBoard: ["a"], needBoard: [], undecided: ["b"] });
+    expect(e.status).toBe("ready");
+    expect(e.block).toContain("1 of 2 confirmed on your board");
+  });
+  it("is given when all of it was shown", () => {
+    const e = end({ onBoard: ["a", "b"], needBoard: [] });
+    expect(e.status).toBe("confirmed");
+    expect(e.block.split("\n")[0]).toBe("## lamp v1.0: confirmed on your board");
+  });
+  it("is not given where what was asked for was never listed", () => {
+    const e = end({ onBoard: [], boardExtra: ["prints hello"], unlisted: true, needBoard: [], passed: [] });
+    expect(e.status).toBe("ready");
+    expect(e.block).toMatch(/not recorded/);
+    expect(e.block.split("\n")[0]).not.toContain(": confirmed");
+  });
+});
+
+describe("nothing measured, or only built", () => {
+  it("is in the heading, and testing first is the next step where it can be done", () => {
+    const none = end({ passed: [], needBoard: ["the whole program"], canTest: true }), built = end({ ran: false, passed: [], canTest: true });
+    expect(none.block.split("\n")[0]).toBe("## lamp v1.0: ready to try on your board · nothing measured");
+    expect(built.block.split("\n")[0]).toBe("## lamp v1.0: ready to try on your board · only built, not tested");
+    for (const e of [none, built]) expect(e.block).toMatch(/\*\*Next:\*\* say "test it"/);
+    expect(end({ ran: false, passed: [], board: undefined }).block.split("\n")[0]).toBe("## lamp v1.0: ready to try · only built, not tested");
+  });
+  it("offers no test where none can be made, and says nothing of it where something was measured", () => {
+    expect(end({ ran: false, passed: [], place: "mac" }).block).not.toContain("test it");
+    expect(end({ canTest: true }).block).not.toMatch(/nothing measured|"test it"/);
+  });
+  it("does not count the project's own tests as a measurement of the program", () => {
+    expect(end({ ran: false, passed: ["the project's own tests"], ownTests: true }).block.split("\n")[0]).toContain("only built");
+  });
+});
+
+describe("a question at the end of a turn", () => {
+  const m = (): TurnMemory => ({ sentBack: false, passed: new Map() }), t = (said: string, again = false) => ({ said, again, busy: false });
+  const at = (f: Partial<EndFacts>, question?: string) => [{ key: "p", end: end(f), stale: Boolean(f.stale), ...(question ? { question } : {}) }];
+  const failed = { failed: [{ what: "blinks twice a second", stated: true }], passed: [] };
+  it("does not let a finished report with an offer pass", () => {
+    for (const f of [{}, failed, { stale: true }]) for (const said of ["All done, everything works! Want me to add a display?", "The lamp is finished.\n\nWould you like a second mode?", "Your lamp blinks now.\n\nShall I add a button too?"])
+      expect(judgeEnd(t(said), at(f), m()), said).toContain(end(f).block);
+    expect(judgeEnd(t("Deine Lampe blinkt jetzt zweimal pro Sekunde, und der Taster schaltet sie um.\n\nWelche Farbe magst du?"), at({}), m())).toBeDefined();
+  });
+  it("lets a recorded question pass, and not another one in its place", () => {
+    const q = "Which pin is the lamp on?";
+    expect(judgeEnd(t(`The blink works so far.\n\nWhich pin is the lamp on, D5 or D6?`), at({ question: q }, q), m())).toBeUndefined();
+    expect(judgeEnd(t("All done! Want me to add a display?"), at({ question: q }, q), m())).toBeDefined();
+  });
+  it("lets an unrecorded one pass where the work is open, or where the message is only that question", () => {
+    expect(judgeEnd(t("The light changes every 600 ms and you asked for 500.\nDoes your board have a 16 MHz crystal?"), at(failed), m())).toBeUndefined();
+    expect(judgeEnd(t("Which pin is the lamp on?\n- D5\n- D6"), at({}), m())).toBeUndefined();
+  });
+  it("says how a real question is kept, and never sends back twice", () => {
+    const one = m();
+    expect(judgeEnd(t("All done! Anything else?"), at({}), one)).toMatch(/question/);
+    expect(judgeEnd(t("All done! Anything else?", true), at({}), one)).toBeUndefined();
+    // A server that was started again in between remembers nothing: it must not begin anew.
+    expect(judgeEnd(t("All done! Anything else?", true), at({}), m())).toBeUndefined();
   });
 });
 
@@ -138,6 +209,16 @@ describe("a run's reply", () => {
   });
 });
 
+describe("a failed build's reply", () => {
+  const log = `BUILD OUTPUT:\n${Array.from({ length: 60 }, (_, i) => `  | line ${i}`).join("\n")}\nend`;
+  it("leaves out the middle of a long log only where its errors are quoted, and says where it is", () => {
+    const s = briefLog(`FIRST ERRORS:\n  | bad\n\n${log}`, "/ev");
+    expect(s).toContain("45 lines left out; all of it: the .log files in /ev");
+    expect(s).toContain("  | bad"); expect(s).toContain("line 59\nend");
+    expect(briefLog(log, "/ev")).toBe(log);
+  });
+});
+
 describe("in the connector", () => {
   const start = async (yes = true) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "ending-")), dir = path.join(root, "fw");
@@ -153,6 +234,8 @@ describe("in the connector", () => {
     return { dir, client, call };
   };
   const log = (dir: string, kind: "build" | "flash") => recordEvidence(dir, { kind, level: kind === "flash" ? "hardware" : "host", ok: true, summary: kind, command: kind, actor: "agent", detail: { board: "arduino:avr:uno" } } as Parameters<typeof recordEvidence>[1], "ok");
+  /** What verify keeps of the statements asked for, where there is no simulated run. */
+  const asks = async (dir: string, ...says: string[]) => writeLight(dir, { fingerprint: await fingerprint(dir), ran: false, checks: [], notChecked: says.map((x) => ({ says: x, why: "board" })) });
   const read = { project: "fw", port: "/dev/ttyACM0", seconds: 3, checks: [{ says: "counts every second", line: "count", measure: "count", expect: 3 }] };
 
   it("keeps the hook's tool out of the agent's list, and it is silent where nothing was done", async () => {
@@ -167,6 +250,12 @@ describe("in the connector", () => {
     expect(unknown).toContain("WHICH VERSION THE BOARD RUNS IS NOT KNOWN");
     expect(unknown).not.toContain("confirmed on your board");
     await log(dir, "build"); await log(dir, "flash");
+    const alone = await call("serial_capture", read);
+    expect(alone).toContain("WHAT WAS ASKED FOR IS NOT RECORDED");
+    expect(alone).toContain("## fw v1.0: ready to try on your board · 1 result from your board");
+    await asks(dir, "counts every second", "beeps", "wakes on touch", "keeps its count");
+    expect(await call("serial_capture", read)).toContain("## fw v1.0: ready to try on your board · 1 of 4 confirmed on your board");
+    await asks(dir, "Counts every second.");
     expect(await call("serial_capture", read)).toContain("## fw v1.0: confirmed on your board");
     await writeFile(path.join(dir, "fw.ino"), "void setup() {}\nvoid loop() { }\n");
     const older = await call("serial_capture", read);
@@ -182,12 +271,24 @@ describe("in the connector", () => {
   it("takes the person's word only when they confirm it", async () => {
     for (const yes of [true, false]) {
       const { dir, call } = await start(yes);
-      await log(dir, "build");
+      await log(dir, "build"); await asks(dir, "it blinks");
       const r = await call("requirement_witness", { project: "fw", says: "it blinks", verdict: "pass", note: "it blinks" });
       expect(r.includes("confirmed on your board")).toBe(yes);
       expect((await readAtBoard(dir)).length).toBe(yes ? 1 : 0);
       if (yes) expect((await readAtBoard(dir))[0]).toMatchObject({ by: "person", fingerprint: await fingerprint(dir) });
     }
+  });
+  it("keeps what was asked in a framework that is not simulated, also for the next version", async () => {
+    const { dir, call } = await start();
+    const { rm } = await import("node:fs/promises");
+    await rm(path.join(dir, "fw.ino"));
+    await writeFile(path.join(dir, "main.py"), "from machine import Pin\nprint('hi')\n");
+    const v = await call("verify", { project: "fw", checks: [{ says: "counts every second", line: "count", measure: "count", expect: 3 }], notChecked: [{ says: "beeps", why: "sound" }] });
+    expect(v).toContain("NOT SUPPORTED BY DEPLOYABLE");
+    expect(v).toContain("KEPT: the 2 statements");
+    await writeFile(path.join(dir, "main.py"), "from machine import Pin\nprint('ho')\n");
+    await call("requirement_witness", { project: "fw", says: "beeps", verdict: "pass" });
+    expect(await call("result_page", { project: "fw", open: false })).toMatch(/1 of 2 confirmed on your board[\s\S]*1 needs [^(]*\(counts every second\)/);
   });
   it("does not take a board result that was written by hand", async () => {
     const { dir, call } = await start();

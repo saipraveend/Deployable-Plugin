@@ -8,7 +8,7 @@ import { z } from "zod";
 import { boardFullName, BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, findZephyr, prepareZephyr, renodeOnPath, toolchainEnv, toolchainProblem, which, zephyrBoard, zephyrBoardNames, zephyrRoot, zephyrVersion } from "./build.js";
 import { Devices, type DeviceFacts } from "./device.js";
 import { findExamples, recordExamples, scoreExamples } from "./examples.js";
-import { STEP_NAME, stepName, addRequirement, canvasState, clearChecked, fingerprint, linkEvidence, readChecked, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeCanvasFile, removeRequirement, replaceRequirements, sameRequest, readCanvasText, writeCanvasText, writeChecked, writeReport, writeRequest, type Link } from "./canvas.js";
+import { STEP_NAME, stepName, addRequirement, canvasState, clearChecked, fingerprint, linkEvidence, readChecked, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeCanvasFile, removeRequirement, replaceRequirements, sameRequest, readCanvasText, writeCanvasText, writeChecked, writeReport, writeRequest, type Evidence, type Link } from "./canvas.js";
 import { asked, carries, checkRequirements, figureNotes, FIGURE_LANGUAGES, figureOfValue, parseStated, readSource, sourceRefs, withQuotes } from "./rules.js";
 import { RECORD_LIMIT_BYTES, checkSignals, lineText, missingSignals, pinsOfDts, pinsText, runPinNames, runSignals, signalLines, timelineText, type CheckResult, type BoardPins, type RunAsk, type SignalCheck, type SignalRun, type Stimulus } from "./signals.js";
 import { contactSheet } from "./screen.js";
@@ -42,7 +42,8 @@ import { createShare, readShare } from "./share.js";
 import { lstat, open as openAt, readFile, realpath, stat } from "node:fs/promises";
 import { artifactsIn, insideProject } from "./workspace.js";
 import { boardLine, filesAreTheirs, placeLine, placeOf, windowsPath } from "./place.js";
-import { STATUS_WORDS, changedFilesThisTurn, endBlock, endText, judgeEnd, keptOf, keptText, versionFor, type EndBlock, type EndFacts, type EndFile, type Kept, type TurnMemory } from "./ending.js";
+import { changedFilesThisTurn, goOn } from "./claude.js";
+import { STATUS_WORDS, endBlock, endText, judgeEnd, keptOf, keptText, versionFor, type EndBlock, type EndFacts, type EndFile, type Kept, type TurnMemory } from "./ending.js";
 import { LinkRefused, canvasPathForRead, privateDir, readRegular, realInside, within, writeInside, writePrivate } from "./safefs.js";
 import { boundedTest } from "./bounded.js";
 import { DATA_MARK, DATA_NOTE, cleanOutput, endOf, plainLine, unmarked } from "./clean.js";
@@ -331,6 +332,18 @@ export function briefRun(message: string, failed: boolean, log: string | undefin
   };
   const out = cut(cut(message, /^PRINTED \(.*\n/m, failed ? 40 : 12), /^EVENTS:\n/m, failed ? 40 : 0);
   return `${out.replace("TIMELINE (show this block to the person exactly as it is, in a code block):", "TIMELINE (a good first proof to show, as it is, in a code block):").trimEnd()}${left && log ? `\nFULL LOG: ${log}` : ""}`;
+}
+
+/**
+ * A failed build's account for a reply: its first errors are quoted and explained already, so of a long log only the
+ * start and the end are left, with where the whole of it stands.
+ */
+export function briefLog(message: string, evidence: string): string {
+  if (!message.includes("FIRST ERRORS")) return message;
+  return message.replace(/(?:^  \|.*\n){25,}/gm, (run) => {
+    const l = run.split("\n").slice(0, -1);
+    return `${l.slice(0, 3).join("\n")}\n  … ${l.length - 15} lines left out; all of it: the .log files in ${evidence}\n${l.slice(-12).join("\n")}\n`;
+  });
 }
 
 /** Folder names Deployable does not take: control characters, and the characters a command line reads as its own. */
@@ -1132,12 +1145,13 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       const r = await engine.serial(dir, { port, baud, seconds, send, ...(send_after_ms !== undefined ? { sendAfterMs: send_after_ms } : {}), ...(checks?.length ? { checks } : {}) }, { signal: extra.signal });
       if (opts.connector && dir && r.checks?.length && r.evidence && !named.length && (await modeFor(dir)).mode === "light") {
         // Which program the board runs is known only where it was loaded from here, from a build of those very sources.
-        const past = (await readEvidence(dir)).filter((e) => !e.foreign), at = past.findLastIndex((e) => e.kind === "flash" && e.ok);
-        const loaded = at >= 0 && past.slice(0, at).findLast((e) => e.kind === "build" && e.ok && !/^native_/.test(String(e.detail.board ?? "")))?.fingerprint === past[at]!.fingerprint ? past[at]!.fingerprint : undefined;
+        const loaded = loadedBefore(await readEvidence(dir));
         await noteAtBoard(dir, r.checks.map((c, i) => ({ c, i })).filter(({ c }) => !c.notJudged).map(({ c, i }) => ({ says: given?.[i]?.says ?? c.text.replace(/^(?:PASS|FAIL) /, "").split(":")[0]!, pass: c.pass, by: "board" as const, ...(loaded ? { fingerprint: loaded } : {}) })));
         await watch(dir, true);
         const which = !loaded ? "\nWHICH VERSION THE BOARD RUNS IS NOT KNOWN: it was not loaded from here, so this confirms no version. Load it with flash and read again, or ask the person what they see." : loaded !== (await fingerprint(dir)) ? "\nTHE BOARD RUNS AN OLDER VERSION than the code is now: load it again (flash) and read again." : "";
-        return text(`${r.report}${which}\n\n${await resultPage(resolve(project), false).catch(() => "")}`);
+        const open = await readLight(dir);
+        const unnamed = !open ? "\nWHAT WAS ASKED FOR IS NOT RECORDED, so this cannot confirm the whole program: call verify with every statement of the person's, in checks or notChecked." : "";
+        return text(`${r.report}${which}${unnamed}\n\n${await resultPage(resolve(project), false).catch(() => "")}`);
       }
       if (!r.checks?.length || !r.evidence || !dir) return fromAction(r);
       // One result per requirement: it passes when every check that names it passes.
@@ -1816,34 +1830,55 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       ...(t.choices?.length ? { choices: [...new Set([...(k.choices ?? []), ...t.choices.map((c) => plainLine(c, 200))])].slice(-30) } : {}) });
   };
   const measuredIn = (t: string): string => { const m = /measured (.+?), required (.+?)(?: within .*)?$/.exec(t); return m ? `: measured ${m[1]}, asked ${m[2]}` : ""; };
+  /** The sources of the program on the board, where the last load before `at` was made from here, of a build of those very sources. */
+  const loadedBefore = (all: Evidence[], at = all.length): string | undefined => {
+    const past = all.slice(0, Math.max(0, at)).filter((e) => !e.foreign), f = past.findLastIndex((e) => e.kind === "flash" && e.ok);
+    const made = f < 0 ? undefined : past.slice(0, f).findLast((e) => e.kind === "build" && e.ok && !/^native_/.test(String(e.detail.board ?? "")));
+    return made && made.fingerprint === past[f]!.fingerprint ? made.fingerprint : undefined;
+  };
   /** The facts of the block: from the signed record, the page just written, and what this computer is. */
   const endFacts = async (dir: string, r: Page): Promise<EndFacts> => {
     const [state, kept, light, atBoard, { mode }] = await Promise.all([canvasState(dir), versionOf(dir), readLight(dir), readAtBoard(dir), modeFor(dir)]);
     const now = state.fingerprint, here = state.evidence.filter((e) => !e.foreign), fresh = here.filter((e) => e.fingerprint === now);
-    const passed: string[] = [], failed: EndFacts["failed"] = [], undecided: string[] = [], needBoard: string[] = [], onBoard: string[] = [];
+    const passed: string[] = [], failed: EndFacts["failed"] = [], undecided: string[] = [], undecidedOwn: string[] = [], needBoard: string[] = [], onBoard: string[] = [], boardExtra: string[] = [];
+    let unlisted = false;
     let stale: boolean;
     const decided = here.some((e) => ["build", "simulate", "serial", "measure"].includes(e.kind));
     if (mode === "light" || !state.requirements.length) {
-      stale = light ? light.fingerprint !== now : decided && !fresh.length;
-      const mine = atBoard.filter((b) => b.fingerprint === now), settled = (s: string) => mine.some((b) => sameWords(b.says, s));
-      for (const b of mine) if (b.pass) onBoard.push(b.says); else failed.push({ what: `${b.says}, on the board`, stated: true });
-      if (light && !stale) {
+      const mine = atBoard.filter((b) => b.fingerprint === now), old = Boolean(light && light.fingerprint !== now);
+      // A board that ran this very version speaks for it, also where the last simulated run was of an older one.
+      stale = light ? old && !mine.length : decided && !fresh.length;
+      // What was asked for: the statements given to verify. They hold for a changed program too; its results do not.
+      const wanted = [...(light?.checks ?? []).flatMap((c) => (c.says ? [c.says] : [])), ...(light?.notChecked ?? []).map((n) => n.says)];
+      unlisted = !wanted.length;
+      const settled = (s: string) => mine.some((b) => sameWords(b.says, s));
+      for (const b of mine) if (b.pass) (wanted.some((w) => sameWords(w, b.says)) ? onBoard : boardExtra).push(b.says); else failed.push({ what: `${b.says}, on the board`, stated: true });
+      if (light && old && !stale) needBoard.push(...wanted.filter((w) => !settled(w)));
+      else if (light && !stale) {
         for (const c of light.checks) {
           const plain = c.text.replace(/^(?:PASS|FAIL|NOT JUDGED) /, ""), what = c.says ?? plain.split(":")[0]!;
-          if (c.result === "not-judged") undecided.push(what);
+          if (c.result === "not-judged") { if (!settled(what)) (c.says ? undecided : undecidedOwn).push(what); }
           else if (c.result === "fail") failed.push({ what: `${what}${measuredIn(plain)}`, stated: Boolean(c.says) });
           else if (!settled(what)) passed.push(what);
         }
         needBoard.push(...light.notChecked.map((n) => n.says).filter((s) => !settled(s)));
+        // Nothing was named as needing the board: then all that was asked for is still to be seen on it.
+        if (!light.notChecked.length && onBoard.length) needBoard.push(...light.checks.flatMap((c) => (c.says && c.result === "pass" && !settled(c.says) ? [c.says] : [])));
       }
     } else {
       stale = state.requirements.some((q) => q.status === "stale") || (decided && !fresh.length);
       for (const q of state.requirements) {
-        if (q.status === "verified") (q.level === "hardware" ? onBoard : passed).push(q.title);
+        const by = q.decided && here.find((e) => e.id === q.decided!.evidence);
+        // What a port printed counts for this version only where this version was loaded from here before it.
+        const known = q.decided?.by === "user" || by?.kind !== "serial" || loadedBefore(here, here.indexOf(by)) === now;
+        if (q.status === "not-supported" && q.decided?.by === "user" && by?.fingerprint === now) { if (q.decided.verdict === "pass") onBoard.push(q.title); else failed.push({ what: `${q.title}, on the board`, stated: true }); }
+        else if (q.status === "verified" && q.level === "hardware" && !known) needBoard.push(`${q.title} (seen on a board whose version is not known)`);
+        else if (q.status === "verified") (q.level === "hardware" ? onBoard : passed).push(q.title);
         else if (q.status === "failing") failed.push({ what: q.title, stated: true });
         else if (q.method === "manual" || q.status === "not-supported") needBoard.push(q.title);
         else if (q.status !== "stale") undecided.push(q.title);
       }
+      if (onBoard.length && !needBoard.length) needBoard.push(...passed);
     }
     const tests = fresh.findLast((e) => e.kind === "test");
     if (tests) { if (tests.ok) passed.push("the project's own tests"); else failed.push({ what: `the project's own tests: ${plainLine(tests.summary, 100)}`, stated: true }); }
@@ -1855,12 +1890,12 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     const stopped = making && !making.result && !built && making.fingerprint === now ? `The file for your ${board ?? "board"} is still being built`
       : step("run")?.state === "bad" && !failed.length ? "It does not build and run yet"
       : lastBuild && !lastBuild.ok && !r.blocked ? `The build${board ? ` for your ${board}` : ""} fails` : undefined;
-    if (ran && !onBoard.length && !needBoard.length) needBoard.push("the whole program, on the real board");
-    if (built && !ran && !onBoard.length && !needBoard.length) needBoard.push("everything it does");
+    if (ran && !onBoard.length && !boardExtra.length && !needBoard.length) needBoard.push("the whole program, on the real board");
+    if (built && !ran && !onBoard.length && !boardExtra.length && !needBoard.length) needBoard.push("everything it does");
     // ── The files, named as the person reaches them ──
     const theirs = filesAreTheirs(place), one = r.one ?? r.path, main = r.sources[0];
     const reach = (f: string) => (!theirs ? path.basename(f) : place === "wsl" ? windowsPath(f, process.env.WSL_DISTRO_NAME) ?? f : f);
-    const good = !stale && !stopped && !failed.some((x) => x.stated) && (ran || built || onBoard.length > 0);
+    const good = !stale && !stopped && !failed.some((x) => x.stated) && (ran || built || onBoard.length + boardExtra.length > 0);
     const page: EndFile = { name: reach(one), start: good, use: r.loads ? `${theirs ? "Open it" : "Download it and open it"} to load your board` : r.live ? "Open it to try the program and see the results" : "Open it to see the results" };
     const files: EndFile[] = [page, ...(main && (theirs || !good) ? [{ name: theirs ? path.join(dir, main) : `${path.basename(dir)}/${main}`, start: !good, use: `Your program${r.sources.length > 1 ? `, with ${r.sources.length - 1} more file${r.sources.length === 2 ? "" : "s"} beside it` : ""}` }] : [])];
     if (!theirs && good) {
@@ -1870,23 +1905,26 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     }
     const image = r.firmware ? await readFile(r.firmware).then((b) => createHash("sha256").update(b).digest("hex").slice(0, 16), () => "") : "";
     if (image && image !== kept.image) { kept.image = image; await writeKept(dir, kept); }
+    const simulated = (await insideProject(dir, "prj.conf")) ? Boolean(await insideProject(dir, "CMakeLists.txt")) : Boolean(await sketchOf(dir));
+    // Where this very code was tried in simulation and could not be built for it, testing it first is no offer.
+    const canTest = process.platform === "linux" && place !== "mac" && place !== "windows" && simulated && !fresh.some((e) => e.kind === "simulate" && !e.ok);
     const load = !r.way || !r.loads ? undefined : r.way === "usb" || r.way === "esp" ? "button" as const : r.way;
     return {
-      title: path.basename(dir), version: kept.version, place, stale, ran, built, passed, failed, undecided, needBoard, onBoard, files, page: page.name,
+      title: path.basename(dir), version: kept.version, place, stale, ran, built, passed, failed, undecided, needBoard, onBoard, files, ...(undecidedOwn.length ? { undecidedOwn } : {}), ...(boardExtra.length ? { boardExtra } : {}), ...(unlisted ? { unlisted } : {}), ...(tests?.ok ? { ownTests: true } : {}), ...(canTest ? { canTest } : {}), page: page.name,
       ...(kept.about ? { about: kept.about } : {}), ...(kept.question ? { question: kept.question } : {}), ...(stopped ? { stopped } : {}), ...(board ? { board } : {}),
       ...(load ? { load } : {}), ...(r.blocked && target.framework === "arduino" ? { otherWay: r.blocked } : {}), ...(board && !built && !(r.blocked && target.framework === "arduino") && !onBoard.length ? { noFile: true } : {}),
       ...(kept.before ? { since: { version: kept.before.version, ...(kept.change ? { change: kept.change } : {}), reload: !image || image !== kept.before.image } } : {}),
     };
   };
   /** The block for the project as it is now. Where it stood is kept for the next chat. */
-  const endOf_ = async (dir: string, r?: Page): Promise<{ end: EndBlock; stale: boolean }> => {
+  const endOf_ = async (dir: string, r?: Page): Promise<{ end: EndBlock; stale: boolean; question?: string }> => {
     const f = await endFacts(dir, r ?? (await writePage(dir))), end = endBlock(f), kept = await versionOf(dir);
     const { given: was, ...rest } = kept, handed = !["broken", "question"].includes(end.status);
     // Where no hook tells that the person got it, a version that works counts as given once its block was made.
     const given = was || (handed && !hooksRun);
     if (given && !was) supposedGiven.add(dir);
     await writeKept(dir, { ...rest, ...(given ? { given: true } : {}), status: STATUS_WORDS[end.status], open: [...f.failed.map((x) => `failed: ${x.what}`), ...f.undecided.map((x) => `not decided: ${x}`), ...f.needBoard.map((x) => `to check on the board: ${x}`)] });
-    return { end, stale: f.stale };
+    return { end, stale: f.stale, ...(f.question ? { question: f.question } : {}) };
   };
   /** What the client's hooks call: after one of these tools ran, and before a turn ends. Not offered to the agent. */
   const turnHook = async (a: Record<string, unknown>): Promise<string> => {
@@ -1896,7 +1934,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       supposedGiven.clear();
     }
     if (a.event !== "end" || !watched.size) return "";
-    const said = String(a.said ?? ""), ends: { key: string; end: EndBlock; stale: boolean }[] = [];
+    const said = String(a.said ?? ""), ends: { key: string; end: EndBlock; stale: boolean; question?: string }[] = [];
     let edited: boolean | undefined;
     for (const [dir, w] of watched) {
       if (!existsSync(dir)) { watched.delete(dir); continue; }
@@ -1919,7 +1957,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       // Passed on, or already sent back once: it is not asked for again until something changes.
       if (got || (!back && turn.sentBack)) { w.touched = false; w.print = await fingerprint(e.key); }
     }
-    return back ? JSON.stringify({ hookSpecificOutput: { hookEventName: "Stop", additionalContext: back } }) : "";
+    return back ? goOn(back) : "";
   };
 
   const writePage = async (dir: string) => {
@@ -1937,6 +1975,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const head = `${r.summary}\nWORKBENCH PAGE: ${r.path}`;
         // The live board's program and processor are a file of their own, so that the page stays short to read.
         const liveFiles = r.live ? ` Publish its program to try with it, in the same call: this file as index.html and ${r.live.script} as live.js (the project's program compiled, and the processor that runs it, both written by Deployable just now).` : "";
+        if (opts.connector && !r.sources.length && !r.steps.some((x) => x.state === "done") && !(await readRequirements(dir)).length) return `${head}\nThere is no code in ${dir} yet, so there is nothing to show or report. Write it, then call verify.`;
         if (!opts.connector) return `${head}\nIt is a complete page: publish it as it is where you can publish pages, or give the person its path.`;
         // Light mode shows the page once there is something to try, not after every step.
         if (quiet) return `${head}\nThe page is written. There is no need to show it now. If you stop here, call result_page: it gives the END BLOCK that says how things stand.`;
@@ -2024,7 +2063,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           }
           const found = await readExisting(dir);
           const stood = await readKept(dir);
-          const about = `${stood ? `${keptText(stood)}\n\n` : ""}${existingText(found)}`;
+          const about = `${stood?.status ? `${keptText(stood)}\n\n` : ""}${existingText(found)}`;
           await watch(dir, false);
           if (!found.sources.length) return text(`${opened}${about}\n\nThere is no source code here to start from: write it, then call verify.`);
           const strict = (await modeFor(dir)).mode === "strict";
@@ -2269,8 +2308,13 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
           const other = found?.framework ?? (target.framework && target.framework !== "zephyr" ? frameworkNamed(target.framework) : undefined);
           // Logic for an FPGA is not a program to build, flash and read a serial port from: its own way on is said.
           if (other?.id === "hdl") return text(`${carryOnLines({ ...other, ...(found?.framework ? {} : { words: "" }) })}\nNothing was run or recorded.${recorded}`);
-          if (other && !sketch) return text(`NOT SUPPORTED BY DEPLOYABLE: a simulated run of ${codeOf(other)} (${found?.framework ? `this folder holds ${other.words}` : "the plan found it in the person's words"}).\nDeployable simulates Zephyr applications and Arduino sketches only. Nothing was run or recorded.\nCARRY ON: ${buildClause(other, "build")}; program the board with flash when it is plugged into this computer and the person allows it; read what the board prints with serial_capture and attach it with requirement_link; judge a logic-analyser capture with recording; record what the person sees at the board with requirement_witness. Record no simulated result, and tell the person nothing is decided until the code has run on their board.${recorded}`);
-          if (!sketch) return text(target.framework === "arduino" ? `There is no sketch to run yet in ${dir}. Write ${path.basename(dir)}.ino there, with setup() and loop(), then call verify.` : `There is no code to run yet in ${dir}. Write CMakeLists.txt, prj.conf and src/main.c there, then call verify.`, true);
+          if (other && !sketch) {
+            // What was asked is kept, so that a result from the board can be held against all of it.
+            const asked: LightRecord["notChecked"] = [...(checks ?? []).flatMap((c) => (plainSays(c.says) ? [{ says: plainSays(c.says)!, why: "only the board can show it" }] : [])), ...plainNotChecked(notChecked)];
+            if (light && opts.connector) { await noteTold(dir, { about, change, question, choices }); if (asked.length) await writeLight(dir, { fingerprint: await fingerprint(dir), ran: false, checks: [], notChecked: asked }); }
+            return text(`NOT SUPPORTED BY DEPLOYABLE: a simulated run of ${codeOf(other)} (${found?.framework ? `this folder holds ${other.words}` : "the plan found it in the person's words"}).\nDeployable simulates Zephyr applications and Arduino sketches only. Nothing was run or recorded.\nCARRY ON: ${buildClause(other, "build")}; program the board with flash when it is plugged into this computer and the person allows it; read what the board prints with serial_capture and attach it with requirement_link; judge a logic-analyser capture with recording; record what the person sees at the board with requirement_witness. Record no simulated result, and tell the person nothing is decided until the code has run on their board.${asked.length && light ? `\nKEPT: the ${asked.length} statements the person made, to be shown on the board. Use the same words in says with serial_capture or requirement_witness.` : ""}${recorded}`);
+          }
+          if (!sketch) return text(target.framework === "arduino" ? `There is no sketch to run yet in ${dir}. Write ${path.basename(dir)}.ino there, with setup() and loop(), then call verify.` : `There is no code to run yet in ${dir}. Write CMakeLists.txt, prj.conf and src/main.c there (Zephyr), or ${path.basename(dir)}.ino (an Arduino sketch), then call verify.`, true);
         }
         // It is run and built as the Zephyr project it is, so the page has to show it as one too.
         if (!sketch) await noteFramework(dir, undefined);
@@ -2480,7 +2524,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         // Deployable's own account, whose reason comes first: that is cut at its end, never at its start.
         const shortLog = simLog.length <= 4000 ? simLog : sim.stage === "build" || sim.stage === undefined ? `…\n${endOf(simLog, 4000)}` : `${simLog.slice(0, simLog.lastIndexOf("\n", 4000))}\n… (the rest is in the evidence record)`;
         const body = unrun ? `${lightReport(record)}\n\nWHY IT DID NOT BUILD FOR THE SIMULATED BOARD:${firstErrors(sim.message) || `\n${shortLog}`}\n\n[Recorded as evidence ${sim.evidence}: a simulated run that decided nothing]` : sim.ok ? `${light ? `${lightReport(record)}\n\n${briefRun(sim.message.replace(/\n\nCHECKS:\n(?:(?:PASS|FAIL|NOT JUDGED) .*(?:\n|$))+/, "\n"), failedHere, sim.evidence ? path.join(dir, ".deployable", "evidence", `${sim.evidence}.log`) : undefined)}` : sim.message}${findings}${light ? "" : `${undecided}${handCheck}`}` : `${shortLog}${sim.evidence ? `\n\n[Recorded as evidence ${sim.evidence}: a simulated run that decided nothing]` : ""}`;
-        return text(`${headline}\n${opts.connector ? `${modeLine(mode, modeWhy, decide)}\n` : ""}\n${body}${forBoard}${noBoardBuild}${late}${learned}${hand}${traced}${lively}${page ? `${traced ? "\n\nThe trace's account is added to the page when result_page is called." : ""}\n\n${page}` : ""}`, !sim.ok && !sim.notSupported && !unrun, sim.pictures);
+        const brief = (t: string) => (light ? briefLog(t, path.join(dir, ".deployable", "evidence")) : t);
+        return text(`${headline}\n${opts.connector ? `${modeLine(mode, modeWhy, decide)}\n` : ""}\n${brief(body)}${brief(forBoard)}${noBoardBuild}${late}${learned}${hand}${traced}${lively}${page ? `${traced ? "\n\nThe trace's account is added to the page when result_page is called." : ""}\n\n${page}` : ""}`, !sim.ok && !sim.notSupported && !unrun, sim.pictures);
       })),
   );
 

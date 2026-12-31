@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -1021,6 +1021,9 @@ export function boardFilesChanged(dir: string, board: string, buildDir = path.jo
   const kept = (name: string) => (new RegExp(`^${name}:[A-Z]+=(.*)$`, "m").exec(cache)?.[1] ?? "").split(/[;\s]+/).filter(Boolean).map((f) => path.resolve(dir, f));
   const listed = new Set([...kept("DTC_OVERLAY_FILE"), ...kept("CONF_FILE")]);
   if ([...listed].some((f) => !existsSync(f))) return true;
+  // Zephyr remembers the shield too, also when CMakeLists.txt no longer sets it, or sets it for the real board only.
+  const at = (f: string) => { try { return statSync(f).mtimeMs; } catch { return 0; } };
+  if (/^(?:CACHED_)?SHIELD:[A-Z]+=\S/m.test(cache) && at(path.join(dir, "CMakeLists.txt")) > at(path.join(buildDir, "CMakeCache.txt"))) return true;
   // Set up with another release of Zephyr (Deployable was updated since) or another compiler: neither carries over.
   const made = field(parseYaml(readText(path.join(buildDir, "build_info.yml"))), "cmake");
   const release = text(field(field(made, "zephyr"), "version"));

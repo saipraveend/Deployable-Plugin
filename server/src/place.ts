@@ -4,6 +4,7 @@
  * client say of themselves. What they do not say (a phone, a board nobody listed) is left open, never guessed.
  */
 import os from "node:os";
+import { inClaudeCloud } from "./claude.js";
 
 /**
  * `cloud`: a machine of the client's, with no USB and no screen of the person's. `remote`: a computer reached over SSH
@@ -12,7 +13,7 @@ import os from "node:os";
 export type Place = "cloud" | "remote" | "wsl" | "mac" | "windows" | "linux";
 
 export function placeOf(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, release: string = os.release()): Place {
-  if (env.CLAUDE_CODE_REMOTE === "true") return "cloud";
+  if (inClaudeCloud(env)) return "cloud";
   if (env.SSH_CONNECTION || env.SSH_CLIENT || env.CODESPACES === "true" || env.GITPOD_WORKSPACE_ID) return "remote";
   if (platform === "darwin") return "mac";
   if (platform === "win32") return "windows";

@@ -8,7 +8,8 @@ owner's message, word for word. Do not edit it; agreed changes go under "Changes
 | Phase | State | Where |
 |---|---|---|
 | 0: look and plan | Approved | [PHASE-0.md](PHASE-0.md) |
-| 1: the chat, and where Claude is running | Written, waiting for approval | [PHASE-1.md](PHASE-1.md) |
+| 1: the chat, and where Claude is running | Corrected after review, waiting for approval and a board test | [PHASE-1.md](PHASE-1.md) |
+| 1B: ready for the plugin directory | Not started. Needs approval of Phase 1 | |
 | 2: the page and every board | Not started | |
 | 3: schematics, custom boards, existing code | Not started | |
 | 4: phones and tablets | Not started | |
@@ -18,6 +19,56 @@ owner's message, word for word. Do not edit it; agreed changes go under "Changes
 
 - The [suggested changes of Phase 0](PHASE-0.md#suggested-changes-to-the-plan) are approved, except the first: the comparison before
   Phase 1 was skipped. Version 0.10.1 stays in git (commit 14c2672), so it can still be compared later.
+
+**All phases**
+
+- One lean skill, few hooks, nothing added to every prompt, no telemetry. Never collect user data without clear consent.
+- Keep the core separate from anything specific to Claude.
+- Never make an existing free feature paid.
+
+**Phase 1**
+
+- "Confirmed on your board" only when everything asked for that needs the board was shown there, for that exact version, and nothing
+  asked for is undecided. Otherwise "ready to try on your board", with how much is confirmed.
+- The hook lets a question through only when the work waits for it, by recorded state where possible. It sends Claude back at most once.
+- "Nothing measured" and "only built, not tested" are in the heading, and the next step offers to test first where that is possible.
+- The sixth status, "ready to try", is accepted for when no board is named.
+- One simple starting command for new users. Normal requests work without it.
+- The plugin author is "Saipraveen (Deployable)". Keep NOTICE and CITATION.cff correct with it.
+- Tool replies are checked against the design principles of
+  [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp/blob/main/docs/design-principles.md).
+- Shorten the skill description only if tests show that it still starts when it should.
+- The first real load is on an Arduino GIGA R1 with the GIGA Display Shield. The paid comparison is not run now: ask again after it.
+
+**Phase 1B: ready for the plugin directory** (after Phase 1 is approved; no feature changes)
+
+- Read the current rules at claude.com/docs/plugins/submit, its pre-submission checklist, and the Software Directory Policy and Terms.
+- Ship readable code instead of the 2.1 MB minified connector, in files under the size limit where practical, with the same behaviour.
+- List everything downloaded, run or contacted, with versions and reasons, and declare the hosts. Pin versions and verify downloads
+  where possible. Ask the user before large downloads or system changes.
+- Check whether the other plugins in the marketplace file affect the submission.
+- Add `displayName` and a privacy link to `plugin.json` if the format supports them.
+- README: one real result first, three tested example prompts, what works on each computer, limits, troubleshooting, support contact
+  and privacy. Say that desktop app WSL sessions do not load plugins. Add a CHANGELOG.
+- Label every result as simulated or run on a board. List a board as working only if it was tried.
+- Run `claude plugin validate` and all tests. Test a clean install in the browser, the terminal and the desktop app, and say which
+  could not be done.
+- Draft the listing text and the data handling answers. The owner submits it. Do not claim to be official or endorsed.
+- Stop for approval at the end.
+
+**Phase 2**
+
+- Propose the smallest set of boards that covers each loading method, with a test sheet for each.
+- Add a small "Made with Deployable" link to generated pages that the user can turn off. Never in their firmware or source code.
+
+**Phase 3**
+
+- Stop and ask the owner about scope before any design or code is committed.
+
+**Phase 5**
+
+- Extend `plugin/evals` to test that Deployable starts for firmware requests, stays quiet for others, gives a correct END block, and
+  never claims a board result without a board.
 
 ## The request
 

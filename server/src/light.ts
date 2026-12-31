@@ -106,5 +106,5 @@ export async function noteAtBoard(dir: string, results: BoardResult[]): Promise<
   const body = JSON.stringify({ results: [...kept, ...next].slice(-200) });
   await writeCanvasText(dir, [BOARD_FILE], `${JSON.stringify({ record: body, mac: await sign(body) })}\n`);
 }
-const plain = (s: string): string => s.toLowerCase().replace(/[^\p{L}\p{N}.]+/gu, " ").trim();
+const plain = (s: string): string => s.toLowerCase().replace(/[^\p{L}\p{N}.]+/gu, " ").replace(/\.+(?= |$)/g, "").trim();
 export const sameWords = (a: string, b: string): boolean => plain(a) === plain(b) && plain(a) !== "";

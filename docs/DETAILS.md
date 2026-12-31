@@ -147,8 +147,9 @@ both: arithmetic on a run's own figures, never a judgement, and never a simulate
 ### How a report ends
 
 A report on firmware ends with a block that Deployable writes from its record and the files that exist: the version, one of six
-statuses, the files, the checks and the next step. "Confirmed on your board" is given only for the exact version that was on the
-board: by lines it printed after Deployable loaded it, or by your own confirmed word. The version goes up when the code changes
+statuses, the files, the checks and the next step. "Confirmed on your board" is given only when everything you asked
+for that needs the board was shown there, for that exact version: by lines it printed after Deployable loaded it, or by your own
+confirmed word. Until then the heading says how much is, such as "1 of 4 confirmed on your board". The version goes up when the code changes
 after you were given one, and is kept in `.deployable/project.json` for the next chat.
 
 Two hooks belong to the plugin. When a turn that worked on firmware ends without the block, or with a changed one, the first

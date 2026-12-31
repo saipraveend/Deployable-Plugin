@@ -298,7 +298,9 @@ async function captureWithStty(opts: CaptureOptions): Promise<string> {
 export async function captureSerial(opts: CaptureOptions, device: (port: string) => Promise<string | undefined> = serialDevice): Promise<string> {
   const port = await device(opts.port);
   if (!port) {
-    throw new Error(process.platform === "win32" ? `Invalid port "${opts.port}". Expected a name like COM5.` : `Invalid port "${opts.port}": it is not a serial port of a board. Expected a device like /dev/ttyACM0${process.platform === "darwin" ? " or /dev/cu.usbmodem1101" : ""}. A terminal or a console is never read.`);
+    const there = (await listSerialPorts().catch(() => [])).map((p) => p.path).slice(0, 8);
+    const seen = ` ${there.length ? `Seen here: ${there.join(", ")}.` : "No serial port is seen on this computer: is the board plugged into another one?"}`;
+    throw new Error(process.platform === "win32" ? `Invalid port "${opts.port}". Expected a name like COM5.${seen}` : `Invalid port "${opts.port}": it is not a serial port of a board. Expected a device like /dev/ttyACM0${process.platform === "darwin" ? " or /dev/cu.usbmodem1101" : ""}. A terminal or a console is never read.${seen}`);
   }
   const checked = { ...opts, port };
   const lib = await loadSerialport();
