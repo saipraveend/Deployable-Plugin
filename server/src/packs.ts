@@ -1716,10 +1716,6 @@ export const BOARD_PACKS: BoardPack[] = [
   }),
 ];
 
-export function findPack(targetId: string | undefined): BoardPack | undefined {
-  return targetId ? BOARD_PACKS.find((p) => p.targets.includes(targetId)) : undefined;
-}
-
 /** Where a pack runs without the board: the simulate arguments, or that it runs on the board only. */
 function runsOn(p: BoardPack): string {
   const { qemu, renode } = p.emulators;

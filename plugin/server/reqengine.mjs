@@ -638,10 +638,6 @@ export function figureNotes(input) {
     }
     return notes;
 }
-/** The findings as lines for the model that wrote the requirements. */
-export function findingsForModel(findings) {
-    return findings.map((f) => `- ${f.problem}${f.fix ? ` ${f.fix}` : ""}`).join("\n");
-}
 /** A source field with each statement followed by the words it quotes (S1 "…"), for provenance.ts and for a person. */
 export function withQuotes(from, stated, request) {
     const req = tokensOf(request);

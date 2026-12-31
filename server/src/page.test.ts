@@ -4,7 +4,6 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { addRequirement, canvasState, linkEvidence, recordEvidence, writeReport, writeRequest } from "./canvas.js";
 import { axisTicks, benchData, hideSecrets, isEmulatedBoard, readSignals, slimRun, tidyPaths, sayCheck, writeResultPage, writeSignals } from "./page.js";
-import { renderSharePage } from "./share.js";
 import { writeTarget } from "./target.js";
 
 // Whether Zephyr, and with it the boards' everyday names, is on this computer changes nothing here.
@@ -386,9 +385,6 @@ describe("what a published page must not carry", () => {
     expect(html).toContain("opened ~/data.bin");
     expect(html).toContain("saw ./out.txt");
     expect(html).toContain("Read ~/packs/chip.svd.");
-    const shared = renderSharePage("p", await canvasState(dir), new Date(0), dir);
-    expect(shared).not.toContain(home + "/");
-    expect(shared).toContain("~/.deployable/renode and ./build/zephyr/zephyr.exe");
   });
 
   it("shows no text that hides, reorders or escapes: marked where it was, and the run's data cannot end its block", async () => {
@@ -411,9 +407,6 @@ describe("what a published page must not carry", () => {
     expect(JSON.parse(block).l[0][1]).toBe("a </script><script>alert(1)</script> <!-- [3 hidden characters removed] red");
     expect(html.match(/<script/g)!.length).toBe(2);
     expect(html).toContain("unicode-bidi:isolate");
-    const shared = renderSharePage(`t${rlo}`, await canvasState(dir), new Date(0));
-    expect(shared.includes(rlo) || shared.includes("\x1b")).toBe(false);
-    expect(shared).toContain("unicode-bidi:isolate");
   });
 });
 
@@ -434,9 +427,6 @@ describe("records that were not made on this computer", () => {
     expect(html).not.toContain("<b>Board build</b>");
     expect(html).not.toContain('id="run"');
     expect(html).toContain('<li class="ok"><span class="id">E1</span>');
-    const shared = renderSharePage("p", state, new Date(0));
-    expect(shared).toContain("from another computer, not counted");
-    expect(shared).toContain("1 record in this folder was not made on this computer and is not counted.");
     // Without such records the line is not there.
     const clean = await project();
     await recordEvidence(clean, sim, "out");

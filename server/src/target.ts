@@ -20,7 +20,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { lstat, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
 import path from "node:path";
-import { catalogue, shippedDeclares } from "./boards.js";
+import { shippedDeclares } from "./boards.js";
 import { buildFailureKind, findZephyr, parseYaml, zephyrBoard, type Yaml } from "./build.js";
 import { readCanvasText, removeCanvasFile, writeCanvasText } from "./canvas.js";
 import { NOT_KEPT, redactLessonText, secretName, stateRoot } from "./experience.js";

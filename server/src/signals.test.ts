@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { summarize } from "./build.js";
-import { timelineText, checkSignals, measurePin, measurePwm, parseRun, pinsOfDts, pinsText, probeSource, runText, shownData, timelineSvg } from "./signals.js";
+import { timelineText, checkSignals, measurePin, measurePwm, parseRun, pinsOfDts, pinsText, probeSource, runText, shownData } from "./signals.js";
 
 // Taken from a real build for Zephyr's native_sim board with Deployable's extra pins (7 December 2026).
 const DTS = `
@@ -134,12 +134,8 @@ describe("reading a simulated run", () => {
     expect(r[1]!.text).toContain("FAIL");
     expect(r[11]!.text).toContain("nothing to measure");
   });
-  it("is put into words and into a picture without losing a pin", () => {
+  it("is put into words without losing a pin", () => {
     expect(runText(run)).toContain("SIGNAL led0: 8 changes; a change every ms: 250; period ms: 500");
-    const svg = timelineSvg(run);
-    expect(svg).toContain(">led0<");
-    expect(svg).toContain(">sw0<");
-    expect(svg).toContain("count=1 btn=0");
   });
 });
 

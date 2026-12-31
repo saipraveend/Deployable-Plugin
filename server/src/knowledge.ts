@@ -316,11 +316,6 @@ function kindMap(peripherals: string[]): Map<string, string> {
   return new Map(bare.map(([p, k]) => [p, /^[A-Z]{3,}[A-Z]$/.test(k) && (stems.get(k.slice(0, -1)) ?? 0) >= 2 ? k.slice(0, -1) : k || p]));
 }
 
-/** The kinds of peripheral a chip has, from its instances. */
-export function kindsOf(peripherals: string[]): string[] {
-  return [...new Set(kindMap(peripherals).values())];
-}
-
 /** "flash" said of the chip's flash memory, not of flashing a board: its wait states, erasing, pages, or data kept in it. */
 const FLASH_MEMORY = new RegExp([
   String.raw`\b(?:wait[- ]?states?|latency|eras(?:e|ed|es|ing)|option[- ]bytes?|ecc|eeprom|read[- ]?out[- ]protection|write[- ]protection|unlock)\b`,

@@ -54,25 +54,3 @@ export function readSource(from, request, answers) {
 }
 /** Whether a source is something the person asked for: words of the request, or an answer. */
 export const asked = (s) => s.quotes.length > 0 || s.answers.length > 0;
-/**
- * The requirements that come from the request or an answer, in their order, and the ones set aside. Where no line
- * names a source at all (a reply in the older form, a plan a person wrote), or none would be left, nothing is set
- * aside: the list stands as written.
- */
-export function keepAsked(requirements, request, answers) {
-    if (!requirements.some((r) => r.from?.trim()))
-        return { kept: requirements, leftOut: [] };
-    const kept = [];
-    const leftOut = [];
-    for (const r of requirements)
-        (r.from?.trim() && asked(readSource(r.from, request, answers)) ? kept : leftOut).push(r);
-    return kept.length ? { kept, leftOut } : { kept: requirements, leftOut: [] };
-}
-/** A source as a person reads it: “twice a second” in your request; your answer to Q2. */
-export function sourceForPerson(from, request, answers) {
-    if (!from?.trim())
-        return "";
-    const s = readSource(from, request, answers);
-    const parts = [...(s.quotes.length ? [`your request: ${s.quotes.map((q) => `“${q}”`).join(", ")}`] : []), ...[...new Set(s.answers)].map((n) => `your answer to Q${n}`)];
-    return parts.join("; ");
-}

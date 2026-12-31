@@ -12,7 +12,6 @@
     "boards": "node scripts/boards.mjs",
     "evals": "rm -rf dist/evals && mkdir -p dist && cp -r plugin dist/evals && cp -r tests/evals dist/evals/evals && claude plugin eval dist/evals",
     "bundle": "node scripts/bundle.mjs && node scripts/notices.mjs node_modules/.bundle-meta.json",
-    "bench": "node scripts/bundle.mjs bench",
     "check": "npm run typecheck && npm test && npm run bundle && npm run skill && claude plugin validate .",
     "skill": "node -e \"const f=require('fs');f.rmSync('.claude/skills/firmware',{recursive:true,force:true});f.cpSync('plugin/skills/firmware','.claude/skills/firmware',{recursive:true})\"",
     "load-esp": "node server/browser/build.mjs",

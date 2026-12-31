@@ -287,22 +287,6 @@ async function readAt(file, offset, limit) {
         await handle?.close().catch(() => undefined);
     }
 }
-/** The first `limit` bytes of a file; fewer when it is shorter or cannot be read. */
-async function readStart(file, limit) {
-    let handle;
-    try {
-        handle = await open(file, "r");
-        const buffer = Buffer.alloc(limit);
-        const { bytesRead } = await handle.read(buffer, 0, limit, 0);
-        return buffer.subarray(0, bytesRead);
-    }
-    catch {
-        return Buffer.alloc(0);
-    }
-    finally {
-        await handle?.close().catch(() => undefined);
-    }
-}
 const hex = (n) => `0x${(n >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
 /** The bits of a register a field of this place and width takes. */
 const fieldBits = (f) => (f.offset === undefined || !(f.width > 0) ? 0 : ((f.width >= 32 ? 0xFFFF_FFFF : ((1 << f.width) - 1)) << f.offset) >>> 0);

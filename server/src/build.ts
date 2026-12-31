@@ -269,11 +269,6 @@ function installOnce(script: string, args: string[], timeoutMs: number, onOutput
   });
 }
 
-/** What is being installed right now, for a status line. */
-export function installsRunning(): string[] {
-  return [...jobs.keys()].map((k) => k.split(" ").slice(1).join(" ") || path.basename(k.split(" ")[0]!));
-}
-
 /** The hosts Deployable's installers download from: Zephyr and its SDK, Python packages, Renode. */
 const INSTALL_HOSTS = /^(?:(?:[a-z0-9-]+\.)*github\.com|(?:[a-z0-9-]+\.)*githubusercontent\.com|(?:[a-z0-9-]+\.)*pypi\.org|files\.pythonhosted\.org|(?:[a-z0-9-]+\.)*renode\.io|(?:[a-z0-9-]+\.)*antmicro\.com|(?:[a-z0-9-]+\.)*zephyrproject\.org)$/;
 

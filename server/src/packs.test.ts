@@ -274,7 +274,7 @@ describe("vector tables against the vendor's start-up files (PK-5)", () => {
     const startup = startupVectors(readFileSync(path.resolve("tests/fixtures/packs", file), "utf8"))!;
     expect(Object.keys(startup).length).toBeGreaterThan(20);
     expect(packVectors(p.files["bsp/startup.c"]!)!.handlers).toEqual(startup);
-    const rows = checkInterrupts(p, { startup, sources: {}, missing: {} });
+    const rows = checkInterrupts(p, { startup, missing: {} });
     expect(rows.filter((r) => r.result !== "match"), JSON.stringify(rows)).toEqual([]);
     expect(rows.some((r) => /CONSOLE_IRQN/.test(r.item))).toBe(true);
   });

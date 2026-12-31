@@ -44,34 +44,6 @@ function change(root, fn) {
     return next;
 }
 /**
- * The key a chip's experience is kept under: its family. STM32G431RB -> STM32G4 and nRF52840 -> NRF52 by how those
- * part numbers are built (kept as they are, so what is already recorded under those keys is still found). For any
- * other part, the vendor's own series name where the caller has it (`family` in the device facts, from the chip's
- * CMSIS pack or SVD). Without one, the start of the part number up to where its numbering branches: its letters,
- * its first number, and the letters or hyphenated group after that (LM3S6965 -> LM3S, ESP32-S3 -> ESP32-S3,
- * RP2040 -> RP2040). That keeps different chips apart (ESP32-S3 from ESP32-C3, RP2040 from RP2350) at the price of
- * sometimes keeping relatives apart too; the series name is the way to pool them.
- */
-export function familyOf(part, family) {
-    const p = part.trim().toUpperCase();
-    const built = /^STM32[A-Z]+\d/.exec(p)?.[0] ?? /^NRF\d\d/.exec(p)?.[0];
-    if (built)
-        return built;
-    const named = family?.trim().toUpperCase().replace(/\s+/g, " ").slice(0, 40);
-    return named || (/^[A-Z]+\d+(?:-[A-Z]+\d+|[A-Z]+)?/.exec(p)?.[0] ?? p.slice(0, 6));
-}
-/** The kinds of peripheral named in some text: FDCAN1, TIM2_CH1 -> FDCAN, TIM. */
-export function kindsIn(text) {
-    const kinds = new Set();
-    for (const m of text.matchAll(/\b(LPTIM|TIM|ADC|DAC|SPI|I2C|I2S|LPUART|USART|UART|FDCAN|CAN|DMA|COMP|OPAMP|USB|RTC|IWDG|WWDG|SAI|QUADSPI|EXTI|PWR)\d*(?:_\w+)?\b/gi)) {
-        // "can" in ordinary English ("see if you can run") is not the CAN bus: only CAN in capitals, with a number, or FDCAN.
-        if (/^can$/i.test(m[1]) && !/^CAN/.test(m[0]) && !/\d|_/.test(m[0]))
-            continue;
-        kinds.add(m[1].toUpperCase().replace(/^U?S?ART$|^LPUART$/, "UART"));
-    }
-    return [...kinds].sort();
-}
-/**
  * A record's own entry under `key`, made when missing. Names come from callers (a family, a peripheral, a model id): one
  * such as __proto__ or constructor gets an entry of its own, instead of reaching an object every other object inherits.
  */

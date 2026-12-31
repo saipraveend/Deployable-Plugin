@@ -26,7 +26,7 @@ async function arduino() {
   const root = await mkdtemp(path.join(os.tmpdir(), "serial-checks-"));
   const dir = path.join(root, "fw");
   await mkdir(dir, { recursive: true });
-  const server = buildMcp({ host: "127.0.0.1", port: 0, token: "test-token-123456", origins: [], workspaceDir: path.join(root, ".home", "workspaces"), instruments: [], allowFlash: false, allowScpiWrite: false, mounts: { default: dir }, defaultProject: "default", connector: true, lean: true, noSync: true });
+  const server = buildMcp({ workspaceDir: path.join(root, ".home", "workspaces"), instruments: [], allowFlash: false, allowScpiWrite: false, mounts: { default: dir }, defaultProject: "default", lean: true });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(a);
   const client = new Client({ name: "test", version: "1" });

@@ -1565,9 +1565,6 @@ export const BOARD_PACKS = [
         emulators: { renode: { platform: "platforms/boards/stm32f4_discovery-kit.repl", uart: "sysbus.usart2", systickHz: 168_000_000, tested: true } },
     }),
 ];
-export function findPack(targetId) {
-    return targetId ? BOARD_PACKS.find((p) => p.targets.includes(targetId)) : undefined;
-}
 /** Where a pack runs without the board: the simulate arguments, or that it runs on the board only. */
 function runsOn(p) {
     const { qemu, renode } = p.emulators;

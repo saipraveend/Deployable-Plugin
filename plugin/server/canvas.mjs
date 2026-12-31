@@ -133,13 +133,6 @@ export async function writeCanvasText(dir, parts, text) {
     }
     return at;
 }
-/** Adds text to the end of one of Deployable's files in the project. A link at its name, or above it, is refused. */
-export async function appendCanvasText(dir, parts, text) {
-    mustNameAFile(parts);
-    const at = await canvasPath(dir, ...parts);
-    await appendRegular(at, text);
-    return at;
-}
 /** Removes one of Deployable's files in the project. A link left at its name is removed itself, never what it leads to. */
 export async function removeCanvasFile(dir, ...parts) {
     if (!namesAFile(parts))

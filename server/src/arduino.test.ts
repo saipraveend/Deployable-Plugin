@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { arduinoBoard, arduinoInstallCommands, arduinoMissing, coreListed, detectBuildSystem, planBuild, planFlash, saysCoreMissing, sketchFile } from "./build.js";
+import { arduinoBoard, arduinoInstallCommands, coreListed, detectBuildSystem, planBuild, planFlash, saysCoreMissing, sketchFile } from "./build.js";
 import { catalogue } from "./boards.js";
 import { readEvidence } from "./canvas.js";
 import { Engine } from "./engine.js";
@@ -210,7 +210,7 @@ describe("a PlatformIO project where pio is not installed", () => {
 });
 
 describe("through the plugin's tools", () => {
-  const base = (root: string, mount: string): BridgeOptions => ({ host: "127.0.0.1", port: 0, token: "test-token-123456", origins: [], workspaceDir: path.join(root, ".home", "workspaces"), instruments: [], allowFlash: true, allowScpiWrite: false, mounts: { default: mount }, defaultProject: "default", connector: true, lean: true, noSync: true });
+  const base = (root: string, mount: string): BridgeOptions => ({ workspaceDir: path.join(root, ".home", "workspaces"), instruments: [], allowFlash: true, allowScpiWrite: false, mounts: { default: mount }, defaultProject: "default", lean: true });
   const bench = async () => {
     const root = tmp("arduino-bench");
     const dir = path.join(root, "blink");

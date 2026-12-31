@@ -299,9 +299,6 @@ export function unknownBoard(name: string, zephyrVersion: string | undefined, ne
   };
 }
 
-/** Whether a build's output says the tree has no such board. */
-export const saysUnknownBoard = (output: string) => /No board named '[^'\n]*' found|Invalid BOARD/.test(output);
-
 // ── This computer ───────────────────────────────────────────────────────────────────────────────────────────────
 
 const OS_NAME: Record<string, string> = { darwin: "macOS", win32: "Windows", linux: "Linux" };
@@ -338,29 +335,6 @@ const installCommand = (output: string): string => {
   const command = /The command: ((?:sudo (?:apt-get|dnf|zypper) install -y|sudo pacman -S --needed|brew install) [a-z0-9 .+-]+)/.exec(output)?.[1]?.trim().replace(/\.$/, "");
   return command ? ` with \`${command}\` (show them the command and run it only if they agree; where it asks for a password, they run it themselves)` : "";
 };
-
-/**
- * Why an install could not be made on this computer, from the installer's output: a host that could not be reached,
- * or a tool that is missing. Undefined when the output shows neither (the failure is then reported as it is).
- */
-export function installLimit(output: string, what = "the first simulated run downloads Zephyr (from github.com, about 750 MB on the disk, and Python packages from pypi.org)"): Unsupported | undefined {
-  const missing = /^Missing: ([^\n]+?)\.?\s*(?:Install|$)/m.exec(output)?.[1]?.trim();
-  if (missing) {
-    return {
-      what: `installing what Deployable needs`, evidence: `${what}, and this computer lacks ${missing}`, limit: "yet", scope: "machine",
-      instead: "Nothing was run, decided or recorded. Nothing in the program needs changing.",
-      carryOn: `write the code as planned. Tell the person that ${missing} must be installed on this computer${installCommand(output) || " (their package manager has it)"}, and call verify again once it is`,
-    };
-  }
-  const line = output.split("\n").map((l) => l.trim()).find((l) => /Could not resolve host|Failed to connect|Connection (?:refused|timed out|reset)|Network is unreachable|Temporary failure in name resolution|ConnectionError|NewConnectionError|SSL(?:Error)?[: ]|certificate verify failed|The requested URL returned error: \d+|\b40[37] (?:Forbidden|Proxy)|unable to access '|No matching distribution found|timed out/i.test(l));
-  if (!line) return undefined;
-  const host = /(?:resolve host:?|connect to|access 'https?:\/\/|host=')\s*'?([a-z0-9.-]+\.[a-z]{2,})/i.exec(line)?.[1];
-  return {
-    what: `installing what Deployable needs`, evidence: `${what}, and that download failed: ${line.replace(/^(?:fatal|error|ERROR|curl: \(\d+\)):?\s*/, "").slice(0, 200)}`, limit: "yet", scope: "machine",
-    instead: "Nothing was run, decided or recorded. Nothing in the program needs changing.",
-    carryOn: `write the code as planned. Once this computer can reach ${host ?? "github.com and pypi.org"}, call verify again; the install picks up where it stopped`,
-  };
-}
 
 /**
  * The same, from what ensureZephyr reports when its install failed ("Zephyr could not be installed: <why>."): the

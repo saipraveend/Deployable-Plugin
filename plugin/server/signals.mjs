@@ -18,7 +18,7 @@ import os from "node:os";
 import path from "node:path";
 import { boundedTest } from "./bounded.mjs";
 import { boardFilesChanged, buildWithLibraries, ensureZephyr, foreignWestNote } from "./build.mjs";
-import { DATA_MARK, DATA_NOTE, cleanOutput, endOf, shownData } from "./clean.mjs";
+import { DATA_MARK, DATA_NOTE, endOf, shownData } from "./clean.mjs";
 import { librariesLacking } from "./drivers.mjs";
 import { undriven, whyNotBuilt } from "./linked.mjs";
 import { run, tail, toolEnv } from "./exec.mjs";
@@ -2222,57 +2222,3 @@ async function canvasFreeFile(dir, rel) {
     return cur;
 }
 // ── A picture of a run ──────────────────────────────────────────────────────────────────────────────────────────
-const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
-/** The run as a timeline (SVG): one row per pin, one for printed lines. Colours come from the page's tokens. */
-export function timelineSvg(run) {
-    // Inputs that only took their resting level at the start say nothing and are left out.
-    const names = [...new Set([...run.inputs.filter((p) => p.ms > 0).map((p) => p.name), ...run.pins.map((p) => p.name)])].slice(0, 8);
-    const W = 420, left = 70, right = 12, rowH = 46, top = 10;
-    const span = Math.max(1, run.seconds * 1000);
-    const x = (ms) => left + ((W - left - right) * Math.min(ms, span)) / span;
-    // A voltage or a duty is a stepped line whose height is its share of the largest value it took.
-    const levels = [
-        ...[...new Set((run.analog ?? []).map((a) => a.name))].map((n) => ({ n, input: true, ev: run.analog.filter((a) => a.name === n).map((a) => ({ ms: a.ms, v: a.mv })) })),
-        ...[...new Set((run.pwm ?? []).map((a) => a.name))].map((n) => ({ n, input: false, ev: run.pwm.filter((a) => a.name === n).map((a) => ({ ms: a.ms, v: a.periodUs ? a.pulseUs / a.periodUs : 0 })) })),
-    ];
-    const rows = names.length + levels.length + (run.lines.length ? 1 : 0);
-    const H = top + rows * rowH + 28;
-    const parts = [`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Timeline of pins and printed lines" style="width:100%;height:auto;display:block">`];
-    const ticks = 4;
-    for (let i = 0; i <= ticks; i++) {
-        const ms = (span * i) / ticks;
-        parts.push(`<line x1="${x(ms)}" y1="${top}" x2="${x(ms)}" y2="${H - 24}" stroke="var(--line)" stroke-width="1"/>`, `<text x="${x(ms)}" y="${H - 8}" text-anchor="${i === 0 ? "start" : i === ticks ? "end" : "middle"}" fill="var(--muted)" font-size="13">${fmt(ms / 1000)} s</text>`);
-    }
-    names.forEach((n, row) => {
-        const isInput = !run.pins.some((p) => p.name === n);
-        const ev = (isInput ? run.inputs : run.pins).filter((p) => p.name === n);
-        const yLow = top + row * rowH + 34, yHigh = top + row * rowH + 10;
-        let d = "", level = ev[0] && ev[0].ms === 0 ? ev[0].level : (ev[0] ? 1 - ev[0].level : 0);
-        d += `M${x(0)} ${level ? yHigh : yLow}`;
-        for (const e of ev) {
-            d += ` H${x(e.ms)} V${e.level ? yHigh : yLow}`;
-            level = e.level;
-        }
-        d += ` H${x(span)}`;
-        parts.push(`<text x="4" y="${yLow - 8}" fill="var(--fg)" font-size="14">${esc(n)}</text>`, `<path d="${d}" fill="none" stroke="var(${isInput ? "--muted" : "--accent"})" stroke-width="2.5"/>`);
-    });
-    levels.forEach((series, k) => {
-        const row = names.length + k;
-        const yLow = top + row * rowH + 36, yHigh = top + row * rowH + 8;
-        const peak = maxOf(series.ev.map((e) => e.v), 1e-9);
-        const y = (v) => yLow - ((yLow - yHigh) * v) / peak;
-        let d = `M${x(series.ev[0].ms)} ${y(series.ev[0].v)}`;
-        for (const e of series.ev.slice(1))
-            d += ` H${x(e.ms)} V${y(e.v)}`;
-        d += ` H${x(span)}`;
-        parts.push(`<text x="4" y="${yLow - 10}" fill="var(--fg)" font-size="13">${esc(series.n)}</text>`, `<path d="${d}" fill="none" stroke="var(${series.input ? "--muted" : "--accent"})" stroke-width="2.5"/>`);
-    });
-    if (run.lines.length) {
-        const y = top + (names.length + levels.length) * rowH + 14;
-        parts.push(`<text x="4" y="${y + 12}" fill="var(--fg)" font-size="14">printed</text>`);
-        for (const l of run.lines.filter((l) => l.ms !== undefined).slice(0, 120))
-            parts.push(`<rect x="${x(l.ms)}" y="${y}" width="5" height="16" rx="1.5" fill="var(--ok)"><title>${esc(`${fmt(l.ms)} ms  ${lineText(l)}`)}</title></rect>`);
-    }
-    parts.push("</svg>");
-    return parts.join("");
-}

@@ -10,7 +10,6 @@ import {
 } from "./canvas.js";
 import { writeResultPage } from "./page.js";
 import { LinkRefused } from "./safefs.js";
-import { renderSharePage } from "./share.js";
 import { readTarget, writeTarget } from "./target.js";
 
 const made: string[] = [];
@@ -207,9 +206,6 @@ describe("a canvas that came with the folder", () => {
     expect(page.summary).toMatch(/^0 of 1 requirement passed/);
     expect(page.summary).not.toMatch(/[1-9]\d* shown on real hardware/);
     expect(html).not.toContain("You checked this at the board");
-    const shared = renderSharePage("p", await canvasState(dir), new Date(0));
-    expect(shared).not.toContain("Passed on");
-    expect(shared).not.toContain("a person's judgement");
 
     await recordEvidence(dir, run({ kind: "flash", level: "hardware", summary: "board programmed", command: "zephyr flash" }), "ok");
     await linkEvidence(dir, { requirement: "R1", verdict: "pass", note: "the relay clicks", actor: "user" });
