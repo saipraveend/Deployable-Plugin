@@ -12,14 +12,15 @@ All of it is on the computer where Claude Code runs. It stays until you delete i
 | Where | What |
 |---|---|
 | `.deployable/` in your project | Your request in your words, the requirements, results with the output of builds and runs, and the page |
-| `~/.deployable/` | Downloaded tools and chip data, the key records are signed with, the folders last opened, settings that fixed a build, and your yes to downloads |
+| `~/.deployable/` | Downloaded tools and chip data, the key records are signed with, the folders last opened, settings that fixed a build, and, on your own computer, your yes to downloads |
 
 Delete these folders to remove everything. A Claude Code session in a browser runs on a computer of Anthropic's, and what is
 there goes with that session.
 
 ## What leaves your computer
 
-- **Downloads.** Tools, libraries and chip data come from the servers listed in the [security notes](SECURITY.md#what-leaves-your-machine).
+- **Downloads.** On your own computer you are asked once before the large ones. In a Claude cloud session you are not: they go to that
+  temporary machine. Tools, libraries and chip data come from the servers listed in the [security notes](SECURITY.md#what-leaves-your-machine).
   Each of them sees your network address and what is asked for, such as the name of a chip. Their own privacy terms apply.
 - **A chip maker's documentation server,** only if you agree to it. It then receives the questions Claude asks about your chip.
 - **Google Fonts,** when you open a page Deployable made while online.

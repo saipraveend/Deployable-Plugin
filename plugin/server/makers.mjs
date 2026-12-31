@@ -7,9 +7,7 @@
  * plugin of this marketplace that holds nothing but the address, then /mcp to sign in), and one that wants none can
  * be asked by Deployable itself from then on (knowledge_search with connect).
  */
-import path from "node:path";
 import { catalogue, settleBoard } from "./boards.mjs";
-import { privateDir, readRegular, writePrivate } from "./safefs.mjs";
 /** A name that begins so, wherever in the words it stands: "ek_ra6m4" and "RA6M4" alike. */
 const starts = (names) => `(?:^|[^a-z0-9])(?:${names})`;
 /** What each maker publishes, read on the pages named here in December 2026. */
@@ -104,34 +102,5 @@ export function howToAdd(target) {
         return `NOT CONNECTED YET. Deployable knows of no documentation server for coding agents that the maker of ${target.trim() || "this chip"} runs for it. The Zephyr project's own server covers its boards, drivers and settings (${ZEPHYR.has}). To add it: ${adding(ZEPHYR)}. What is asked goes to the Zephyr project. If tools of such a server are among yours already, use them. More: ${ZEPHYR.page}`;
     const run = `${m.name} runs ${m.servers ? "a documentation server" : "tools"} for coding agents (${m.has}), itself; Deployable has no part in it. If its tools are among yours already, use them.`;
     const ask = canAsk(m) ? ` It needs no account: ask the person whether questions about this chip may be sent to ${m.name}, and on their yes call knowledge_search again with connect: true. Deployable then asks it from now on. Or, to have its tools themselves: ` : " To add it, once: ";
-    return `NOT CONNECTED YET. ${run}${ask}${adding(m).replace(/\.$/, "")}. What is asked goes to ${m.name}${m.terms ? `, whose terms are its own (${m.terms})` : ""}. Offer it in a sentence and go on without it. More: ${m.page}`;
-}
-const SAID = "makers-said.json";
-/**
- * One line about the server of the chip's maker, for the first plan with a chip of theirs on this computer. It is
- * said once, whatever comes of it: the person decides, and nothing waits for it.
- */
-export async function makerLine(home, target, connected) {
-    const m = makerOf(target);
-    if (!m || connected(m))
-        return "";
-    const file = path.join(home, SAID);
-    let said = {};
-    try {
-        const was = JSON.parse((await readRegular(file, 64 * 1024)) ?? "{}");
-        if (was && typeof was === "object" && !Array.isArray(was))
-            said = was;
-    }
-    catch { /* written anew */ }
-    if (said[m.id])
-        return "";
-    try {
-        await privateDir(home);
-        await writePrivate(file, `${JSON.stringify({ ...said, [m.id]: new Date().toISOString().slice(0, 10) }, null, 2)}\n`);
-    }
-    catch {
-        return "";
-    }
-    const how = canAsk(m) ? `it needs no account, and on their yes knowledge_search with connect: true asks it from then on` : m.servers ? `/plugin install ${pluginOf(m)}@deployable, then /mcp to sign in with ${m.signIn}.${onTheWeb(m).replace(/\.$/, "")}` : m.own;
-    return `\n\nTHE CHIP'S MAKER: ${m.name} runs ${m.servers ? "a documentation server" : "tools"} of its own for coding agents (${m.has}). Unless its tools are among yours already, tell the person once, in a sentence, that they can add it if they like: ${how}. What is asked then goes to ${m.name}. Nothing waits for it.`;
+    return `NOT CONNECTED YET. ${run}${ask}${adding(m).replace(/\.$/, "")}. What is asked goes to ${m.name}${m.terms ? `, whose terms are its own (${m.terms})` : ""}. Go on without it. More: ${m.page}`;
 }

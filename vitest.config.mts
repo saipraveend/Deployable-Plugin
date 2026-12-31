@@ -6,6 +6,8 @@ import { defineConfig } from "vitest/config";
 // run, which tests/setup.ts removes when the run ends.
 const scratch = path.join(os.tmpdir(), `deployable-test-${process.pid}`);
 process.env.DEPLOYABLE_TEST_SCRATCH = scratch;
+// The tests mean the same on a person's computer, in CI and in a Claude cloud session: one that is about the cloud says so itself.
+for (const k of Object.keys(process.env)) if (/^CLAUDE_CODE_(?:REMOTE|CONTAINER)/.test(k)) delete process.env[k];
 
 export default defineConfig({
   test: {

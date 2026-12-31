@@ -20,17 +20,20 @@ cannot do alone: it runs the program, measures it, builds it for the board, and 
 
 ## Light mode: the default
 
-**1. Build.** Follow the person's words. The architecture, drivers, libraries, framework, structure and visual design
+**1. Ask** only what cannot be guessed safely. Where they did not say which pin drives power, a motor, a heater or a battery,
+ask that before you write code: never pick one.
+
+**2. Build.** Follow the person's words. The architecture, drivers, libraries, framework, structure and visual design
 are yours to choose. For a new project make a folder for it (an Arduino sketch is
 `blink/blink.ino`: the folder's own name).
 
-For code that is already there, call `existing_code` with its folder before the first edit. It runs the code as it is and keeps
-that run, so every later `verify` says what became different. Change no more than was asked.
+For code that is already there, call `existing_code` with its folder before the first edit. It keeps a run of the code as it is,
+so every later `verify` says what became different. Change no more than was asked.
 
 If the best design cannot run on pretend pins (the chip's own library, a bus of your own, a radio), build it anyway,
 and say that part was not checked. Never bend a design so that it can be simulated.
 
-**2. Check.** Once the code is written, go through the request and take each figure and behaviour the person stated.
+**3. Check.** Once the code is written, go through the request and take each figure and behaviour the person stated.
 Call `verify` once with the folder, the `board` if they named one, `inputs` that exercise the program, and:
 
 - `checks`: one for each statement a run can decide, with their words in `says`;
@@ -48,27 +51,24 @@ Read [references/checks.md](references/checks.md) for the measures, inputs and g
 Fix what failed and verify again. For a program with a screen or lights, look at the pictures `verify` returns, with each state
 and orientation in one. What you see there is your judgement, not a measurement: say so.
 
-**3. The board.** If it is plugged into this machine, offer the loop that settles it: `flash`, read it with `serial_capture` and
-the same line checks, compare, fix, repeat. Otherwise ask what they see and record it with `requirement_witness`.
+**4. The board.** If it is plugged into this machine, offer the loop that settles it: `flash`, read it with `serial_capture` and
+the same line checks, compare, fix, repeat. What the person tells you they saw goes into `requirement_witness`.
 
 ## In the chat
 
-- **Start** with two lines: what you are building and for which board; what can and cannot be tested here. For a new project add
-  once: "Building freely. I'll only ask when it matters. Say 'change settings' to change that." Then begin.
-- **During**: one short line when the stage changes or something important happens: `**Stage** · result so far`. The first proof
-  early, a problem at once. No logs, tool names or methods.
+- **During**: one short line when something important happens: `**Stage** · result so far`. A problem at once.
+  Design notes and trouble with tools go here. No logs, tool names or methods. Say "the red light", not `led0`.
 - **Ask** with the client's question card, recommended choice first (without cards, a short numbered list), and only when the answer
-  changes the result or an action could be unsafe, permanent, public or costly. For formal or safety work, or "change settings",
-  one card first: build freely, strict requirements, or decide for me. Pass the choice on as `mode`.
-- **End** work on firmware with the **END BLOCK** of the last reply, unchanged; a short explanation may go before it. In a framework
-  that is not simulated, `result_page` gives it. A question gets a plain answer and no block.
+  changes what is built, or an action could be unsafe, permanent, public or costly. On "change settings", one card: build freely, strict requirements, or decide for me; pass it on as `mode`.
+- **End** work on firmware with the **END BLOCK** of the last reply as the whole final message, once what that reply says to show and
+  send is done. In a framework that is not simulated, `result_page` gives it. A question gets a plain answer and no block.
 
 ## Strict mode: only when asked
 
 Turn it on when the person asks for strict requirements, traceability or sign-off, or when the project's
 `deployable.json` says `{ "mode": "strict" }` (`verify` then says so). A long request is no reason. Read
 [references/strict.md](references/strict.md), say in one line that strict mode is on, and call `plan`: every statement is quoted,
-listed, approved by the person, and held to evidence. `mode: "light"` goes back. Nothing done is lost either way.
+listed, approved by the person, and held to evidence. `mode: "light"` goes back.
 
 ## Read when you need it
 

@@ -1,4 +1,4 @@
-import { askFirst, downloadsAgreed } from "./agree.mjs";
+import { askFirst, beforeInstalling, downloadsAgreed } from "./agree.mjs";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import os from "node:os";
@@ -92,10 +92,10 @@ export function arduinoInstallCommands(b, tool) {
  * What is said when arduino-cli, or the core of the board, is not on this computer: nothing was built, nothing is
  * recorded, and these are the commands that put it right. Deployable does not run them: they download programs.
  */
-export function arduinoMissing(missing, b, doing = "building") {
+export function arduinoMissing(missing, b, doing = "building", zephyr = false) {
     const commands = arduinoInstallCommands(b, missing === "tool").map((c) => `  ${c}`).join("\n");
     const why = missing === "tool" ? "it needs arduino-cli, which is not installed on this computer or not on its PATH" : `the core ${b?.core} for ${b?.fqbn} is not installed in arduino-cli here`;
-    return `NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET: ${doing} this Arduino sketch with arduino-cli (${why}).\nNothing was ${doing === "building" ? "built" : "uploaded"} or recorded, and the sketch is not at fault. Deployable does not install it for you. These commands do (${missing === "tool" ? "the first downloads arduino-cli's installer from raw.githubusercontent.com; the others download" : "they download"} from downloads.arduino.cc${b?.url ? " and the core's own site" : ""}):\n${commands}\nCARRY ON: write the sketch as planned. Ask the person before running those commands on this computer; once they have run, call ${doing === "building" ? "build" : "flash"} again. Or the person builds and uploads it with their own Arduino IDE. Until it has run on their board nothing is decided: record no result for it, and tell the person Deployable did not ${doing === "building" ? "build" : "upload"} it.`;
+    return `NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET: ${doing} this Arduino sketch with arduino-cli (${why}).\nNothing was ${doing === "building" ? "built" : "uploaded"} or recorded, and the sketch is not at fault. Deployable does not install it for you. These commands do (${missing === "tool" ? "the first downloads arduino-cli's installer from raw.githubusercontent.com; the others download" : "they download"} from downloads.arduino.cc${b?.url ? " and the core's own site" : ""}):\n${commands}\nCARRY ON: ${zephyr ? "unless the person asked for a sketch, the same program written for Zephyr builds here for this board, and gets a page that loads it. Or keep" : "write"} the sketch as planned. To run those commands: ${beforeInstalling()}. Once they have run, call ${doing === "building" ? "build" : "flash"} again. Or the person builds and uploads it with their own Arduino IDE. Until it has run on their board nothing is decided: record no result for it, and tell the person Deployable did not ${doing === "building" ? "build" : "upload"} it.`;
 }
 /** Whether arduino-cli's own output says the board's core is not installed. */
 export const saysCoreMissing = (output) => /platform not installed|Platform '[^'\n]+' not found|Error resolving FQBN|platform [\w:.-]+ is not installed|Unknown FQBN/i.test(output);

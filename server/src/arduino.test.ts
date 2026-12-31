@@ -115,8 +115,11 @@ describe("building and uploading a sketch through the engine, with a stand-in ar
     expect(r.report).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET: building this Arduino sketch with arduino-cli \(it needs arduino-cli, which is not installed on this computer or not on its PATH\)\./);
     expect(r.report).toContain("  curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=$HOME/.local/bin sh");
     expect(r.report).toContain("  arduino-cli core update-index\n  arduino-cli core install arduino:avr");
-    expect(r.report).toMatch(/\nCARRY ON: write the sketch as planned\. Ask the person before running those commands/);
+    expect(r.report).toMatch(/\nCARRY ON: write the sketch as planned\. To run those commands: ask before installing anything/);
     expect(await readEvidence(dir)).toEqual([]);
+    // Where Zephyr has the board, there is a way to a file for it on this machine.
+    expect(r.report).not.toContain("written for Zephyr");
+    expect((await engine().build(dir, { system: "arduino-cli", board: "arduino_giga_r1" })).report).toContain("the same program written for Zephyr builds here");
     const f = await engine().flash(dir, { system: "arduino-cli", board: "uno", port: "/dev/ttyACM0" });
     expect(f.report).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET: uploading this Arduino sketch with arduino-cli/);
     // What was not done is said by its own name: an upload that did not happen is not "did not build it".

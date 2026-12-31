@@ -162,7 +162,7 @@ export function briefRun(message, failed, log) {
         return `${m.slice(0, most ? from : at.index)}${body.slice(0, most).map((l) => `${l}\n`).join("")}${most ? `… ${body.length - most} more\n` : `(${body.length} pin change${body.length === 1 ? "" : "s"}, in the log)\n`}${end < 0 ? "" : m.slice(end)}`;
     };
     const out = cut(cut(message, /^PRINTED \(.*\n/m, failed ? 40 : 12), /^EVENTS:\n/m, failed ? 40 : 0);
-    return `${out.replace("TIMELINE (show this block to the person exactly as it is, in a code block):", "TIMELINE (a good first proof to show, as it is, in a code block):").trimEnd()}${left && log ? `\nFULL LOG: ${log}` : ""}`;
+    return `${out.replace("TIMELINE:", "TIMELINE (for you; the person has it on the page):").trimEnd()}${left && log ? `\nFULL LOG: ${log}` : ""}`;
 }
 /**
  * A failed build's account for a reply: its first errors are quoted and explained already, so of a long log only the

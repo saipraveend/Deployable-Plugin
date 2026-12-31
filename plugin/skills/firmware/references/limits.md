@@ -1,12 +1,12 @@
 # What Deployable does not do, and what to do then
 
 A reply line that starts `NOT SUPPORTED BY DEPLOYABLE` is not an error, and nothing in your call needs fixing. Do that part
-yourself, as its `CARRY ON:` line says, claim no result for it, and tell the person in one line that it was not checked and why.
+yourself, as its `CARRY ON:` line says, claim no result for it, and name it in `notChecked`, or say it in a progress line.
 Everything else in the reply stands. `ON THIS MACHINE` means this computer lacks something; `YET`, that a named step would fix it.
 
 **Another framework** (ESP-IDF, STM32Cube, FreeRTOS, Mbed, Rust, MicroPython, the Pico SDK, bare metal, Linux boards, PlatformIO with one of these). Write
 the code in the framework they asked for and do not convert it. Nothing runs here: `build` where its tool is installed, `flash`,
-`serial_capture`, `recording` and what the person sees are the way on. Say that nothing is decided until it has run on their board.
+`serial_capture`, `recording` and what the person sees are the way on. `result_page` gives the END block, which says what was not run.
 
 **Bare metal on a chip with a starter**: `starter` lists the start-up code Deployable has checked; `starter` with an id writes it. Then `build`, and
 `simulate` runs it in an emulator, where only what it prints is seen.

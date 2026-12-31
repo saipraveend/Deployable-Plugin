@@ -1,6 +1,6 @@
 RESULT (simulated run, not hardware): 0 of 1 requirements pass on this code; FAILING: R1 (Blink). 1 check failed: fix the code, not the check, unless the check asked for a figure the person did not give.
 
-TIMELINE (show this block to the person exactly as it is, in a code block):
+TIMELINE:
 led0    ▁▁▁▁████▁▁▁▁████▁▁▁▁████
         0 s     1.5 s      3 s
 

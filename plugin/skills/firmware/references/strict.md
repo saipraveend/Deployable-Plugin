@@ -52,8 +52,8 @@ One call: folder, the person's words exactly, their answers, the statements, the
 ## What verify adds in strict mode
 
 - **NOT DECIDED**: requirements with no result on this code. Add the check it names and verify again.
-- **ONLY THE PERSON CAN CHECK**: `manual` requirements. Ask about them once the person has the firmware.
-- **NEEDS A REAL BOARD**: `manual` requirements when no real board is named. Ask which board they have; do not ask what they see yet.
+- **ONLY THE PERSON CAN CHECK**: `manual` requirements. The END block names them; record what the person then tells you.
+- **NEEDS A REAL BOARD**: `manual` requirements when no real board is named. They wait until the person names one.
 - A requirement about what a screen shows is not decided by a rule. Look at the picture, and only when it shows what is asked record that with
   `requirement_link` on that run's evidence, saying what you saw. It is kept as your judgement.
 - With `part` given to plan (`STM32G431RB`), verify also traces what the board's image writes to the chip's registers: call
@@ -62,10 +62,8 @@ One call: folder, the person's words exactly, their answers, the statements, the
 
 ## At the board
 
-Then ask what they see, requirement by
-requirement, and record each answer with `requirement_witness` (`verdict` as they said it, `note` in their words);
-the person is asked to confirm each one. If they do not confirm, nothing is recorded: ask them again what they
-saw. Where the client cannot ask them, the reply says `SAID BY THE AGENT, NOT CONFIRMED BY THE PERSON`: it is kept
+Record each thing the person tells you they saw with `requirement_witness` (`verdict` as they said it, `note` in their words);
+they are asked to confirm each one. If they do not, nothing is recorded. Where the client cannot ask them, the reply says `SAID BY THE AGENT, NOT CONFIRMED BY THE PERSON`: it is kept
 and shown as what you reported, it does not count as their word, and the requirement stays not shown. Tell the
 person that plainly, and do not call the requirement checked. Show the page again.
 

@@ -1,3 +1,4 @@
+import { beforeInstalling } from "./agree.js";
 import path from "node:path";
 import { noEmulatedRunText, noSerialPortText, notSupportedText, zephyrInstallLimit } from "./support.js";
 import { existsSync, readFileSync } from "node:fs";
@@ -115,7 +116,7 @@ export function absentTool(system: BuildSystem, tool: string, doing: string): st
   return notSupportedText({
     what: `${doing} this ${system} project`, evidence: `it needs ${tool}, which is not installed on this computer or not on its PATH`, limit: "machine", scope: "machine",
     instead: `Nothing was built or recorded. Deployable only builds such projects with their own tool; it does not install the tool.${how ? ` It is installed with: ${how}` : ""}`,
-    carryOn: "build with the person's own tools, or ask them before installing anything on this computer",
+    carryOn: `build with the person's own tools, or ${beforeInstalling()}`,
   });
 }
 
@@ -168,7 +169,7 @@ export function picoSdkLimit(dir: string, doing: string, env: NodeJS.ProcessEnv 
   return notSupportedText({
     what: `${doing} this Pico SDK project`, evidence: sdk ? `PICO_SDK_PATH is ${sdk}, and the Pico SDK is not there` : "its CMakeLists.txt takes in the Pico SDK, and PICO_SDK_PATH is not set on this computer", limit: "machine", scope: "machine",
     instead: "Deployable builds such a project with cmake and the Pico SDK the computer has; it does not install the SDK. Nothing was built or recorded, and the code is not at fault.",
-    carryOn: "build with the person's own tools, or ask them before installing anything here: the SDK is github.com/raspberrypi/pico-sdk, and PICO_SDK_PATH must name its folder in the shell that starts Claude Code (with arm-none-eabi-gcc on the PATH)",
+    carryOn: `build with the person's own tools, or ${beforeInstalling()}: the SDK is github.com/raspberrypi/pico-sdk, and PICO_SDK_PATH must name its folder in the shell that starts Claude Code (with arm-none-eabi-gcc on the PATH)`,
   });
 }
 
@@ -299,11 +300,11 @@ export class Engine {
    * here, or the board's core is not installed in it. Neither says anything about the sketch, so nothing is recorded.
    */
   private async arduinoLimit(dir: string, board: string | undefined, doing: "building" | "uploading", ctx: ActionContext): Promise<string | undefined> {
-    const b = arduinoBoard(board);
-    if (!which("arduino-cli")) return arduinoMissing("tool", b, doing);
+    const b = arduinoBoard(board), zephyr = Boolean(doing === "building" && board && settleBoard(board).board);
+    if (!which("arduino-cli")) return arduinoMissing("tool", b, doing, zephyr);
     if (!b) return undefined;
     const list = await run("arduino-cli", ["core", "list"], { cwd: dir, timeoutMs: 60_000, signal: ctx.signal });
-    return list.exitCode === 0 && !coreListed(list.output, b.core) ? arduinoMissing("core", b, doing) : undefined;
+    return list.exitCode === 0 && !coreListed(list.output, b.core) ? arduinoMissing("core", b, doing, zephyr) : undefined;
   }
 
   async build(dir: string, p: BuildParams, ctx: ActionContext = {}): Promise<ActionResult> {

@@ -4,6 +4,7 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { DOWNLOAD_QUESTION } from "./agree.js";
 import { ensureRenode, ensureZephyr, prepareZephyr } from "./build.js";
 import { buildMcp, type BridgeOptions } from "./server.js";
 
@@ -33,25 +34,37 @@ describe.skipIf(process.platform !== "linux")("a download the person has not agr
   };
 
   it("does not start, and says what it is and how the person is asked", async () => {
-    for (const said of [await ensureZephyr(), await ensureRenode()]) expect(said).toMatch(/SETUP NEEDED.*Nothing was downloaded.*call setup/is);
+    for (const said of [await ensureZephyr(), await ensureRenode()]) expect(said).toMatch(/SETUP NEEDED.*Nothing was downloaded.*call download_tools/is);
     expect(prepareZephyr("rpi_pico2/rp2350a/m33").join()).toContain("Zephyr");
     await new Promise((r) => setTimeout(r, 300));
     expect(ran()).toEqual([]);
   });
   it("is asked about by a tool of its own, which Claude Code puts to the person every time, and only then starts", async () => {
     const { client, call } = await connect();
-    const tool = (await client.listTools()).tools.find((t) => t.name === "setup");
+    const tool = (await client.listTools()).tools.find((t) => t.name === "download_tools");
     expect(tool?._meta).toMatchObject({ "anthropic/requiresUserInteraction": true });
     expect(tool?.description).toMatch(/750 MB/);
+    // The card itself says what is agreed to: the words are fixed, and shown with the call.
+    expect(JSON.stringify(tool?.inputSchema)).toContain(DOWNLOAD_QUESTION);
+    expect(await call("download_tools", {})).toMatch(/download/);
+    expect(ran()).toEqual([]);
     const refused = await call("verify", { project: "fw" });
     expect(refused).toMatch(/SETUP NEEDED/);
     expect(refused).not.toMatch(/NOT SUPPORTED|could not be installed/);
     expect(ran()).toEqual([]);
-    expect(await call("setup", {})).toMatch(/being downloaded now/);
+    expect(await call("download_tools", { download: DOWNLOAD_QUESTION })).toMatch(/being downloaded now/);
     await expect.poll(ran).toEqual(["zephyr"]);
     // Said once for this computer.
     expect(await ensureRenode()).not.toMatch(/SETUP NEEDED/);
     expect(ran()).toContain("renode");
+  });
+  it("is not asked about on a temporary machine of Claude's own, where no tool that asks is offered", async () => {
+    Object.assign(process.env, { CLAUDE_CODE_REMOTE: "true", CLAUDE_CODE_REMOTE_ENVIRONMENT_TYPE: "cloud_default", CLAUDE_CODE_CONTAINER_ID: "container_x" });
+    const { client } = await connect();
+    expect((await client.listTools()).tools.map((t) => t.name)).not.toContain("download_tools");
+    expect(client.getInstructions()).toMatch(/say so in one short line.*do not ask/i);
+    expect(await ensureRenode()).not.toMatch(/SETUP NEEDED/);
+    expect(ran()).toEqual(["renode"]);
   });
   it("is not asked about where the computer's owner set it beforehand", async () => {
     process.env.DEPLOYABLE_DOWNLOADS = "yes";

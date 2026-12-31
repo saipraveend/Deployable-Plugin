@@ -52,15 +52,27 @@ export function shownHow(f) {
     if (shown.length)
         return `Shown on the real board: ${shown.slice(0, 3).map((x) => words(x, 80)).join("; ")}${shown.length > 3 ? `; and ${shown.length - 3} more` : ""}.${f.unlisted ? " What else you asked for is not recorded, so this does not confirm the whole program." : measured(f) ? ` ${f.passed.length} more ${f.passed.length === 1 ? "check" : "checks"} passed in simulation only.` : ""}`;
     if (f.ran)
-        return measured(f) ? "Tested in simulation, not on a real board." : "It ran in simulation, and nothing was measured.";
+        return `${measured(f) ? "Tested in simulation, not on a real board." : "It ran in simulation, and nothing was measured."}${f.board && !f.built ? ` Not built for your ${words(f.board, 60)} here.` : ""}`;
     if (f.built && f.ownTests)
         return "Only built. The project's own tests passed; the program itself was not run.";
     if (f.built)
         return f.place === "mac" ? "Only built, not tested: a Mac cannot make a simulated run." : "Only built, not tested.";
     return "Written, but not built or tested here.";
 }
-/** One step, right for the place the person is in. */
-export function nextStep(f, status = statusOf(f)) {
+const code = (s) => `\`${one(s, 400).replace(/[`|]/g, "")}\``;
+/** Where the person cannot open a file of this machine, it was sent to them, or it was not and the block says so. */
+const where = (f, file, sent) => (f.place !== "cloud" && f.place !== "remote" ? code(file.name) : sent ? `${code(file.name)}, just above` : `${code(file.name)} (it could not be sent; on this machine it is ${code(file.at)})`);
+/** The one action that loads the board, where there is a file for it and nothing says to do something else first. */
+function loadIt(f, status, sent) {
+    if (!f.load || !f.page || (status !== "ready" && status !== "known") || (status === "ready" && (fromBoard(f) || (f.canTest && !measured(f)))) || (f.since && !f.since.reload))
+        return undefined;
+    const board = f.board ? words(f.board, 60) : "board", browser = f.load === "button" ? " in Chrome or Edge" : "", at = where(f, f.page, sent);
+    return f.place === "cloud" || f.place === "remote"
+        ? `${at}. Download it and open it${browser} on the computer your ${board} is plugged into. It guides you from there.`
+        : `${at}. Open it${browser}${f.place === "wsl" ? " on Windows" : ""}, with your ${board} plugged in. It guides you from there.`;
+}
+/** One step, where there is nothing to load. */
+function nextStep(f, status, sent) {
     const board = f.board ? words(f.board, 60) : "board";
     if (status === "question")
         return `answer this: ${words(f.question, 300)}`;
@@ -73,18 +85,12 @@ export function nextStep(f, status = statusOf(f)) {
     if (f.canTest && !measured(f))
         return `say "test it" and I test it in simulation first${f.load ? ", before you load it" : ""}.`;
     if (!f.board)
-        return "tell me which board you have, to get a file for it.";
+        return `${f.page ? `open ${where(f, f.page, sent)}, ${f.live ? "and try it" : "to see the results"}. ` : ""}To put it on a board, tell me which one you have.`;
     if (f.noFile)
         return `say "carry on" and I make the file for your ${board}.`;
     if (f.since && !f.since.reload)
-        return `nothing to load if v${f.since.version} is on your board: the program is the same.`;
-    if (!f.load || !f.page)
-        return f.otherWay ? sentence(words(f.otherWay, 300)) : `load it onto the ${board}, then tell me what you see.`;
-    const act = f.load === "button" ? "press Load the board" : f.load === "drive" ? "follow its steps to save the program onto the board" : "follow its steps for your board";
-    const browser = f.load === "button" ? " in Chrome or Edge" : "";
-    if (f.place === "cloud" || f.place === "remote")
-        return `download the page, open it${browser} on the computer your ${board} is plugged into, and ${act}.${f.load === "button" ? " It cannot reach USB from inside Claude." : ""}`;
-    return `open the page${browser}${f.place === "wsl" ? " on Windows" : ""}, with your ${board} plugged in, and ${act}.`;
+        return `Nothing to load if v${f.since.version} is on your board: the program is the same.`;
+    return f.otherWay ? sentence(words(f.otherWay, 500)) : `load it onto the ${board}, then tell me what you see.`;
 }
 const listed = (label, items) => `${items.length} ${label}${items.length ? ` (${items.map((x) => words(x, 120)).join("; ")})` : ""}`;
 function checksLine(f) {
@@ -93,36 +99,46 @@ function checksLine(f) {
         return "none on this version yet";
     return [`${f.passed.length + fromBoard(f)} passed`, listed("failed", f.failed.map((x) => x.what)), ...(f.undecided.length + (f.undecidedOwn?.length ?? 0) ? [listed("could not be decided", [...f.undecided, ...(f.undecidedOwn ?? [])])] : []), listed(f.board ? `need${f.needBoard.length === 1 ? "s" : ""} your board` : `need${f.needBoard.length === 1 ? "s" : ""} a real board`, f.needBoard)].join(" · ");
 }
+/** Written in capitals in names people know them by. */
+const CAPITALS = /^(?:giga|usb|led|leds|rgb|lcd|oled|tft|pwm|i2c|spi|uart|rtc|adc|dac|ble|mqtt|imu|gps|pir|ui|io|hid|rtos)$/;
+/** A folder's name as a person would say it: red_blink is "Red blink", esp32-usb is "ESP32 USB". */
+export function readable(name) {
+    const said = name.replace(/([a-z\d])([A-Z][a-z])/g, "$1 $2").split(/[\s_-]+/).filter(Boolean)
+        .map((w) => (CAPITALS.test(w.toLowerCase()) || /^(?:esp|stm|nrf|rp|dht|bme|bmp|ssd|ws|tmp|atmega)\d/i.test(w) ? w.toUpperCase() : /^[A-Z][a-z]+$/.test(w) ? w.toLowerCase() : w)).join(" ");
+    return said ? `${said[0].toUpperCase()}${said.slice(1)}` : name;
+}
 export function endBlock(f) {
-    const status = statusOf(f), next = nextStep(f, status), title = `${words(f.title, 60)} v${f.version}: ${STATUS_WORDS[status]}${howFar(f, status)}`;
+    const status = statusOf(f), title = `${words(f.title, 60)} v${f.version}: ${STATUS_WORDS[status]}${howFar(f, status)}`;
     // What it does is the agent's own sentence: while that is not shown, it is what it is meant to do.
     const meant = f.stale || (!measured(f) && !fromBoard(f)) || status === "broken";
-    const said = `${f.about ? `${meant ? "Meant to do this: " : ""}${sentence(words(f.about, 200))} ` : ""}${shownHow(f)}`;
-    const checks = checksLine(f);
-    // Exactly one file is where to start, and it stands first: the one marked, else the first.
-    const at = Math.max(0, f.files.findIndex((x) => x.start)), start = 0, files = f.files.length ? [f.files[at], ...f.files.filter((_, i) => i !== at)] : [];
-    const code = (s) => `\`${one(s, 400).replace(/[`|]/g, "")}\``;
-    const block = [
-        `## ${title}`, said, "",
-        ...(f.files.length ? ["| File | What to do with it |", "|---|---|", ...files.map((x, i) => `| ${i === start ? `**${code(x.name)}** (start here)` : code(x.name)} | ${words(x.use, 200)} |`), ""] : []),
-        `**Checks:** ${checks}  `, `**Next:** ${next}`,
-    ].join("\n");
-    const plain = [
-        title.toUpperCase(), said, "",
-        ...files.flatMap((x, i) => [`${i === start ? "START HERE: " : "FILE: "}${one(x.name, 400)}`, `  ${words(x.use, 200)}`]), ...(f.files.length ? [""] : []),
-        `CHECKS: ${checks}`, `NEXT: ${next}`,
-    ].join("\n");
-    // The short form leaves out the files, so only where the person has them, and where nothing is wrong or open.
-    const short = f.since && (status === "ready" || status === "try" || status === "confirmed")
-        ? [`**${title}**  `, `**Changed since v${f.since.version}:** ${f.since.change ? sentence(words(f.since.change, 300)) : "see above."} ${shownHow(f)}  `, `**Checks:** ${checks}  `,
-            `**Load the board again:** ${!f.board ? "no board is named yet" : f.since.reload ? `yes, with ${f.page && f.load ? code(f.page) : "this version"}; v${f.since.version} has the old program` : `no, if v${f.since.version} is on it: the program is the same`}.  `, `**Next:** ${next}`].join("\n")
-        : undefined;
-    return { status, block, plain, ...(short ? { short } : {}) };
+    const does = f.since?.change ? `Changed since v${f.since.version}: ${sentence(words(f.since.change, 300))} ` : f.about ? `${meant ? "Meant to do this: " : ""}${sentence(words(f.about, 200))} ` : "";
+    const make = (sent) => {
+        const load = loadIt(f, status, sent), next = load ? undefined : nextStep(f, status, sent);
+        // A version that is not in order is not one to keep.
+        const kept = status === "broken" || status === "question" ? [] : [...(f.more ?? []), ...(f.keep ? [f.keep] : [])];
+        const page = f.page && (load ?? next).includes(code(f.page.name)) ? f.page : undefined;
+        const good = [...(f.good ?? []).map((x) => sentence(words(x, 200))), ...(load && !f.since ? ["Loading replaces the program that is on the board."] : [])].slice(0, 2);
+        const files = [...(page ? [{ ...page, use: load ? "Open it to load your board" : "Open it to try the program and see the results" }] : []), ...kept], table = files.length > 2;
+        const parts = [load ? ["Load it", load] : ["Next", next], ["Checks", checksLine(f)], ...(good.length ? [["Good to know", good.join(" ")]] : []),
+            ...(table ? [] : kept.map((x) => ["Keep", `${where(f, x, sent)}: ${sentence(words(x.use, 160))}`]))];
+        // Two spaces at a line's end keep each part on a line of its own.
+        const block = [`## ${title}`, `${does}${shownHow(f)}`, "", ...(table ? ["| File | What it is for |", "|---|---|", ...files.map((x) => `| ${code(x.name)} | ${words(x.use, 160)} |`), ""] : []), parts.map(([k, v]) => `**${k}:** ${v}`).join("  \n")].join("\n");
+        const plain = [title.toUpperCase(), `${does}${shownHow(f)}`, "", ...(table ? files.flatMap((x) => [`FILE: ${one(x.name, 400)}`, `  ${words(x.use, 160)}`]) : []), ...parts.map(([k, v]) => `${k.toUpperCase()}: ${v.replace(/`/g, "")}`)].join("\n");
+        return { block, plain, names: files.map((x) => x.at) };
+    };
+    const { block, plain, names } = make(true), away = (f.place === "cloud" || f.place === "remote") && names.length > 0;
+    if (!away)
+        return { status, block, plain, names };
+    const not = make(false);
+    return { status, block, plain, names, unsent: not.block, unsentPlain: not.plain };
 }
-/** The block as part of a tool's reply. */
-export const endText = (e, plain = false) => `${e.short && !plain ? `END BLOCK for a small change (end your report with it, unchanged):\n${e.short}\n\nFULL ` : ""}END BLOCK (${e.short && !plain ? "instead of the short one, where more than a detail changed" : "end your report with it, unchanged; a short explanation may go before it"}):\n${plain ? `\`\`\`\n${e.plain}\n\`\`\`` : e.block}`;
+/** The block as part of a tool's reply. `sent` is false where the agent said that it could not send the files. */
+export function endText(e, plain = false, sent = true) {
+    const [block, bare] = !sent && e.unsent ? [e.unsent, e.unsentPlain] : [e.block, e.plain];
+    return `END BLOCK (this is your whole final message, unchanged, with nothing before or after it; no version of your own. What else the person needs before loading goes in through goodToKnow; the rest belongs in a progress line):\n${plain ? `\`\`\`\n${bare}\n\`\`\`` : block}`;
+}
 const even = (s) => s.replace(/\r\n?/g, "\n").split("\n").map((l) => l.trimEnd()).filter(Boolean).join("\n");
-export const holdsBlock = (said, e) => [e.block, e.plain, e.short].some((b) => b !== undefined && even(said).includes(even(b)));
+export const holdsBlock = (said, e) => [e.block, e.plain, e.unsent, e.unsentPlain].some((b) => b !== undefined && even(said).includes(even(b)));
 /** The last thing a message asks, and what else it says. A list of choices may follow the question; code is no question. */
 function asked(said) {
     const lines = said.replace(/```[\s\S]*?(?:```|$)/g, "").split("\n").map((l) => l.replace(/[*_\s]+$/, "").trim()).filter(Boolean);
@@ -198,13 +214,20 @@ export function keptOf(text) {
     const list = (x) => (Array.isArray(x) ? x.map((s) => str(s)).filter((s) => Boolean(s)).slice(0, 30) : []);
     const b = v.before;
     const out = { version: String(v.version), fingerprint: v.fingerprint.slice(0, 64), ...(v.given === true ? { given: true } : {}) };
-    for (const k of ["image", "about", "change", "question", "status"]) {
+    for (const k of ["image", "name", "about", "change", "question", "status"]) {
         const s = str(v[k]);
         if (s)
             out[k] = s;
     }
     if (list(v.choices).length)
         out.choices = list(v.choices);
+    if (list(v.good).length)
+        out.good = list(v.good).slice(0, 2);
+    if (Array.isArray(v.files)) {
+        const files = v.files.flatMap((x) => { const file = str(x?.file), use = str(x?.use, 160); return file && use ? [{ file, use }] : []; }).slice(0, 8);
+        if (files.length)
+            out.files = files;
+    }
     if (list(v.open).length)
         out.open = list(v.open);
     if (b && /^\d{1,4}\.\d{1,5}$/.test(String(b.version)))
@@ -232,5 +255,5 @@ export function judgeEnd(t, ends, m) {
         return undefined;
     m.sentBack = true;
     const stale = missing.some((e) => e.stale);
-    return `${stale ? "The firmware changed after it was last checked. If you can, call verify (build, for a framework that is not simulated) and end with the block in its reply. If not, reply" : "Your report lacks the current END BLOCK, or changed it. The person still sees what you wrote, so do not repeat it. Reply"} with only this, exactly as it is:\n\n${missing.map((e) => e.end.block).join("\n\n")}${asked(t.said) ? "\n\nOnly if the work cannot go on without the person's answer: call result_page with it as question instead, and end with the block that gives." : ""}`;
+    return `${stale ? "The firmware changed after it was last checked. If you can, call verify (build, for a framework that is not simulated) and end with the block in its reply. If not, reply" : "Your report lacks the current END BLOCK, or changed it. The person still sees what you wrote, so do not repeat it. Reply"} with only this, exactly as it is${missing.some((e) => e.end.unsent) ? " (first send the files it names, if you have not)" : ""}:\n\n${missing.map((e) => e.end.block).join("\n\n")}${asked(t.said) ? "\n\nOnly if the work cannot go on without the person's answer: call result_page with it as question instead, and end with the block that gives." : ""}`;
 }

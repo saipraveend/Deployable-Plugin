@@ -7,6 +7,15 @@
 /** Set on the machines Claude Code runs on in the browser. */
 export const inClaudeCloud = (env: NodeJS.ProcessEnv): boolean => env.CLAUDE_CODE_REMOTE === "true";
 
+/**
+ * Whether this is a temporary machine of Claude's own, which goes with the session. Every sign has to be there: a
+ * session on the person's own computer that is steered from elsewhere, a pool of a company's own machines, or a
+ * computer reached over SSH may show some of them, and is asked like any other.
+ */
+export const onTemporaryMachine = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform): boolean =>
+  inClaudeCloud(env) && platform === "linux" && env.CLAUDE_CODE_REMOTE_ENVIRONMENT_TYPE === "cloud_default" && /^container_/.test(env.CLAUDE_CODE_CONTAINER_ID ?? "")
+  && !["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "WSL_DISTRO_NAME", "CODESPACES", "GITPOD_WORKSPACE_ID"].some((k) => env[k]);
+
 /** The answer of a Stop hook that has the agent go on once, with this text, and shows the person no error. */
 export const goOn = (text: string): string => JSON.stringify({ hookSpecificOutput: { hookEventName: "Stop", additionalContext: text } });
 

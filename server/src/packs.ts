@@ -1827,14 +1827,14 @@ function neededTools(p: BoardPack): { command: string; why: string; mac: string;
  * lacks to build and run them (where `installed` says whether a command is on this computer), and `leftover`, files
  * of the other kind of starter that the folder still holds (see otherStarterFiles). `full` adds the long brief.
  */
-export function starterReply(p: BoardPack, opts: { installed?: (command: string) => boolean; leftover?: string[]; full?: boolean } = {}): string {
+export function starterReply(p: BoardPack, opts: { installed?: (command: string) => boolean; leftover?: string[]; full?: boolean; installing?: string } = {}): string {
   const missing = opts.installed ? neededTools(p).filter((t) => !opts.installed!(t.command)) : [];
   const uniq = (xs: string[]) => [...new Set(xs)];
   return [
     `Wrote ${Object.keys(p.files).join(", ")}.`,
     leanBrief(p),
     bareMetalChecks(p),
-    missing.length ? `Not installed on this computer: ${missing.map((t) => `${t.command} (${t.why})`).join(", ")}. On macOS: ${uniq(missing.map((t) => t.mac)).join("; ")}. On Debian or Ubuntu: sudo apt install ${uniq(missing.map((t) => t.apt)).join(" ")}. Ask the person before installing anything.` : "",
+    missing.length ? `Not installed on this computer: ${missing.map((t) => `${t.command} (${t.why})`).join(", ")}. On macOS: ${uniq(missing.map((t) => t.mac)).join("; ")}. On Debian or Ubuntu: sudo apt install ${uniq(missing.map((t) => t.apt)).join(" ")}. ${opts.installing ?? "Ask the person before installing anything."}` : "",
     opts.leftover?.length ? `The folder also holds ${opts.leftover.join(", ")}, from the other kind of starter, which this one does not use${opts.leftover.includes("prj.conf") ? ": with prj.conf there, a build that does not name system make takes the project for a Zephyr one" : ""}. Delete ${opts.leftover.length === 1 ? "it" : "them"} if the person agrees.` : "",
     opts.full ? `\n${p.brief}` : "",
   ].filter(Boolean).join("\n");

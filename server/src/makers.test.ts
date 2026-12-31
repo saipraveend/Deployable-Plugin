@@ -4,10 +4,9 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { catalogue, readShipped, type ShippedBoards } from "./boards.js";
 import { Knowledge } from "./knowledge.js";
-import { canAsk, howToAdd, makerLine, makerOf, MAKERS, pluginOf, sourcesOf, withChip, ZEPHYR } from "./makers.js";
+import { canAsk, howToAdd, makerOf, MAKERS, pluginOf, sourcesOf, withChip, ZEPHYR } from "./makers.js";
 
 const read = (f: string) => readFileSync(path.resolve(f), "utf8");
-const none = () => false;
 
 describe("the chip makers' own servers", () => {
   // The boards are found beside the connector, so the tests stand where it does: they need no Zephyr on this computer.
@@ -84,37 +83,6 @@ describe("the chip makers' own servers", () => {
   });
 
   it("the catalogue the tests read is there", () => { expect(catalogue()?.boards.size).toBeGreaterThan(1000); });
-});
-
-describe("what a plan says of the chip's maker", () => {
-  let home: string;
-  beforeAll(() => { home = mkdtempSync(path.join(os.tmpdir(), "makers-")); });
-  afterAll(() => rmSync(home, { recursive: true, force: true }));
-
-  it("is one line, once for each maker on a computer", async () => {
-    const first = await makerLine(home, "nrf52840dk/nrf52840", none);
-    expect(first).toContain("THE CHIP'S MAKER: Nordic Semiconductor");
-    expect(first).toContain("/plugin install nordic-docs@deployable");
-    expect(first).toContain("claude.ai/customize/connectors");
-    expect(first).toContain("Nothing waits for it.");
-    expect(first.trim().split("\n")).toHaveLength(1);
-    expect(await makerLine(home, "nrf52dk/nrf52832", none)).toBe("");
-    expect(await makerLine(home, "ek_ra6m4", none)).toContain("knowledge_search with connect: true");
-    expect(await makerLine(home, "ek_ra8m1", none)).toBe("");
-    if (process.platform !== "win32") expect(statSync(path.join(home, "makers-said.json")).mode & 0o777).toBe(0o600);
-  });
-
-  it("is not said where the server is connected, or the maker has none", async () => {
-    expect(await makerLine(home, "esp32c3_devkitm", () => true)).toBe("");
-    expect(await makerLine(home, "rpi_pico", none)).toBe("");
-    expect(await makerLine(home, "", none)).toBe("");
-  });
-
-  it("is said again where its mark cannot be read, and never fails a plan", async () => {
-    writeFileSync(path.join(home, "makers-said.json"), "not json");
-    expect(await makerLine(home, "nrf52840dk", none)).toContain("Nordic");
-    expect(await makerLine(path.join(home, "makers-said.json", "in-a-file"), "nrf52840dk", none)).toBe("");
-  });
 });
 
 describe("connecting a maker's server once the person agrees", () => {

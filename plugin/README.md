@@ -25,7 +25,8 @@ Each was typed into Claude Code with this plugin and passed its checks **in simu
    yet, so run it on simulated pins.*
 3. *Write an Arduino sketch that shows a countdown from 10 on a 128x64 OLED and lights a ring of 12 LEDs one by one as it runs.*
 
-There is no command to learn. `/deployable:start` gives you a first example.
+There is no command to learn. `/deployable:start` gives you a first example. Claude builds freely and asks only when it matters; say
+"change settings" for strict requirements, or to leave every design choice to it.
 
 ## What works where
 
@@ -53,7 +54,8 @@ You need Node.js 20 or newer, `git`, `curl` and a C compiler (`gcc`).
 - A local server (`server/`, readable JavaScript, started with Node.js). It listens on no port and talks only to the Claude Code that
   started it. It runs your project's build scripts and program **on your
   computer, with your rights and no sandbox**. Use it on projects you trust.
-- **Large downloads only after you say yes**, once for each computer, into `~/.deployable`. No administrator rights.
+- **On your computer, large downloads only after you say yes**, once, into `~/.deployable`. No administrator rights. In a Claude cloud
+  session you are not asked: they go to a temporary machine, not to your computer.
 
 | What | From | Version, and how it is checked |
 |---|---|---|

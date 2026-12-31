@@ -73,7 +73,8 @@ int main(void)
   check(`${name}: the program can be tried on the page, and the checks pass there too`, /TRY IT: the page now runs/.test(v.text + page.text) && !/came out differently/.test(v.text + page.text) && existsSync(path.join(dir, ".deployable", "live.js")), v.text + page.text);
   const one = /^FIRMWARE FOR THE PERSON: (.+\.html)$/m.exec(v.text)?.[1], html = one ? readFileSync(one, "utf8") : "";
   check(`${name}: one page has the program to try, the firmware and what it takes on the chip`, html.includes("globalThis.DEPLOYABLE_LIVE = {") && html.includes('id="ld-go"') && /Program memory[\s\S]*Working memory/.test(html) && /For Nucleo G431RB/.test(html), `${one}\n${v.text}`);
-  check(`${name}: the reply says what each kind of computer needs`, /ON ANY COMPUTER: |- Windows: [\s\S]*- Mac: [\s\S]*- Linux: /.test(v.text), v.text);
+  const stuck = await call("result_page", { stuck: "unknown" }), loading = /ON ANY COMPUTER: |- Windows: [\s\S]*- Mac: [\s\S]*- Linux: /;
+  check(`${name}: what each kind of computer needs is said only where the person is stuck`, loading.test(stuck.text) && /one next step only/.test(stuck.text) && !loading.test(v.text + page.text), stuck.text);
   check(`${name}: Renode traces the chip's registers`, /The image wrote registers of: .*GPIO/.test(page.text), page.text);
 });
 
@@ -87,7 +88,7 @@ const light = () => session("light", async (call, cwd) => {
   check("light: a wrong figure fails, and the page is not pushed", /FAILED \(1\)\n- twice a second:/.test(bad.text) && /no need to show it now/.test(bad.text) && /PASSED \(0\)/.test(bad.text), bad.text);
   const v = await call("verify", ask(500));
   check("light: no plan is wanted, and what was not checked is said", /PASSED \(1\)\n- twice a second:/.test(v.text) && /NOT CHECKED \(1\)\n- over Wi-Fi/.test(v.text) && /MODE: light/.test(v.text) && !/call plan|requirements? pass/.test(v.text), v.text);
-  check("light: the reply ends with the END BLOCK, made from the record", /\nEND BLOCK[^\n]*\n## blink v1\.0: ready to try\n[\s\S]*Tested in simulation, not on a real board\.[\s\S]*blink-v1\.0\.html[\s\S]*\*\*Checks:\*\* 1 passed · 0 failed · 1 needs a real board \(over Wi-Fi\)[\s\S]*\*\*Next:\*\* [^\n]+$/.test(v.text), v.text);
+  check("light: the reply ends with the END BLOCK, made from the record, and with no table", /\nEND BLOCK[^\n]*\n## Blink v1\.0: ready to try\nTested in simulation, not on a real board\.\n\n\*\*Next:\*\* open [^\n]*blink-v1\.0\.html[^\n]*\n\*\*Checks:\*\* 1 passed · 0 failed · 1 needs a real board \(over Wi-Fi\) *\n\*\*Keep:\*\* [^\n|]+$/.test(v.text), v.text);
 });
 
 const bareMetal = () => session("bare metal", async (call, cwd, client) => {
