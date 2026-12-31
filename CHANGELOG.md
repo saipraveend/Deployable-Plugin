@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.11.0 (2026-12-31)
 
 - Reports end with one block made from the recorded results: version, status, files, checks and the next step. It says "confirmed on
   your board" only for what was shown there.
@@ -11,6 +11,8 @@
 - **You are asked before large downloads**, once for each computer.
 - Python packages for Zephyr are one version each, held to a SHA-256. Adafruit's libraries are checked against their commits.
 - The server ships as readable files instead of one minified file.
+- The bench over HTTP, its model relay and its shared pages are no longer in the plugin: it talks only to the Claude Code that started it.
+  Whoever ran them from the plugin folder builds them from this repository with `npm run bench`.
 - Tools have titles. `plugin.json` names the servers contacted, support and privacy.
 - Tried on a real board: Arduino GIGA R1 with the GIGA Display Shield, loaded from the page on Windows 11 in Chrome.
 

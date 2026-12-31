@@ -15,8 +15,7 @@ is sandboxed.
   `make`, PlatformIO, ESP-IDF and `cargo` builds run whatever those projects say. A project is therefore as trusted
   as anything you would run `make` in. For a repository you do not trust, use a container or a virtual machine.
 - **Tools that act on a device, or record your word, are marked so that Claude Code asks you each time**, whatever
-  permission mode the agent is in: `flash`, `serial_capture`, `requirement_witness` (and `scpi_write` and
-  `serial_record` in the bridge mode). The asking is done by Claude Code, not by Deployable: another client that
+  permission mode the agent is in: `flash`, `serial_capture`, `requirement_witness`, `setup`. The asking is done by Claude Code, not by Deployable: another client that
   ignores the mark would not ask. The plugin's `build` tool has no test action, so a build cannot program a board.
 - The emulators (QEMU, Renode) run firmware images inside the emulator, not as programs of this computer.
 
@@ -94,10 +93,7 @@ ignores the mark on the tool would not ask. The small downloads below (chip data
   passwords, keys or tokens are shown as "(hidden)", by name only. The same is done where a build's summary, error
   line or last log lines quote such a value, on the page and in `report.md`. A secret under a name that does not
   say so is not recognised: read the page before you share it.
-- Nothing else: no telemetry, and no model calls in the plugin's stdio mode. The model relay in `llm.ts` exists only
-  in the self-hosted bridge mode (`deployable-connector.cjs` without `--stdio`), with a key the bench's owner sets.
-  That mode takes its token from `DEPLOYABLE_BRIDGE_TOKEN` or `~/.deployable/bridge-token`, never from the command
-  line, and prints it only to a terminal.
+- Nothing else: no telemetry and no calls to a model. The plugin's server listens on no port.
 
 ## Where state is kept, and how to delete it
 
@@ -116,6 +112,13 @@ ignores the mark on the tool would not ask. The small downloads below (chip data
   - `workspaces/.experience/`: `lessons.json`, the settings lines that fixed a board build (shown to later projects
     on that board as data; values of settings named like passwords, keys or tokens are not kept), and `pending/`,
     the last failed board build of each project. `DEPLOYABLE_STATE_DIR` names another folder for these.
-  - `knowledge.json`, `bridge-token`: yours, if you made them.
+  - `knowledge.json`: yours, if you made it.
   Delete `~/.deployable/workspaces/.experience` to forget the lessons, or all of `~/.deployable` to remove
   everything Deployable keeps outside your projects. It is made again when needed.
+
+## The bench in this repository
+
+This repository also holds a bench over HTTP for a Deployable studio (`server/src/cli.ts`, `bridge.ts`, `llm.ts`). It is not in the
+plugin and nothing in the plugin starts it; `npm run bench` builds it into `dist/bench`. It takes its token from
+`DEPLOYABLE_BRIDGE_TOKEN` or `~/.deployable/bridge-token`, never from the command line, and prints it only to a terminal. It passes
+requests to models on to openrouter.ai only where its owner has set a key.

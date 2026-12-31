@@ -1,14 +1,36 @@
 /** The bench over HTTP: who may use it, and one MCP server for each request. Claude Code uses it over stdin and stdout instead (cli.ts). */
-import { createServer,type IncomingMessage,type Server,type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import path from "node:path";
+import { readFileSync } from "node:fs";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { Devices } from "./device.js";
-import { paidModels,relayChat,stepModels } from "./llm.js";
-import { SESSION_PREFIX,sessionOk,sessionExpired } from "./session.js";
-import { readShare } from "./share.js";
+import { paidModels, relayChat, stepModels } from "./llm.js";
+import { SESSION_PREFIX, sessionOk, sessionExpired } from "./session.js";
+import { createShare, readShare } from "./share.js";
 import { WorkspaceStore } from "./workspace.js";
-import { BENCH_PROTOCOL,BRIDGE_VERSION,buildMcp,modelRanking,type BridgeOptions } from "./server.js";
+import { BENCH_PROTOCOL, BRIDGE_VERSION, buildMcp, type BridgeOptions } from "./server.js";
+
+export interface BenchOptions extends BridgeOptions {
+  /** An OpenRouter key held by the bench. When set, /llm/v1/chat/completions relays requests for free models with it, so the studio needs no key of its own. */
+  modelKey?: string;
+  /** The studio's address, sent to OpenRouter as the referring app. */
+  studio?: string;
+}
+
+/**
+ * The free models in the order measured on this bench (kept in model-ranking.json beside the workspace), shared with the
+ * studio so every browser starts from what was measured rather than from a guess. Model ids only.
+ */
+export function modelRanking(workspaceDir: string): { ranking?: { requirements: string[]; code: string[]; at: string } } {
+  try {
+    const r = JSON.parse(readFileSync(path.join(path.dirname(workspaceDir), "model-ranking.json"), "utf8")) as { requirements?: unknown; code?: unknown; at?: unknown };
+    const ids = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && /^[\w./:-]{3,100}$/.test(x)).slice(0, 12) : []);
+    return { ranking: { requirements: ids(r.requirements), code: ids(r.code), at: String(r.at ?? "") } };
+  } catch {
+    return {};
+  }
+}
 
 /** The bench token itself, or a short-lived pass signed with it (see session.ts). */
 /**
@@ -63,12 +85,17 @@ async function readBody(req: IncomingMessage, limit = 64 * 1024 * 1024): Promise
   return chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : undefined;
 }
 
-export function createBridge(given: BridgeOptions): Server {
+export function createBridge(given: BenchOptions): Server {
   // An empty token would let anyone who reaches the port build and flash: refused rather than served.
   if (!given.token || given.token.trim().length < 8) throw new Error("The bench needs a token of at least 8 characters (an empty one would accept every caller).");
   // One store and one set of device data for the life of the bridge: every request builds its own MCP server, and
   // must not read the vendor's files again or start a second download of them.
-  const opts = { ...given, devices: (given as { devices?: Devices }).devices ?? new Devices(path.join(path.dirname(given.workspaceDir), "devices")) } as BridgeOptions;
+  const opts = { ...given, devices: (given as { devices?: Devices }).devices ?? new Devices(path.join(path.dirname(given.workspaceDir), "devices")) } as BenchOptions;
+  opts.share = async (dir, title) => {
+    const id = await createShare(opts.workspaceDir, dir, title);
+    const host = opts.host === "0.0.0.0" ? "127.0.0.1" : opts.host === "::" ? "::1" : opts.host;
+    return `${opts.publicUrl ?? `http://${host.includes(":") ? `[${host}]` : host}:${opts.port}`}/r/${id}`;
+  };
   const store = new WorkspaceStore(opts.workspaceDir, opts.mounts);
   // Build folders of projects left idle are cleared, at start and once a day, so the disk does not fill.
   const keepDays = Number(process.env.BENCH_KEEP_BUILD_DAYS ?? 14);

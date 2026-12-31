@@ -235,7 +235,7 @@ can never hold anything the source does not. [CONTRIBUTING.md](../CONTRIBUTING.m
 session opened on this repository has the skill too. Opening this repository in Claude Code asks before starting
 its own copy of the server (`.mcp.json`).
 
-The self-hosted bridge mode (the same file without `--stdio`) takes its token from `DEPLOYABLE_BRIDGE_TOKEN`, or
+The bench over HTTP is not part of the plugin: `npm run bench` builds it into `dist/bench`. It takes its token from `DEPLOYABLE_BRIDGE_TOKEN`, or
 makes one in `~/.deployable/bridge-token`; it is not accepted on the command line, and is printed only to a
 terminal. A relative `mcpJson` path in `knowledge.json` is read from that file's own folder.
 

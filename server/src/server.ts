@@ -1,56 +1,55 @@
 import { createHash } from "node:crypto";
-import { existsSync,readFileSync,realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { BUILD_SYSTEMS,buildFailureKind,detectToolchains,ensureRenode,ensureZephyr,findZephyr,prepareZephyr,renodeOnPath,toolchainEnv,toolchainProblem,which,zephyrBoard,zephyrBoardNames,zephyrRoot,zephyrVersion } from "./build.js";
+import { BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, findZephyr, prepareZephyr, renodeOnPath, toolchainEnv, toolchainProblem, which, zephyrBoard, zephyrBoardNames, zephyrRoot, zephyrVersion } from "./build.js";
 import { SETUP_NEEDED, agreeToDownloads, askFirst, downloadsAgreed } from "./agree.js";
 import { Devices } from "./device.js";
-import { findExamples,recordExamples,scoreExamples } from "./examples.js";
-import { STEP_NAME,stepName,addRequirement,canvasState,clearChecked,fingerprint,linkEvidence,readChecked,readEvidence,readEvidenceOutput,readRequest,readRequirements,recordEvidence,removeCanvasFile,removeRequirement,replaceRequirements,sameRequest,readCanvasText,writeCanvasText,writeChecked,writeReport,writeRequest,type Evidence,type Link } from "./canvas.js";
-import { asked,carries,checkRequirements,figureNotes,FIGURE_LANGUAGES,figureOfValue,parseStated,readSource,sourceRefs,withQuotes } from "./rules.js";
-import { RECORD_LIMIT_BYTES,checkSignals,lineText,missingSignals,pinsOfDts,pinsText,runPinNames,runSignals,signalLines,timelineText,type CheckResult,type BoardPins,type RunAsk,type SignalCheck,type SignalRun,type Stimulus } from "./signals.js";
+import { findExamples, recordExamples, scoreExamples } from "./examples.js";
+import { STEP_NAME, stepName, addRequirement, canvasState, clearChecked, fingerprint, linkEvidence, readChecked, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeCanvasFile, removeRequirement, replaceRequirements, sameRequest, readCanvasText, writeCanvasText, writeChecked, writeReport, writeRequest, type Evidence, type Link } from "./canvas.js";
+import { asked, carries, checkRequirements, figureNotes, FIGURE_LANGUAGES, figureOfValue, parseStated, readSource, sourceRefs, withQuotes } from "./rules.js";
+import { RECORD_LIMIT_BYTES, checkSignals, lineText, missingSignals, pinsOfDts, pinsText, runPinNames, runSignals, signalLines, timelineText, type CheckResult, type BoardPins, type RunAsk, type SignalCheck, type SignalRun, type Stimulus } from "./signals.js";
 import { contactSheet } from "./screen.js";
-import { editorFiles,openSteps,uf2Drives,writeEditorFiles,zipProject } from "./editor.js";
+import { editorFiles, openSteps, uf2Drives, writeEditorFiles, zipProject } from "./editor.js";
 import { sketchOf } from "./sketch.js";
-import { compareRuns,differencesText,existingText,isProject,memoryOf,memoryText,projectsIn,readBaseline,readExisting,writeBaseline,type Difference } from "./existing.js";
-import { isEmulatedBoard,writeResultPage,writeSignals } from "./page.js";
-import { lightReport,modeLine,modeOf,noteAtBoard,readAtBoard,readLight,sameWords,settingAt,plainNotChecked,plainSays,setMode,writeLight,type LightRecord,type Mode,type Setting } from "./light.js";
+import { compareRuns, differencesText, existingText, isProject, memoryOf, memoryText, projectsIn, readBaseline, readExisting, writeBaseline, type Difference } from "./existing.js";
+import { isEmulatedBoard, writeResultPage, writeSignals } from "./page.js";
+import { lightReport, modeLine, modeOf, noteAtBoard, readAtBoard, readLight, sameWords, settingAt, plainNotChecked, plainSays, setMode, writeLight, type LightRecord, type Mode, type Setting } from "./light.js";
 import { makeLive } from "./livepage.js";
 import type { LiveAsk } from "./live.js";
-import { RecordingRefused,channelName,readRecording,recordingSignals } from "./recording.js";
-import { declines,partsReadable,personsWords,unaskedKinds } from "./parts.js";
-import { loadSteps,setupFor } from "./loader.js";
-import { boardAbout,buildSignature,firmwareFor,type Firmware,lessonOfBuild,noteBuildFailure,overlayFile,readTarget,traceText,writeTarget } from "./target.js";
-import { Engine,safeArg,type ActionResult } from "./engine.js";
-import { BOARD_PACKS,otherStarterFiles,starterList,starterReply,unknownStarterReply } from "./packs.js";
+import { RecordingRefused, channelName, readRecording, recordingSignals } from "./recording.js";
+import { declines, partsReadable, personsWords, unaskedKinds } from "./parts.js";
+import { loadSteps, setupFor } from "./loader.js";
+import { boardAbout, buildSignature, firmwareFor, type Firmware, lessonOfBuild, noteBuildFailure, overlayFile, readTarget, traceText, writeTarget } from "./target.js";
+import { Engine, safeArg, type ActionResult } from "./engine.js";
+import { BOARD_PACKS, otherStarterFiles, starterList, starterReply, unknownStarterReply } from "./packs.js";
 import { run } from "./exec.js";
 import type { Instrument } from "./scpi.js";
 import { listSerialPorts } from "./serial.js";
-import { experienceStats,hideSecretValues,lessonScope,lessonsBlock,lessonsFor,noteLessonsShown,readLessons,recordRun,scoreShownLessons } from "./experience.js";
-import { advise,recordInGraph,tagLessons } from "./graph.js";
-import { QUERY_CHARS,shortQuery,type Knowledge } from "./knowledge.js";
-import { boundedTrace,canonicalField,leanStimulated,settingsText,warmEmulator } from "./trace.js";
-import { boardsWithChip,catalogue,settleBoard } from "./boards.js";
-import { canAsk,howToAdd,makerLine,makerOf,sourcesOf,withChip } from "./makers.js";
+import { experienceStats, hideSecretValues, lessonScope, lessonsBlock, lessonsFor, noteLessonsShown, readLessons, recordRun, scoreShownLessons } from "./experience.js";
+import { advise, recordInGraph, tagLessons } from "./graph.js";
+import { QUERY_CHARS, shortQuery, type Knowledge } from "./knowledge.js";
+import { boundedTrace, canonicalField, leanStimulated, settingsText, warmEmulator } from "./trace.js";
+import { boardsWithChip, catalogue, settleBoard } from "./boards.js";
+import { canAsk, howToAdd, makerLine, makerOf, sourcesOf, withChip } from "./makers.js";
 import { driverText } from "./drivers.js";
 import { whyNotBuilt } from "./linked.js";
-import { createShare } from "./share.js";
-import { lstat,readFile,realpath,stat } from "node:fs/promises";
-import { artifactsIn,insideProject } from "./workspace.js";
-import { boardLine,filesAreTheirs,placeLine,placeOf,windowsPath } from "./place.js";
-import { changedFilesThisTurn,goOn } from "./claude.js";
-import { STATUS_WORDS,endBlock,endText,judgeEnd,keptOf,keptText,versionFor,type EndBlock,type EndFacts,type EndFile,type Kept,type TurnMemory } from "./ending.js";
-import { LinkRefused,canvasPathForRead,privateDir,readRegular,realInside,within,writeInside,writePrivate } from "./safefs.js";
+import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import { artifactsIn, insideProject } from "./workspace.js";
+import { boardLine, filesAreTheirs, placeLine, placeOf, windowsPath } from "./place.js";
+import { changedFilesThisTurn, goOn } from "./claude.js";
+import { STATUS_WORDS, endBlock, endText, judgeEnd, keptOf, keptText, versionFor, type EndBlock, type EndFacts, type EndFile, type Kept, type TurnMemory } from "./ending.js";
+import { LinkRefused, canvasPathForRead, privateDir, readRegular, realInside, within, writeInside, writePrivate } from "./safefs.js";
 import { boundedTest } from "./bounded.js";
-import { cleanOutput,endOf,plainLine,unmarked } from "./clean.js";
-import { arduinoIsABoard,buildClause,carryOnLines,codeOf,frameworkNamed,frameworkOf,frameworkOfFolder,isZephyrFolder,runsHere,wantsZephyr,written } from "./framework.js";
-import { NOT_SUPPORTED,PRETEND_SENSOR_NAMES,boardToName,contextAsks,hostLimits,installWith,missingToolsLimit,nearBoards,noCompiler,noResultFor,notSupportedText,reachOf,requirementReach,runToolsMissing,unknownBoard,unmodelledInputs,unmodelledInputsText,unmodelledNames,unseenSettings,unseenSettingsText,zephyrInstallLimit,zephyrTreeLimit } from "./support.js";
+import { cleanOutput, endOf, plainLine, unmarked } from "./clean.js";
+import { arduinoIsABoard, buildClause, carryOnLines, codeOf, frameworkNamed, frameworkOf, frameworkOfFolder, isZephyrFolder, runsHere, wantsZephyr, written } from "./framework.js";
+import { NOT_SUPPORTED, PRETEND_SENSOR_NAMES, boardToName, contextAsks, hostLimits, installWith, missingToolsLimit, nearBoards, noCompiler, noResultFor, notSupportedText, reachOf, requirementReach, runToolsMissing, unknownBoard, unmodelledInputs, unmodelledInputsText, unmodelledNames, unseenSettings, unseenSettingsText, zephyrInstallLimit, zephyrTreeLimit } from "./support.js";
 import { qemuMachines } from "./simulate.js";
 import { WorkspaceStore } from "./workspace.js";
-import { building,living,tracing,pageOpened,pageShown,openFile,errorLines,firstErrors,builtFor,chipFits,compilerReason,leftUndecided,witnessQuestion,narrowFacts,openerFor,readRegularTail,briefRun,briefLog } from "./replies.js";
+import { building, living, tracing, pageOpened, pageShown, openFile, errorLines, firstErrors, builtFor, chipFits, compilerReason, leftUndecided, witnessQuestion, narrowFacts, openerFor, readRegularTail, briefRun, briefLog } from "./replies.js";
 
-export const BRIDGE_VERSION = "0.10.1";
+export const BRIDGE_VERSION = "0.11.0";
 /**
  * The protocol this bench speaks. A studio states the number it needs and
  * does not start a run on a bench below it. Raise both together whenever the conductor comes to rely on
@@ -78,17 +77,12 @@ export interface BridgeOptions {
   trace?: boolean;
   /** Existing directories exposed as projects (name -> absolute path). */
   mounts?: Record<string, string>;
-  /**
-   * An OpenRouter key held by the bench. When set, /llm/v1/chat/completions relays requests for free
-   * models with it, so the studio needs no key of its own.
-   */
-  modelKey?: string;
   /** Chip makers' MCP servers, searched for the documentation a run needs (see knowledge.ts). */
   knowledge?: Knowledge;
   /** The file they are kept in, where it is not knowledge.json beside the projects folder. */
   knowledgeFile?: string;
-  /** The studio's address, sent to OpenRouter as the referring app. */
-  studio?: string;
+  /** Publishes a read-only page of a project and gives its link: a bench that serves pages has one (bridge.ts). */
+  share?: (dir: string, title: string) => Promise<string>;
   /** Project used when a tool call names none. Set when the bridge serves a single mounted directory. */
   defaultProject?: string;
   /**
@@ -237,20 +231,6 @@ Request: the person's request is the only source of what the device does. Record
 Canvas: capture what the device must do as requirement cards (requirement_add), each with a verification method and, where output can prove it, an expect pattern. After running a step, attach its evidence with requirement_link. With an expect pattern the bridge decides pass or fail itself by matching the captured output; without one you give a verdict, which is recorded as your judgement. Evidence goes out of date as soon as the sources change, so re-run and re-link after edits. Call canvas to see the current state and report to produce the verification report.
 
 Never describe a requirement as verified on hardware when its evidence came from the build machine or an emulator.`;
-
-/**
- * The free models in the order measured on this bench (kept in model-ranking.json beside the workspace), shared with the
- * studio so every browser starts from what was measured rather than from a guess. Model ids only.
- */
-export function modelRanking(workspaceDir: string): { ranking?: { requirements: string[]; code: string[]; at: string } } {
-  try {
-    const r = JSON.parse(readFileSync(path.join(path.dirname(workspaceDir), "model-ranking.json"), "utf8")) as { requirements?: unknown; code?: unknown; at?: unknown };
-    const ids = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && /^[\w./:-]{3,100}$/.test(x)).slice(0, 12) : []);
-    return { ranking: { requirements: ids(r.requirements), code: ids(r.code), at: String(r.at ?? "") } };
-  } catch {
-    return {};
-  }
-}
 
 export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new WorkspaceStore(opts.workspaceDir, opts.mounts)): McpServer {
   const server = new McpServer({ name: "deployable-bridge", version: BRIDGE_VERSION }, { instructions: opts.lean ? `${LEAN_INSTRUCTIONS} ${placeLine(placeOf())}${settingAt(process.cwd()) === "strict" ? " THIS PROJECT'S deployable.json SETS STRICT MODE: say so in one line, read the skill's references/strict.md, and call plan before writing code." : ""}` : INSTRUCTIONS });
@@ -1542,7 +1522,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
   );
 
   // A link needs a bench serving pages: an agent's own bench on stdio serves none.
-  if (!opts.connector) server.registerTool(
+  const share = opts.share;
+  if (share) server.registerTool(
     "share",
     {
       description: "Publish a read-only snapshot of this project's requirements and evidence as a web page on this bench, and return its link. Anyone with the link can read it; it contains no source code.",
@@ -1552,10 +1533,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     ({ project, title }) =>
       guard(async () => {
         const name = resolve(project);
-        const id = await createShare(opts.workspaceDir, await dirOf(name), title ?? name);
-        const host = opts.host === "0.0.0.0" ? "127.0.0.1" : opts.host === "::" ? "::1" : opts.host;
-        const base = opts.publicUrl ?? `http://${host.includes(":") ? `[${host}]` : host}:${opts.port}`;
-        return text(`${base}/r/${id}`);
+        return text(await share(await dirOf(name), title ?? name));
       }),
   );
 

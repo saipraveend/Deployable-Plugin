@@ -1,16 +1,16 @@
 #!/usr/bin/env node
+// The bench over HTTP, for a Deployable studio. Not part of the plugin: `npm run bench` builds it into dist/bench.
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { stopAllRuns } from "./exec.js";
-import { privateDir, readRegular, writePrivate } from "./safefs.js";
+import { ownFolders } from "./home.js";
+import { readRegular, writePrivate } from "./safefs.js";
 import { Knowledge } from "./knowledge.js";
 import { parseInstrument, type Instrument } from "./scpi.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { createBridge } from "./bridge.js";
-import { BRIDGE_VERSION, buildMcp } from "./server.js";
+import { BRIDGE_VERSION } from "./server.js";
 import { selfTest } from "./selftest.js";
 import { startSimulatedBench } from "./sim.js";
 
@@ -31,16 +31,7 @@ Usage: deployable-bridge [options]
   --instrument <spec>     Bench instrument as name=tcp://host[:port] (repeatable; port defaults to 5025)
   --workspace-dir <dir>   Where projects are written and built (default ~/.deployable/workspaces)
   --knowledge <file>      Chip makers' MCP servers to look documentation up in (default: ~/.deployable/knowledge.json).
-                          Give it before --knowledge-check or --knowledge-probe to check another file
-  --knowledge-check [board] [question]  Connect to the configured vendor servers, show their tools, and run one search
-  --knowledge-probe [board]  Try every vendor tool with the questions a run asks and their argument variants; writes
-                          knowledge-probe.txt beside the knowledge file
-  --stdio                 Speak MCP over stdin/stdout instead of HTTP, for use inside Claude Code,
-                          Claude Desktop, Cursor and other agents. Builds the current directory.
-  --lean                  With --stdio: offer only the tools a firmware request needs, to keep the
-                          model's cost per step low. The Claude Code plugin starts the bridge this way.
-  --mount <name=dir>      Expose an existing directory as a project (repeatable). With --stdio the
-                          current directory is mounted as "default" unless you mount something else.
+  --mount <name=dir>      Expose an existing directory as a project (repeatable)
   --self-test             Check that this machine can build, analyse and emulate real firmware, then exit
   --sim                   Add a simulated oscilloscope and power supply for trying things out
   --no-flash              Refuse to program devices
@@ -72,8 +63,6 @@ async function main() {
     instruments: [] as Instrument[],
     workspaceDir: path.join(home, "workspaces"),
     sim: false,
-    stdio: false,
-    lean: false,
     mounts: {} as Record<string, string>,
     allowFlash: true,
     allowScpiWrite: true,
@@ -89,30 +78,6 @@ async function main() {
     };
     if (a === "-h" || a === "--help") return void process.stdout.write(HELP);
     else if (a === "--self-test") { process.env.DEPLOYABLE_DOWNLOADS ??= "yes"; return void process.exit((await selfTest()) ? 0 : 1); }
-    else if (a === "--knowledge-probe") {
-      const target = argv[i + 1] ?? "STM32G431RB stm32g4-nucleo-g431rb";
-      const file = o.knowledgeFile ?? path.join(home, "knowledge.json");
-      const k = await Knowledge.load(existsSync(file) ? file : undefined, path.join(path.dirname(file), "knowledge-cache"));
-      const report = (await k.probe(target)).join("\n");
-      await k.close();
-      // The report holds the makers' answers to this person's questions: kept for them alone.
-      const out = path.join(path.dirname(file), "knowledge-probe.txt");
-      if (path.dirname(file) === home) await privateDir(home);
-      await writePrivate(out, report + "\n");
-      console.log(report);
-      console.error(`\nSaved to ${out}`);
-      return void process.exit(0);
-    }
-    else if (a === "--knowledge-check") {
-      // deployable-bridge --knowledge-check "<board MCU or id>" "<question>"
-      const target = argv[i + 1] ?? "STM32G431RB stm32g4-nucleo-g431rb";
-      const query = argv[i + 2] ?? "STM32G431RB USART transmit configuration";
-      const file = o.knowledgeFile ?? path.join(home, "knowledge.json");
-      const k = await Knowledge.load(existsSync(file) ? file : undefined, path.join(path.dirname(file), "knowledge-cache"));
-      console.log((await k.check(target, query)).join("\n"));
-      await k.close();
-      return void process.exit(0);
-    }
     else if (a === "--port") o.port = Number(value());
     else if (a === "--host") o.host = value();
     // Refused, not ignored: someone who passes it believes the bridge is using it.
@@ -129,8 +94,6 @@ async function main() {
     else if (a === "--workspace-dir") o.workspaceDir = path.resolve(value());
     else if (a === "--knowledge") o.knowledgeFile = path.resolve(value());
     else if (a === "--sim") o.sim = true;
-    else if (a === "--stdio") o.stdio = true;
-    else if (a === "--lean") o.lean = true;
     else if (a === "--mount") {
       const m = /^([A-Za-z0-9][A-Za-z0-9_-]{0,63})=(.+)$/.exec(value());
       if (!m) throw new Error("--mount expects name=directory");
@@ -143,42 +106,8 @@ async function main() {
   }
   if (!Number.isInteger(o.port) || o.port < 1 || o.port > 65535) throw new Error("Invalid --port");
 
-  // Whoever starts the bench by hand wants what it needs; in an editor or Claude Code the person is asked (setup).
-  if (!o.stdio) process.env.DEPLOYABLE_DOWNLOADS ??= "yes";
-  if (o.stdio) {
-    // stdout carries the protocol, so nothing else may be written to it.
-    if (Object.keys(o.mounts).length === 0) o.mounts.default = process.cwd();
-    const names = Object.keys(o.mounts);
-    if (o.sim) o.instruments.push(...(await startSimulatedBench()).instruments);
-    await ownFolders(home, o.workspaceDir);
-    // Chip makers' knowledge sources, as for a bench: --knowledge <file>, or knowledge.json beside the projects
-    // folder (~/.deployable/knowledge.json). A file that cannot be read is reported and the server starts without it.
-    const knowledgeFile = o.knowledgeFile ?? (existsSync(path.join(path.dirname(o.workspaceDir), "knowledge.json")) ? path.join(path.dirname(o.workspaceDir), "knowledge.json") : undefined);
-    const cache = path.join(path.dirname(o.workspaceDir), "knowledge-cache");
-    const knowledge = await Knowledge.load(knowledgeFile, cache).catch((e: Error) => {
-      console.error(`Knowledge sources not loaded from ${knowledgeFile}: ${e.message.slice(0, 300)}`);
-      return new Knowledge([], cache);
-    });
-    const server = buildMcp({ ...o, defaultProject: names.length === 1 ? names[0] : undefined, noSync: true, connector: true, knowledge });
-    await server.connect(new StdioServerTransport());
-    console.error(`deployable-bridge ${BRIDGE_VERSION} on stdio; projects: ${names.map((n) => `${n}=${o.mounts[n]}`).join(", ")}${knowledge?.list().length ? `; knowledge: ${knowledge.list().map((k) => k.vendor).join(", ")}` : ""}`);
-    // When the session that started this process ends, the builds, simulations and emulators it started end with
-    // it: a background build or a native_sim run left behind would keep a core busy for nothing. Vendor servers the
-    // knowledge look-ups started are closed too. The wait is a few seconds: the SDK closes a vendor server's input,
-    // waits 2 s, sends SIGTERM, waits 2 s more, then SIGKILL, so a stuck one is ended and cannot hold the exit.
-    let quitting = false;
-    const quit = () => {
-      if (quitting) return;
-      quitting = true;
-      stopAllRuns();
-      void Promise.race([knowledge?.close(), new Promise((r) => setTimeout(r, 5000).unref())]).finally(() => process.exit(0));
-    };
-    process.stdin.on("end", quit);
-    process.stdin.on("close", quit);
-    process.on("SIGINT", quit);
-    process.on("SIGTERM", quit);
-    return;
-  }
+  // Whoever starts the bench by hand wants what it needs; the plugin (plugin.ts) asks the person.
+  process.env.DEPLOYABLE_DOWNLOADS ??= "yes";
 
   await ownFolders(home, o.workspaceDir);
   o.token = envToken;
@@ -234,18 +163,6 @@ async function main() {
   const stop = () => { stopAllRuns(); server.close(() => process.exit(0)); };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
-}
-
-/**
- * Deployable's own folder in the person's home, and the folder projects are kept in, for the person alone: lessons,
- * caches, the bridge's token and whole project sources are kept there. A folder made earlier with wider rights is
- * narrowed. A projects folder the person chose elsewhere (--workspace-dir) is made if missing and otherwise left as
- * they set it.
- */
-async function ownFolders(home: string, workspaceDir: string): Promise<void> {
-  await privateDir(home);
-  if (workspaceDir === home || workspaceDir.startsWith(home + path.sep)) await privateDir(workspaceDir);
-  else await mkdir(workspaceDir, { recursive: true, mode: 0o700 });
 }
 
 /**

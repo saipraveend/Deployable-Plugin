@@ -2,7 +2,7 @@
 
 This is about the Deployable plugin for Claude Code. Last changed: 31 December 2026.
 
-**The makers of Deployable collect nothing.** The plugin has no account, no telemetry, no analytics and no server of its own. Nothing
+**The makers of Deployable collect nothing.** The plugin has no account, no telemetry, no analytics and no server of its own on the internet: the one it starts runs on your computer and listens on no port. Nothing
 you type, no code and no result is sent to us.
 
 ## What it keeps, and for how long

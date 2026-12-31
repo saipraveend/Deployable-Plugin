@@ -1,6 +1,6 @@
 {
   "name": "deployable-plugin",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "private": true,
   "description": "Deployable for Claude Code: write, build, run and check firmware from inside your coding agent.",
   "license": "Apache-2.0",
@@ -11,6 +11,7 @@
     "e2e": "node tests/e2e.mjs",
     "boards": "node scripts/boards.mjs",
     "bundle": "node scripts/bundle.mjs && node scripts/notices.mjs node_modules/.bundle-meta.json",
+    "bench": "node scripts/bundle.mjs bench",
     "check": "npm run typecheck && npm test && npm run bundle && npm run skill && claude plugin validate .",
     "skill": "node -e \"const f=require('fs');f.rmSync('.claude/skills/firmware',{recursive:true,force:true});f.cpSync('plugin/skills/firmware','.claude/skills/firmware',{recursive:true})\"",
     "load-esp": "node server/browser/build.mjs",

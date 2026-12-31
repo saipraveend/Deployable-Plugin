@@ -9,7 +9,10 @@ import { copyFileSync, cpSync, mkdirSync, readFileSync, readdirSync, rmSync, sta
 import path from "node:path";
 import ts from "typescript";
 
-const SRC = "server/src", OUT = "plugin/server", LIMIT = 256 * 1024;
+// `node scripts/bundle.mjs bench` writes the bench over HTTP (server/src/cli.ts) into dist/bench instead: not part of the plugin.
+const BENCH = process.argv[2] === "bench";
+const ROOT = BENCH ? "dist/bench" : "plugin", ENTRY = BENCH ? "cli" : "plugin";
+const SRC = "server/src", OUT = `${ROOT}/server`, LIMIT = 256 * 1024;
 const vendorName = (spec) => spec.replace(/^@modelcontextprotocol\/sdk/, "mcp").replace(/\.js$/, "").replace(/[^\w.-]+/g, "-");
 rmSync(OUT, { recursive: true, force: true });
 mkdirSync(`${OUT}/vendor`, { recursive: true });
@@ -17,7 +20,7 @@ mkdirSync(`${OUT}/vendor`, { recursive: true });
 // Its own files, from the entry on.
 const packages = new Set();
 const seen = new Set();
-const todo = ["cli.ts"];
+const todo = [`${ENTRY}.ts`];
 while (todo.length) {
   const file = todo.pop();
   if (seen.has(file)) continue;
@@ -66,12 +69,18 @@ const result = await build({
   } }],
 });
 for (const k of Object.keys(apart)) rmSync(`${OUT}/vendor/${k}.mjs`);
-writeFileSync("node_modules/.bundle-meta.json", JSON.stringify(result.metafile));
+writeFileSync(BENCH ? `${ROOT}/meta.json` : "node_modules/.bundle-meta.json", JSON.stringify(result.metafile));
 
 cpSync(`${SRC}/esp`, `${OUT}/esp`, { recursive: true });
 mkdirSync(`${OUT}/live`);
 copyFileSync("server/live/cpu.c", `${OUT}/live/cpu.c`);
 
+if (BENCH) {
+  for (const f of ["install-zephyr.sh", "install-renode.sh", "zephyr-python.txt", "zephyr-tools.txt", "boards.json", "LICENSE", "NOTICE"]) copyFileSync(`plugin/${f}`, `${ROOT}/${f}`);
+  writeFileSync(`${ROOT}/deployable-bench.cjs`, 'import("./server/cli.mjs").catch((err) => { console.error(err); process.exit(1); });\n');
+  console.log(`${ROOT}: start it with node ${ROOT}/deployable-bench.cjs`);
+  process.exit(0);
+}
 const files = readdirSync("plugin", { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => path.join(f.parentPath ?? f.path, f.name));
 const large = files.filter((f) => statSync(f).size >= LIMIT);
 if (large.length) throw new Error(`Over ${LIMIT / 1024} KB, which the plugin directory holds for a reviewer: ${large.map((f) => `${f} (${statSync(f).size})`).join(", ")}`);

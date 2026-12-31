@@ -1,8 +1,8 @@
 {
   "name": "deployable",
   "displayName": "Deployable",
-  "version": "0.10.1",
-  "description": "Write, build, run and check firmware from inside your coding agent. Requirements are held to your own words, the code is built and run on simulated pins or an emulated chip, and each requirement is reported with what showed it.",
+  "version": "0.11.0",
+  "description": "Tell Claude what your device should do, and see it run before you touch a board. Deployable runs Zephyr projects and Arduino sketches on simulated pins, measures the timings you named, and says what passed, what failed and what was not checked. You get a page to try the program on, and a firmware file for your board when you name one.",
   "author": {
     "name": "Saipraveen (Deployable)"
   },

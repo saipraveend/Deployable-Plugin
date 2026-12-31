@@ -50,7 +50,8 @@ You need Node.js 20 or newer, `git`, `curl` and a C compiler (`gcc`).
 
 ## What it runs, downloads and contacts
 
-- A local server (`server/`, readable JavaScript, started with Node.js). It runs your project's build scripts and program **on your
+- A local server (`server/`, readable JavaScript, started with Node.js). It listens on no port and talks only to the Claude Code that
+  started it. It runs your project's build scripts and program **on your
   computer, with your rights and no sandbox**. Use it on projects you trust.
 - **Large downloads only after you say yes**, once for each computer, into `~/.deployable`. No administrator rights.
 
@@ -66,8 +67,6 @@ You need Node.js 20 or newer, `git`, `curl` and a C compiler (`gcc`).
 | Fonts on the page | fonts.googleapis.com, fonts.gstatic.com | Not checked |
 | Chip questions, only if you agree | api.renesas.com, ai.microchip.com, api.microchip.com | - |
 
-- The server's code also has a mode for running it by hand as a shared bench (started without `--stdio`), with a model relay to
-  openrouter.ai that uses the bench owner's own key. The plugin never starts that mode.
 - Two hooks call the plugin's own local server: one after its tools, one when Claude ends a reply about firmware, so that the summary
   matches the recorded results. They do nothing in other chats.
 - Programming a board and reading its serial port ask you every time.

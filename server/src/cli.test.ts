@@ -10,6 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 // with a home of its own, so nothing of this machine's ~/.deployable is read or written.
 let dir = "";
 let cli = "";
+let plugin = "";
 const homes: string[] = [];
 const home = async () => { const h = await mkdtemp(path.join(dir, "home-")); homes.push(h); return h; };
 const env = (h: string, extra: Record<string, string> = {}) => {
@@ -38,7 +39,9 @@ async function banner(h: string, extra: Record<string, string> = {}): Promise<st
 beforeAll(async () => {
   dir = await mkdtemp(path.join(os.tmpdir(), "deployable-cli-"));
   cli = path.join(dir, "cli.cjs");
+  plugin = path.join(dir, "plugin.cjs");
   await build({ entryPoints: [path.resolve("server/src/cli.ts")], bundle: true, platform: "node", format: "cjs", target: "node20", external: ["serialport"], outfile: cli, logLevel: "silent" });
+  await build({ entryPoints: [path.resolve("server/src/plugin.ts")], bundle: true, platform: "node", format: "cjs", target: "node20", external: ["serialport"], outfile: plugin, logLevel: "silent" });
 }, 120_000);
 afterAll(async () => { await rm(dir, { recursive: true, force: true }); });
 
@@ -88,7 +91,7 @@ describe("the knowledge check", () => {
     const h = await home();
     await mkdir(path.join(h, "data"));
     await writeFile(path.join(h, "data", "knowledge.json"), JSON.stringify({ sources: [{ id: "other", vendor: "FromDataFolder", appliesTo: "^stm32", url: "https://127.0.0.1:9/mcp" }] }));
-    const r = spawnSync(process.execPath, [cli, "--knowledge-check", "STM32G431RB"], { env: env(h), encoding: "utf8", timeout: 60_000 });
+    const r = spawnSync(process.execPath, [plugin, "--knowledge-check", "STM32G431RB"], { env: env(h), encoding: "utf8", timeout: 60_000 });
     expect(r.status).toBe(0);
     expect(r.stdout).toMatch(/No source covers "STM32G431RB"\. Configured: none/);
     expect(r.stdout + r.stderr).not.toMatch(/FromDataFolder/);

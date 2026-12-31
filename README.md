@@ -8,7 +8,7 @@
 
 **On a real board:** an Arduino GIGA R1 with its Display Shield, loaded from the page Deployable made, on Windows 11 in Chrome. The light, the screen, touch and restarting after unplugging all worked. It is the only board tried so far.
 
-Beta 0.10.1 · in your browser, or on Linux and Windows with WSL · free and open source, [Apache-2.0](LICENSE)
+Beta 0.11.0 · in your browser, or on Linux and Windows with WSL · free and open source, [Apache-2.0](LICENSE)
 
 ## Start
 

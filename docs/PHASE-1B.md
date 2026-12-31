@@ -9,9 +9,9 @@ Rules read on 31 December 2026: [submit](https://claude.com/docs/plugins/submit)
 
 | | Before | Now |
 |---|---|---|
-| Server | One minified file, 2.1 MB | `plugin/server/`: one readable file for each of 66 source files, with comments; npm packages unminified in `vendor/`; the ESP32 page's script in `esp/` |
+| Server | One minified file, 2.1 MB | `plugin/server/`: one readable file for each source file (63 now), with comments; npm packages unminified in `vendor/`; the ESP32 page's script in `esp/` |
 | Largest file | 2.1 MB | 251 KB (the limit is 256 KB; the build stops above it) |
-| Files in the plugin | 102 | 200 (limit 512) |
+| Files in the plugin | 102 | 195 (limit 512) |
 | Start | `deployable-connector.cjs` | The same path, now a few lines that load `server/` |
 
 Still not readable as text: 6.6 KB of WebAssembly (the page's processor; its source ships as `server/live/cpu.c`), and Espressif's helper
@@ -25,7 +25,11 @@ programs for each ESP32, which are chip code from their own npm package.
 - Loading an ESP32, both ways, against a pretend chip: every byte sent is identical, and both end "checked".
 - Start-up time: no measurable difference. It starts on Node 20, and Node 20 and 22 build the same files.
 
-**Changed on purpose afterwards:** the `setup` tool, two or three descriptions that mention it, titles for all tools, and checks on downloads.
+**Changed on purpose afterwards:** the bench over HTTP and its model relay left the plugin (they are built outside it with `npm run bench`), the `setup` tool, two or three descriptions that mention it, titles for all tools, and checks on downloads.
+
+**0.11.0, without the bench.** Compared once more with the commit before: every tool definition (20, 49 and 47 tools), the replies, the
+hook's reply and the pages are the same, but for the version number, times and compile order. Four server files left the plugin
+(`bridge`, `llm`, `session`, `share`). `--port`, `--host` and the other bench options are refused there.
 
 An ESP32 page is now about 160 KB larger, because its script is readable.
 
@@ -54,9 +58,8 @@ safety scan and a policy review, which cannot be run from here.
 2. The server is a Node program, which the validator does not read through, so a person will review it.
 3. It runs the project's own build scripts and program without a sandbox.
 4. The WebAssembly and chip code named above.
-5. The hand-started bench mode in the same code, with its relay to openrouter.ai. The plugin never starts it.
-6. The policy asks for a testing account with sample data. Deployable has no accounts; the example prompts need none.
-7. The privacy, support and documentation links work once this branch is on `main`.
+5. The policy asks for a testing account with sample data. Deployable has no accounts; the example prompts need none.
+6. The privacy, support and documentation links work once this branch is on `main`.
 
 The seven chip makers' documentation plugins in the marketplace file are separate folders. The directory reads one folder for each
 submission, so they are not part of this one.
@@ -70,9 +73,30 @@ submission, so they are not part of this one.
 | Example prompts | The three in the [plugin's README](../plugin/README.md#try-one-of-these) |
 | Support | https://github.com/saipraveend/deployable-plugin/issues |
 | Privacy | https://github.com/saipraveend/deployable-plugin/blob/main/PRIVACY.md |
-| Note for the reviewer | Needs Linux, WSL or a browser session; no board and no account. The first run asks, then downloads Zephyr (about 1 GB in all). The installers check what they fetch by commit or SHA-256, with the exceptions named in SECURITY.md. Tried on one real board; all else is simulated and labelled so. Independent project, not affiliated with Anthropic. |
 
-`plugin.json` still has its older, shorter description; the form shows that one unless it is replaced by the text above.
+### Note for the reviewer
+
+> **Why it downloads Zephyr.** Deployable checks firmware by building it and running it on simulated pins. The simulator and the drivers
+> come from Zephyr, an open-source operating system for small devices. Zephyr is about 700 MB, so it cannot be shipped inside a plugin.
+> The compiler for a person's board is fetched the same way, only when they name a board.
+>
+> **The user is asked first.** Before the first large download, Claude Code shows the user a question (the `setup` tool, marked as
+> needing the user). Until they say yes (or set
+> `DEPLOYABLE_DOWNLOADS=yes` themselves), the plugin's server does not start an installer. Everything goes into `~/.deployable`, with no
+> administrator rights, and deleting that folder removes it.
+>
+> **What is verified.** Zephyr is checked against one exact commit, and its modules are fetched at the commits that release names. The
+> Python packages Zephyr builds with are fixed versions checked by SHA-256. So are the compilers, the Renode emulator and uv.
+> Adafruit's libraries are checked against fixed commits.
+>
+> **What is not verified.** Python packages that a chip maker's Zephyr module asks for (such as Espressif's image tool), the build tools
+> pip fetches for the few packages that come only as source, chip description files and packs from keil.com, the chip makers and
+> Renode's maker, and the fonts on the page. The description files are read as data and never run.
+>
+> **To try it.** Use Linux, WSL or a browser session. No board, account or key is needed: type any of the three example prompts. The
+> first one takes some minutes, because of the download. The plugin runs the project's own build and program with the user's rights and
+> without a sandbox, as `make` would. One real board was tried (Arduino GIGA R1 with its Display Shield); every other result is a
+> simulation and is labelled so. It is an independent project, not affiliated with Anthropic.
 
 ## Draft data handling answers
 
@@ -87,7 +111,7 @@ The form also asks for a contact email and four acknowledgements, which only the
 
 ## Tested
 
-- 1244 tests passed and 5 skipped; 18 of 18 end-to-end checks.
+- 1248 tests passed and 5 skipped; 18 of 18 end-to-end checks.
 - A clean install by the terminal commands, in an empty home folder on Linux: refused without a yes, then Zephyr with the checked Python
   packages in about a minute on a fast line, a passing simulated run, 1.6 GB on the disk with a Pico 2's compiler.
 - The three example prompts in Claude Code with this plugin: all checks passed in simulation. Before those runs, one round had a wrong test
