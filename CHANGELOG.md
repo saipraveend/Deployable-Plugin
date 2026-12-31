@@ -12,6 +12,7 @@ A shorter, clearer chat.
   line about settings. Say "change settings" when you want them.
 - In a Claude cloud session you are not asked about tool downloads: they go to a temporary machine. On your own computer you are still
   asked once, and the question now says what it is for and how large it is. The tool that asks is called `download_tools` (was `setup`).
+- While the file for your board is still being built, Claude waits for it by itself. It no longer says "not working yet".
 - Everyday names: "Red blink", not red_blink.
 - Our own test cases are no longer in the plugin folder.
 

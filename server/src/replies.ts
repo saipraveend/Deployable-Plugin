@@ -11,7 +11,9 @@ import { DATA_MARK,DATA_NOTE,plainLine,unmarked } from "./clean.js";
  * Work that outlives the tool call that started it, and what this process told the agent about the page, by project
  * folder. Module-wide, so a bench that builds a server per request (HTTP) still finds them.
  */
-export const building = new Map<string, { job: Promise<ActionResult>; board: string; fingerprint: string; result?: ActionResult }>();
+export const building = new Map<string, { job: Promise<ActionResult>; board: string; fingerprint: string; since?: number; result?: ActionResult }>();
+/** How long one call of result_page waits for a board's file, and after how long it is told to the person that it is still being built. */
+export const BUILD_WAIT = { call: 45_000, whole: 10 * 60_000 };
 /** The live board being made for each project's page, for one version of its code and one run. */
 export const living = new Map<string, { job: Promise<string>; key: string; stop: AbortController }>();
 export const tracing = new Map<string, { job: Promise<string>; image: string }>();

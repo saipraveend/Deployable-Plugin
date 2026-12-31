@@ -47,7 +47,7 @@ import { arduinoIsABoard, buildClause, carryOnLines, codeOf, frameworkNamed, fra
 import { NOT_SUPPORTED, PRETEND_SENSOR_NAMES, boardToName, contextAsks, hostLimits, installWith, missingToolsLimit, nearBoards, noCompiler, noResultFor, notSupportedText, reachOf, requirementReach, runToolsMissing, unknownBoard, unmodelledInputs, unmodelledInputsText, unmodelledNames, unseenSettings, unseenSettingsText, zephyrInstallLimit, zephyrTreeLimit } from "./support.js";
 import { qemuMachines } from "./simulate.js";
 import { WorkspaceStore } from "./workspace.js";
-import { building, living, tracing, pageOpened, pageShown, openFile, errorLines, firstErrors, builtFor, chipFits, compilerReason, leftUndecided, witnessQuestion, narrowFacts, openerFor, readRegularTail, briefRun, briefLog } from "./replies.js";
+import { BUILD_WAIT, building, living, tracing, pageOpened, pageShown, openFile, errorLines, firstErrors, builtFor, chipFits, compilerReason, leftUndecided, witnessQuestion, narrowFacts, openerFor, readRegularTail, briefRun, briefLog } from "./replies.js";
 
 export const BRIDGE_VERSION = "0.11.1";
 /**
@@ -1720,8 +1720,8 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     const target = await readTarget(dir), making = building.get(dir);
     const board = r.board ?? (target.board && !isEmulatedBoard(target.board) ? target.board.replace(/_/g, " ") : undefined);
     const lastBuild = fresh.findLast((e) => e.kind === "build");
-    const stopped = making && !making.result && !built && making.fingerprint === now ? `The file for your ${board ?? "board"} is still being built`
-      : step("run")?.state === "bad" && !failed.length ? "It does not build and run yet"
+    const inWork = Boolean(making && !making.result && !built);
+    const stopped = step("run")?.state === "bad" && !failed.length ? "It does not build and run yet"
       : lastBuild && !lastBuild.ok && !r.blocked ? `The build${board ? ` for your ${board}` : ""} fails` : undefined;
     if (ran && !onBoard.length && !boardExtra.length && !needBoard.length) needBoard.push("the whole program");
     if (built && !ran && !onBoard.length && !boardExtra.length && !needBoard.length) needBoard.push("everything it does");
@@ -1746,23 +1746,35 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     const load = !r.way || !r.loads ? undefined : r.way === "usb" || r.way === "esp" ? "button" as const : r.way;
     return {
       title: kept.name ?? readable(path.basename(dir)), version: kept.version, place, stale, ran, built, passed, failed, undecided, needBoard, onBoard, page: { name: reach(one), at: one }, ...(r.live ? { live: true } : {}), ...(keep ? { keep } : {}), ...(more.length ? { more } : {}), ...(kept.good?.length ? { good: kept.good } : {}), ...(undecidedOwn.length ? { undecidedOwn } : {}), ...(boardExtra.length ? { boardExtra } : {}), ...(unlisted ? { unlisted } : {}), ...(tests?.ok ? { ownTests: true } : {}), ...(canTest ? { canTest } : {}),
-      ...(kept.about ? { about: kept.about } : {}), ...(kept.question ? { question: kept.question } : {}), ...(stopped ? { stopped } : {}), ...(board ? { board } : {}),
-      ...(load ? { load } : {}), ...(r.blocked && target.framework === "arduino" ? { otherWay: `open ${reach(path.join(dir, r.sources[0] ?? ""))}${theirs ? "" : " from the zip"} in the Arduino IDE, choose your board and press Upload. ${ide && ide.core !== "arduino:avr" ? `The first time, ${ide.url ? `add ${ide.url} to its additional boards addresses (in Preferences), then ` : ""}install ${ide.core} in its Boards Manager. ` : ""}It replaces the program that is on the board` } : {}), ...(board && !built && !(r.blocked && target.framework === "arduino") && !onBoard.length ? { noFile: true } : {}),
+      ...(kept.about ? { about: kept.about } : {}), ...(kept.question ? { question: kept.question } : {}), ...(stopped ? { stopped } : {}), ...(inWork ? { building: true } : {}), ...(board ? { board } : {}),
+      ...(load ? { load } : {}), ...(r.blocked && target.framework === "arduino" ? { otherWay: `open ${reach(path.join(dir, r.sources[0] ?? ""))}${theirs ? "" : " from the zip"} in the Arduino IDE, choose your board and press Upload. ${ide && ide.core !== "arduino:avr" ? `The first time, ${ide.url ? `add ${ide.url} to its additional boards addresses (in Preferences), then ` : ""}install ${ide.core} in its Boards Manager. ` : ""}It replaces the program that is on the board` } : {}), ...(board && !built && !inWork && !(r.blocked && target.framework === "arduino") && !onBoard.length ? { noFile: true } : {}),
       ...(kept.before ? { since: { version: kept.before.version, ...(kept.change ? { change: kept.change } : {}), reload: !image || image !== kept.before.image } } : {}),
     };
   };
   /** The block for the project as it is now. Where it stood is kept for the next chat. */
   const endOf_ = async (dir: string, r?: Page): Promise<{ end: EndBlock; stale: boolean; question?: string; failed?: string[] }> => {
     const f = await endFacts(dir, r ?? (await writePage(dir))), end = endBlock(f), kept = await versionOf(dir);
-    const { given: was, ...rest } = kept, handed = !["broken", "question"].includes(end.status);
+    const { given: was, ...rest } = kept, handed = !["broken", "building", "question"].includes(end.status);
     // Where no hook tells that the person got it, a version that works counts as given once its block was made.
     const given = was || (handed && !hooksRun);
     if (given && !was) supposedGiven.add(dir);
     await writeKept(dir, { ...rest, ...(given ? { given: true } : {}), status: STATUS_WORDS[end.status], open: [...f.failed.map((x) => `failed: ${x.what}`), ...f.undecided.map((x) => `not decided: ${x}`), ...f.needBoard.map((x) => `to check on the board: ${x}`)] });
     // What failed, also in the version before an edit nobody has checked yet: until a run says otherwise it still fails.
     const light = f.stale ? await readLight(dir) : undefined;
-    const failed = [...f.failed.map((x) => x.what), ...(f.stopped && !/still being built$/.test(f.stopped) ? [f.stopped] : []), ...(light?.checks ?? []).filter((c) => c.says && c.result === "fail").map((c) => `${c.says}${measuredIn(c.text)}`)];
+    const failed = [...f.failed.map((x) => x.what), ...(f.stopped ? [f.stopped] : []), ...(light?.checks ?? []).filter((c) => c.says && c.result === "fail").map((c) => `${c.says}${measuredIn(c.text)}`)];
     return { end, stale: f.stale, ...(f.question ? { question: f.question } : {}), ...(failed.length ? { failed } : {}) };
+  };
+  /** Waits for the board's file, as long as a call may take. What is said in place of a page: to wait on, or what the build came to; nothing where the page can be made. */
+  const boardFile = async (dir: string): Promise<string | undefined> => {
+    const e = building.get(dir);
+    // A build whose end verify has told of already is no news.
+    if (!e || e.result) return undefined;
+    await Promise.race([e.job.catch(() => undefined), new Promise((r) => setTimeout(r, BUILD_WAIT.call).unref())]);
+    const now = building.get(dir), r = now?.result;
+    if (now !== e) return undefined;
+    if (!r) return Date.now() - (e.since ?? 0) > BUILD_WAIT.whole ? undefined : `STILL BEING BUILT: the file for ${e.board}. Nothing is wrong: the first build for a board is slow. Call result_page again now; it waits for it. Do not end the turn, and do not have the person do anything.`;
+    if (e.fingerprint !== (await fingerprint(dir))) return undefined;
+    return r.ok || r.report.startsWith(NOT_SUPPORTED) ? undefined : `BUILD for ${e.board}: FAILED. Call verify: it says why. Fix it, or say in a progress line what stands in the way; then call result_page.`;
   };
   /** What the client's hooks call: after one of these tools ran, and before a turn ends. Not offered to the agent. */
   const turnHook = async (a: Record<string, unknown>): Promise<string> => {
@@ -1791,7 +1803,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     const back = judgeEnd({ said, again: String(a.again) === "true", busy: !["", "[]", "undefined", "null"].includes(String(a.tasks ?? "").trim()) }, ends, turn);
     for (const e of ends) {
       const got = turn.passed.get(e.key) === e.end.block, w = watched.get(e.key)!;
-      if (got && !["broken", "question"].includes(e.end.status)) { const k = await readKept(e.key); if (k && !k.given) await writeKept(e.key, { ...k, given: true }); }
+      if (got && !["broken", "building", "question"].includes(e.end.status)) { const k = await readKept(e.key); if (k && !k.given) await writeKept(e.key, { ...k, given: true }); }
       // Passed on, or already sent back once: it is not asked for again until something changes.
       if (got || (!back && turn.sentBack)) { w.touched = false; w.print = await fingerprint(e.key); }
     }
@@ -1862,7 +1874,9 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
   const buildAsItWas = async (dir: string, board: string, since: number, onOutput?: (chunk: string) => void, system: "zephyr" | "arduino-cli" | "platformio" = "zephyr"): Promise<string> => {
     const sources = await fingerprint(dir);
     const job = engine.buildInBackground(dir, { system, ...(system === "platformio" ? {} : { board }) }, { fingerprint: sources, onOutput });
-    building.set(dir, { job, board, fingerprint: sources });
+    const made: { job: Promise<ActionResult>; board: string; fingerprint: string; since: number; result?: ActionResult } = { job, board, fingerprint: sources, since: Date.now() };
+    void job.then((r) => { made.result = r; }, () => { if (building.get(dir) === made) building.delete(dir); });
+    building.set(dir, made);
     const kept = job.then(async (r): Promise<string> => {
       const used = r.ok ? memoryOf(r.report) : {};
       const b = await readBaseline(dir);
@@ -2218,7 +2232,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
             // Tracked by the engine: build, flash and simulate of this folder wait for it. Its evidence carries the
             // sources it started from. A failure that comes after this reply is still noted for the board's lessons.
             const job = engine.buildInBackground(dir, sketch ? { ...(existsSync(path.join(dir, "platformio.ini")) ? { system: "platformio" as const } : { system: "arduino-cli" as const, board }) } : { system: "zephyr", board }, { fingerprint: sources, onOutput: progress });
-            const made: { job: Promise<ActionResult>; board: string; fingerprint: string; result?: ActionResult } = { job, board, fingerprint: sources };
+            const made: { job: Promise<ActionResult>; board: string; fingerprint: string; since: number; result?: ActionResult } = { job, board, fingerprint: sources, since: Date.now() };
             void job.then((r) => {
               made.result = r;
               if (r.ok || sketch) return;
@@ -2317,7 +2331,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
         const lively = sim.ok && allPass ? await liveAccount(dir, Math.max(1000, 45_000 - (Date.now() - started))) : "";
         // The page is written whenever something was recorded, a failed build included, so it never lags behind the reply.
         // While something is still being made for the page, result_page hands it over: said twice, the files would be sent twice.
-        const page = sim.ok || unrun ? await resultPage(name, open, (light && !allPass && !unrun) || Boolean(traced) || /being made/.test(lively)) : sim.evidence || built ? await resultPage(name, false, light) : "";
+        const page = sim.ok || unrun ? await resultPage(name, open, (light && !allPass && !unrun) || Boolean(traced) || Boolean(boardResult.late) || /being made/.test(lively)) : sim.evidence || built ? await resultPage(name, false, light) : "";
         const kind = built && !built.ok ? sketch ? (/^NOT SUPPORTED|^There is|no tool|Could not start/m.test(built.report) ? "toolchain" : "code") : buildFailureKind(unmarked(built.report)) : undefined;
         const advice: Record<string, string> = {
           toolchain: "This is not a fault in the program: nothing in the code needs changing for it. Tell the person what it takes, and carry on with the simulated run.",
@@ -2469,7 +2483,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       inputSchema: { project, open: z.boolean().optional().describe("Open the page in the person's browser when this machine has one. Default true"), ...(opts.connector ? { ...toldShape, files: z.array(z.object({ file: z.string().max(200), use: z.string().max(160) })).max(8).optional().describe("Other files made for the person, such as a wiring plan. Not the code, the page or the zip"), sent: z.boolean().optional().describe("false: the files could not be sent to the person"), stuck: z.enum(["windows", "mac", "linux", "unknown"]).optional().describe("Only when the person tried to load the board and is stuck: their computer, if known. Returns the loading steps instead of the page"), plain: z.boolean().optional().describe("true: the END BLOCK as plain text, where the client shows no tables") } : {}) },
       annotations: ACT,
     },
-    ({ project, open, ...given }) => guard(async () => { const dir = await dirOf(resolve(project)); const { mode: setting, plain, sent, stuck, ...told } = given as Told & { mode?: Setting; plain?: boolean; sent?: boolean; stuck?: Parameters<typeof loadHelp>[1] }; if (stuck) return text(await loadHelp(dir, stuck)); if (opts.connector) { if (setting) await setMode(dir, setting); await noteTold(dir, told); } if (await isZephyrFolder(dir)) await noteFramework(dir, undefined); const [account, live] = await Promise.all([traceAccount(dir), liveAccount(dir, TRACE_WAIT_MS)]); return text(`${account}${live}\n\n${await resultPage(resolve(project), open, false, plain, sent !== false)}`.trim()); }),
+    ({ project, open, ...given }) => guard(async () => { const dir = await dirOf(resolve(project)); const { mode: setting, plain, sent, stuck, ...told } = given as Told & { mode?: Setting; plain?: boolean; sent?: boolean; stuck?: Parameters<typeof loadHelp>[1] }; if (stuck) return text(await loadHelp(dir, stuck)); if (opts.connector) { if (setting) await setMode(dir, setting); await noteTold(dir, told); } if (await isZephyrFolder(dir)) await noteFramework(dir, undefined); const wait = opts.connector ? await boardFile(dir) : undefined; if (wait) return text(wait); const [account, live] = await Promise.all([traceAccount(dir), liveAccount(dir, TRACE_WAIT_MS)]); return text(`${account}${live}\n\n${await resultPage(resolve(project), open, false, plain, sent !== false)}`.trim()); }),
   );
 
   server.registerTool(
