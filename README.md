@@ -4,7 +4,7 @@
 
 Claude writes the firmware. Deployable runs it on simulated pins, measures the timings you asked for, and says what passed, what failed and what was not checked. You get a page where you can press the buttons and touch the screen yourself, and a file for your board when you name one.
 
-![The page Deployable makes: a thermostat running on a drawing of an Arduino GIGA. A finger drags the slider on its screen to 25 C, and the light and the printed lines follow.](docs/images/try-it.png)
+![The page Deployable makes: a thermostat running on a drawing of a board with a touch screen. A finger drags the slider on its screen to 25 C, and the light and the printed lines follow.](docs/images/try-it.png)
 
 Beta. If something does not work on your board, please tell us.
 
@@ -41,10 +41,10 @@ There is no command to learn. Say what the device should do, with your board, pa
 | | Runs on simulated pins | File for your board |
 |---|---|---|
 | **Arduino sketches** | Yes, with common displays, LED strips, servos and sensors | With `arduino-cli`, or the Arduino IDE |
-| **Zephyr** | Yes, with displays, touch, LED strips and sensors | Yes, for the boards Zephyr 4.5.1 describes |
+| **Zephyr** | Yes, with displays, touch, LED strips and sensors | Yes, for 1,191 boards: ESP32, Pico, STM32, Nordic, NXP and more |
 | **ESP-IDF, STM32Cube, PlatformIO, MicroPython, Rust and others** | No. Claude writes the code, and you check it on the board | With the tools you have installed |
 
-The page shows how to load your board. For ESP32 boards, the Arduino GIGA and some others, it does so itself in Chrome or Edge.
+The page shows how to load your board. ESP32 boards, and Arduino and STM32 boards that load over USB, load straight from it in Chrome or Edge. For a Pico or most Nucleo boards, you save a file onto the board's USB drive.
 
 ## Limits
 
