@@ -8,8 +8,8 @@ owner's message, word for word. Do not edit it; agreed changes go under "Changes
 | Phase | State | Where |
 |---|---|---|
 | 0: look and plan | Approved | [PHASE-0.md](PHASE-0.md) |
-| 1: the chat, and where Claude is running | Corrected after review, waiting for approval and a board test | [PHASE-1.md](PHASE-1.md) |
-| 1B: ready for the plugin directory | Not started. Needs approval of Phase 1 | |
+| 1: the chat, and where Claude is running | Approved | [PHASE-1.md](PHASE-1.md) |
+| 1B: ready for the plugin directory | In progress | |
 | 2: the page and every board | Not started | |
 | 3: schematics, custom boards, existing code | Not started | |
 | 4: phones and tablets | Not started | |

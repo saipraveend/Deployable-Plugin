@@ -1917,14 +1917,17 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
     };
   };
   /** The block for the project as it is now. Where it stood is kept for the next chat. */
-  const endOf_ = async (dir: string, r?: Page): Promise<{ end: EndBlock; stale: boolean; question?: string }> => {
+  const endOf_ = async (dir: string, r?: Page): Promise<{ end: EndBlock; stale: boolean; question?: string; failed?: string[] }> => {
     const f = await endFacts(dir, r ?? (await writePage(dir))), end = endBlock(f), kept = await versionOf(dir);
     const { given: was, ...rest } = kept, handed = !["broken", "question"].includes(end.status);
     // Where no hook tells that the person got it, a version that works counts as given once its block was made.
     const given = was || (handed && !hooksRun);
     if (given && !was) supposedGiven.add(dir);
     await writeKept(dir, { ...rest, ...(given ? { given: true } : {}), status: STATUS_WORDS[end.status], open: [...f.failed.map((x) => `failed: ${x.what}`), ...f.undecided.map((x) => `not decided: ${x}`), ...f.needBoard.map((x) => `to check on the board: ${x}`)] });
-    return { end, stale: f.stale, ...(f.question ? { question: f.question } : {}) };
+    // What failed, also in the version before an edit nobody has checked yet: until a run says otherwise it still fails.
+    const light = f.stale ? await readLight(dir) : undefined;
+    const failed = [...f.failed.map((x) => x.what), ...(f.stopped && !/still being built$/.test(f.stopped) ? [f.stopped] : []), ...(light?.checks ?? []).filter((c) => c.says && c.result === "fail").map((c) => `${c.says}${measuredIn(c.text)}`)];
+    return { end, stale: f.stale, ...(f.question ? { question: f.question } : {}), ...(failed.length ? { failed } : {}) };
   };
   /** What the client's hooks call: after one of these tools ran, and before a turn ends. Not offered to the agent. */
   const turnHook = async (a: Record<string, unknown>): Promise<string> => {
@@ -1934,7 +1937,7 @@ export function buildMcp(opts: BridgeOptions, store: WorkspaceStore = new Worksp
       supposedGiven.clear();
     }
     if (a.event !== "end" || !watched.size) return "";
-    const said = String(a.said ?? ""), ends: { key: string; end: EndBlock; stale: boolean; question?: string }[] = [];
+    const said = String(a.said ?? ""), ends: { key: string; end: EndBlock; stale: boolean; question?: string; failed?: string[] }[] = [];
     let edited: boolean | undefined;
     for (const [dir, w] of watched) {
       if (!existsSync(dir)) { watched.delete(dir); continue; }

@@ -50,6 +50,8 @@ Each began with a failing test.
 | One line from the board was enough for "confirmed on your board" | It takes everything asked for that needs the board, for that version. Board results that match nothing asked for confirm nothing. If what was asked was never recorded, the block says so. In strict mode, printed lines count only if this version was loaded from here |
 | Any closing question got past the hook | A question kept with the project passes. With a result of this version, only a message that is nothing but a question passes. While work is open, an offer ("Want me to…") or a claim to be finished does not |
 | "Nothing measured" and "only built" were only in the sentence | They are in the heading, and Next offers a test first where one can be made |
+| A failed check could be left out of a message that ended in a question | The message has to tell of it, by the measured figure or by saying that it fails. Otherwise it is sent back once, also when the question is a recorded one, unless the message is only that question. An edit nobody checked does not clear a failure |
+| Two tests of the lock file failed under load | The tests were wrong, not the lock: they ran at once and took each other's stand-in for the file functions. They now run apart, and overlap is an error |
 | Found on the way: the same statement with a full stop did not match itself | It matches |
 | Found on the way: after a shield was limited to the real board, as Deployable itself advises, the simulated build kept the old one and failed for ever | The build folder is set up anew |
 
@@ -70,10 +72,19 @@ Read from [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtool
 | Progressive complexity | Yes: `verify` works with a folder and one check |
 | Reference over value | Yes: pages, programs and logs are paths. Screen pictures are sent as images, so that they can be looked at |
 
+## Tried on a real board
+
+| Board | Computer and browser | What the owner saw work |
+|---|---|---|
+| Arduino GIGA R1 with the GIGA Display Shield | Windows 11, Chrome | Loading from the page, the red light, the screen, touch, and starting again after unplugging |
+
+One program, one time, by the [test sheet](BOARD-TEST-GIGA.md). It did not cover the `flash` and `serial_capture` tools, or any other board.
+
 ## Not tested
 
-- Any real board: loading, serial, and "confirm, load, read, compare" as a whole.
-- Mac, Windows, WSL (only its paths and settings were imitated), the desktop app, VS Code, JetBrains, real phones.
+- Deployable's own `flash` and `serial_capture` tools on a real board, and "confirm, load, read, compare" as a whole.
+- Every board other than the one under "Tried on a real board".
+- Mac, WSL and Windows for Deployable itself (WSL: only its paths and settings were imitated), the desktop app, VS Code, JetBrains, real phones.
 - Whether a page opened from a `\\wsl.localhost` address may use USB on Windows.
 - The hook in the browser, with the plugin installed from an account.
 - How well Claude follows the chat format in long, real chats. The planned small comparison would measure this; it was not run.

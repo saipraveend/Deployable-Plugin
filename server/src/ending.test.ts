@@ -157,6 +157,19 @@ describe("a question at the end of a turn", () => {
     expect(judgeEnd(t("The light changes every 600 ms and you asked for 500.\nDoes your board have a 16 MHz crystal?"), at(failed), m())).toBeUndefined();
     expect(judgeEnd(t("Which pin is the lamp on?\n- D5\n- D6"), at({}), m())).toBeUndefined();
   });
+  it("does not let a failed check be hidden behind a question", () => {
+    const fan = { failed: [{ what: "the fan turns on at 30 C: measured 34, asked 30", stated: true }], passed: [] }, gone = (f: Partial<EndFacts>, q?: string) => [{ ...at(f, q)[0]!, failed: ["the fan turns on at 30 C: measured 34, asked 30"] }];
+    const hidden = "The fan now turns on at the right temperature. Which colour should the LED be?";
+    expect(judgeEnd(t(hidden), gone(fan), m())).toContain("1 failed (the fan turns on at 30 C");
+    // Also where the question is a recorded one, or stands alone and is not recorded, or the lines are split.
+    expect(judgeEnd(t(hidden), gone({ ...fan, question: "Which colour should the LED be?" }, "Which colour should the LED be?"), m())).toBeDefined();
+    expect(judgeEnd(t("Which colour should the LED be?"), gone(fan), m())).toBeDefined();
+    expect(judgeEnd(t("The fan is quiet and turns on as asked.\n\nWhich colour should the LED be?\n- red\n- green"), gone(fan), m())).toBeDefined();
+    // The real question passes where the failure is told, or where it was recorded and nothing else is said.
+    expect(judgeEnd(t("The fan turns on at 34 C, not 30.\nWhich sensor is on your board, the A or the B?"), gone(fan), m())).toBeUndefined();
+    expect(judgeEnd(t("The temperature check still fails. Which sensor is on your board?"), gone(fan), m())).toBeUndefined();
+    expect(judgeEnd(t("Which colour should the LED be?"), gone({ ...fan, question: "Which colour should the LED be?" }, "Which colour should the LED be?"), m())).toBeUndefined();
+  });
   it("says how a real question is kept, and never sends back twice", () => {
     const one = m();
     expect(judgeEnd(t("All done! Anything else?"), at({}), one)).toMatch(/question/);
@@ -295,6 +308,14 @@ describe("in the connector", () => {
     await log(dir, "build");
     await writeFile(path.join(dir, ".deployable", "atboard.json"), JSON.stringify({ record: JSON.stringify({ results: [{ says: "x", pass: true, by: "person", fingerprint: await fingerprint(dir) }] }), mac: "00" }));
     expect(await call("result_page", { project: "fw", open: false })).not.toContain("confirmed on your board");
+  });
+  it("remembers a failed check through an edit that was not checked, when a question follows it", async () => {
+    const { dir, call } = await start();
+    await writeLight(dir, { fingerprint: await fingerprint(dir), ran: true, checks: [{ says: "the fan turns on at 30 C", text: "FAIL pin D3 first_ms: measured 34, required 30", result: "fail" }], notChecked: [] });
+    await call("result_page", { project: "fw", open: false });
+    await writeFile(path.join(dir, "fw.ino"), "void setup() {}\nvoid loop() {;}\n");
+    const said = "The fan now turns on at the right temperature. Which colour should the LED be?";
+    expect(await call(TURN_TOOL, { event: "end", said, again: "false", tasks: "[]" })).toContain("call verify");
   });
   it("sends an edit made after the last result back, and keeps the state for the next chat", async () => {
     const { dir, call } = await start();

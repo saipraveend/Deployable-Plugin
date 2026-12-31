@@ -179,17 +179,27 @@ const OFFER = /\b(?:want me to|would you like|shall i|should i also|do you want|
 const FINISHED = /\b(?:all done|done|finished|complete[d]?|all set|everything works|works now|is ready)\b/i;
 const tokens = (s: string): Set<string> => new Set(s.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) ?? []);
 
+/** Whether the message tells of a failed check: by the figure that was measured, or by saying that it fails. */
+function tellsOf(said: string, failure: string): boolean {
+  const figure = /measured ([^,]+)/.exec(failure)?.[1]?.match(/\d+(?:\.\d+)?/)?.[0];
+  if (figure && (said.match(/\d+(?:\.\d+)?/g) as string[] | null)?.includes(figure)) return true;
+  return said.split(/(?<=[.!?。！？])\s+|\n/).some((s) => /\b(?:fail(?:s|ed|ing|ure)?|not working|does(?:n['’]t| not) work|broken)\b/i.test(s) && !/\b(?:no longer|nothing|none|never|no)\b/i.test(s));
+}
+
 /**
  * Whether the message stops for an answer the work needs. The record decides first: a question kept with the project,
  * when it is the one asked, passes; and with a result of this very version the work is a report, whatever it ends in,
  * unless the message is nothing but the question. Only where the work is open do the words decide, and there a claim of
- * having finished, or an offer of more, is no such question. The words are English; the record is any language's.
+ * having finished, or an offer of more, is no such question. A check that failed is never left behind a question: unless
+ * the message tells of it, only the recorded question by itself passes. The words are English; the record is any language's.
  */
-export function waitsForPerson(said: string, e: { end: EndBlock; question?: string }): boolean {
+export function waitsForPerson(said: string, e: { end: EndBlock; question?: string; failed?: string[] }): boolean {
   const q = asked(said);
   if (!q) return false;
+  const hidden = (e.failed ?? []).some((f) => !tellsOf(said, f));
+  if (hidden && !(e.question && !q.rest.length)) return false;
   if (e.question) { const want = tokens(e.question), has = tokens(said); if (want.size && [...want].filter((w) => has.has(w)).length / want.size >= 0.6) return true; }
-  if (OFFER.test(q.question)) return false;
+  if (hidden || OFFER.test(q.question)) return false;
   if (!q.rest.length) return true;
   return e.end.status === "broken" && !FINISHED.test(q.rest.join("\n"));
 }
@@ -257,7 +267,7 @@ export interface TurnMemory { /** This turn has been sent back once. */ sentBack
  * because of a hook always ends, so nothing here can hold the person up. Never for a question the work waits for, nor
  * for a block they already have.
  */
-export function judgeEnd(t: TurnEnd, ends: { key: string; end: EndBlock; stale: boolean; question?: string }[], m: TurnMemory): string | undefined {
+export function judgeEnd(t: TurnEnd, ends: { key: string; end: EndBlock; stale: boolean; question?: string; failed?: string[] }[], m: TurnMemory): string | undefined {
   if (!t.again) m.sentBack = false;
   for (const e of ends) if (holdsBlock(t.said, e.end)) m.passed.set(e.key, e.end.block);
   const missing = ends.filter((e) => m.passed.get(e.key) !== e.end.block && !waitsForPerson(t.said, e));
