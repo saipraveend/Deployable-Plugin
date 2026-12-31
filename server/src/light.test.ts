@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { fingerprint, recordEvidence } from "./canvas.js";
 import { SETTING_FILE, lightReport, modeOf, readLight, setMode, writeLight, type LightRecord } from "./light.js";
-import { madeSteps, madeText, type MadeFacts } from "./made.js";
+import { madeSteps, type MadeFacts } from "./made.js";
 import { writeResultPage, writeSignals } from "./page.js";
 
 vi.mock(import("./build.js"), async (real) => ({ ...(await real()), boardFullName: () => undefined }));
@@ -125,21 +125,20 @@ describe("a design the pretend board cannot run", () => {
     for (const wrong of ["did not build for this", "Watch the test", "waiting for a run", "Claude is fixing"]) expect(page, wrong).not.toContain(wrong);
     expect(r.summary).toBe("Nothing was checked: the program did not run here.");
     expect(r.steps.find((x) => x.id === "run")).toMatchObject({ state: "skip" });
-    const said = madeText([{ name: "a", is: "b", use: "c" }], r.steps);
-    expect(said).toContain("– Not run on this computer");
-    expect(said).not.toMatch(/✗|fix/);
-    expect(said).toMatch(/Next: (?:put it|try it) on your/);
+    const next = r.steps.find((x) => x.state !== "done" && x.state !== "skip")!;
+    expect(r.steps.find((x) => x.id === "run")!.title).toBe("Not run on this computer");
+    expect(r.steps.some((x) => x.state === "bad")).toBe(false);
+    expect(next.next).toMatch(/^(?:put it|try it) on your/);
   });
 });
 
 describe("the list of what there is", () => {
   const facts: MadeFacts = { sources: ["blink.ino"], run: { state: "done", what: "2 of 2 checks passed", playable: true }, build: { state: "wait" }, onBoard: { state: "wait", what: "Not yet" } };
   it("names the next step in the person's terms, whatever is there", () => {
-    const next = (f: Partial<MadeFacts>) => madeText([{ name: "a|b", is: "x", use: "y" }], madeSteps({ ...facts, ...f })).split("\nNext: ")[1];
+    const next = (f: Partial<MadeFacts>) => madeSteps({ ...facts, ...f }).find((s) => s.state !== "done" && s.state !== "skip")!.next;
     expect(next({})).toBe("tell me which board you have, to get a file for it.");
     expect(next({ board: "Pico 2", build: { state: "done" }, firmware: { name: "blink.uf2", bytes: 48_000, loads: true } })).toBe("put it on your Pico 2, then tell me what you see.");
     expect(next({ run: { state: "bad", what: "1 of 2 checks failing" } })).toBe("fix what the run showed, and run it again.");
-    expect(madeText([{ name: "a|b", is: "x", use: "y" }], madeSteps(facts))).toContain("| `a\\|b` | x | y |");
   });
   it("never ticks the board for a simulated run", () => {
     expect(madeSteps(facts).find((s) => s.id === "board")).toMatchObject({ state: "wait", title: "Try it on your board" });

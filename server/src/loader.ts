@@ -271,7 +271,8 @@ ${way.kind === "usb" ? `<p>The board is not in the list: do step 2 again, and lo
 ${p.command ? `<pre>${escHtml(p.command)}</pre>` : ""}${direct ? `<button class="low" id="ld-save" type="button">Save the firmware file</button> <button class="low" id="ld-copy" type="button">Copy the details for Claude</button><pre id="ld-log"></pre>` : ""}</details>`;
   const html = `<section class="load" id="load"><h2>Put it on your board</h2><p class="quiet">For ${escHtml(p.board)}.${p.image ? ` The firmware (${kb} KB) is inside this page${direct ? " and goes straight from this computer to the board" : ""}. It replaces the program that is on the board now.` : ""}</p>${systems}${steps}${act}<p class="quiet">Then tell Claude what you see. Only that shows it works on the real board.</p></section>`;
   const choose = `const pick=(o)=>{for(const b of document.querySelectorAll("[data-sys]"))b.setAttribute("aria-pressed",b.dataset.sys===o);for(const d of document.querySelectorAll("[data-for]"))d.hidden=d.dataset.for!==o};
-const agent=navigator.userAgent,system=/Windows/.test(agent)?"windows":/Mac OS X|Macintosh/.test(agent)?"mac":"linux";pick(system);
+const agent=navigator.userAgent,phone=/Android|iPhone|iPad|iPod/.test(agent)||(/Macintosh/.test(agent)&&navigator.maxTouchPoints>1),framed=window.top!==window,system=/Windows/.test(agent)?"windows":/Mac OS X|Macintosh/.test(agent)?"mac":"linux";pick(system);
+if(phone){const n=document.createElement("p");n.className="openfile";n.id="ld-phone";n.textContent="Loading a board from a phone or tablet comes later. Open this file on a computer, with the board plugged in. The steps below are for that computer.";document.querySelector("#load h2").after(n)}
 for(const b of document.querySelectorAll("[data-sys]"))b.addEventListener("click",()=>pick(b.dataset.sys));`;
   if (!p.image) return { html, script: `<script>{${choose}if(location.protocol==="file:")document.getElementById("ld-open").hidden=false}</script>` };
   const data = { way, n: p.image.length, file: p.file, fw: deflateSync(p.image, { level: 9 }).toString("base64") };
@@ -291,7 +292,9 @@ else{
 $("save").addEventListener("click",save);
 $("copy").addEventListener("click",async()=>{const t="Loading "+D.file+" ("+D.n+" bytes) by "+D.way.kind+"\\n"+agent+"\\n"+say.textContent+"\\n"+record.join("\\n");try{await navigator.clipboard.writeText(t);$("copy").textContent="Copied"}catch{const r=document.createRange();r.selectNodeContents($("log"));getSelection().removeAllRanges();getSelection().addRange(r)}});
 const usb=D.way.kind==="usb",reach=usb?navigator.usb:navigator.serial;
-if(!reach){go.disabled=true;tell("This browser cannot reach the board. Open this file in Chrome or Edge on a computer.","bad")}
+if(phone){go.disabled=true}
+else if(framed){go.disabled=true;tell("This page is shown inside another one, which cannot reach USB. Download the file and open it in Chrome or Edge.","bad")}
+else if(!reach){go.disabled=true;tell("This browser cannot reach the board. Open this file in Chrome or Edge on a computer.","bad")}
 /* The one thing this computer needs the first time: opened where the person is looking. */
 const first=()=>{const d=$("first-"+system);if(!d)return false;pick(system);d.open=true;d.scrollIntoView({block:"nearest",behavior:"smooth"});return true};
 const names={windows:"Windows",mac:"This Mac",linux:"Linux"};

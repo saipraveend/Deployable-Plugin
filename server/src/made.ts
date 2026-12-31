@@ -1,6 +1,5 @@
 /**
- * What the person has at the end of a step: each file, what it is, and what to do with it. The same list is in the
- * reply (for the agent to pass on) and at the top of the page, so that a person who has never seen a firmware
+ * The steps of a firmware project, each with what it left and what to do with it, for the top of the page, so that a person who has never seen a firmware
  * project knows what was made, what comes next, and what is still missing.
  */
 export type StepState = "done" | "now" | "bad" | "wait" | "skip";
@@ -56,12 +55,4 @@ export function madeSteps(f: MadeFacts): MadeStep[] {
       how: f.onBoard.state === "done" ? "" : f.firmware ? "Load it, then say what you see." : "Only the real board shows this.",
       next: f.firmware ? `put it on ${board}, then tell me what you see.` : `try it on ${board}, then tell me what you see.` },
   ];
-}
-
-/** The files as a table for the reply. Paths are given as the caller's machine has them: the agent sends the files. */
-export function madeText(files: { name: string; is: string; use: string }[], steps: MadeStep[]): string {
-  if (!files.length) return "";
-  const cell = (s: string) => s.replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
-  const next = steps.find((s) => s.state !== "done" && s.state !== "skip");
-  return `WHAT YOU HAVE (end your report with this table and the line under it, as they are; send the files the person cannot reach):\n| File | What it is | What to do with it |\n|---|---|---|\n${files.map((f) => `| \`${cell(f.name).replace(/`/g, "")}\` | ${cell(f.is)} | ${cell(f.use)} |`).join("\n")}\n\n${steps.map((s) => `${s.state === "done" ? "✓" : s.state === "bad" ? "✗" : s.state === "skip" ? "–" : "○"} ${s.title}`).join("  ·  ")}${next ? `\nNext: ${next.next}` : ""}`;
 }

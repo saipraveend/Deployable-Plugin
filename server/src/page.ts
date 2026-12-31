@@ -13,14 +13,14 @@ import { realpathSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { STEP_NAME, canvasState, stepName, readEvidenceOutput, readRequest, type Evidence, type EvidenceLevel, type Link, type RequestRecord, type RequirementStatus, type RequirementView } from "./canvas.js";
+import { STEP_NAME, canvasState, removeCanvasFile, stepName, readEvidenceOutput, readRequest, type Evidence, type EvidenceLevel, type Link, type RequestRecord, type RequirementStatus, type RequirementView } from "./canvas.js";
 import { cleanDeep, cleanOutput, hasHidden, revealHidden } from "./clean.js";
 import { parseStated, refsOf, type Stated } from "./rules.js";
 import { canvasPath, canvasPathForRead, readRegular, readRegularBytes, writeWhole } from "./safefs.js";
 import { hideSecretValues } from "./experience.js";
 import { firmwareFor, readTarget } from "./target.js";
 import { FOOTPRINT_CSS, FOOTPRINT_JS, footprintOf, footprintView } from "./footprint.js";
-import { LOAD_CSS, loadSection } from "./loader.js";
+import { LOAD_CSS, loadSection, type LoadWay } from "./loader.js";
 import { boardFullName } from "./build.js";
 import { readLight, type Mode } from "./light.js";
 import { madeSteps, type MadeStep, type StepState } from "./made.js";
@@ -459,7 +459,7 @@ const FRAMEWORK_NAME: Record<string, string> = { arduino: "Arduino", espidf: "ES
  * is not possible on this computer (no compiler for its chip), in a sentence; nothing is recorded for a build that
  * was never run, so the caller says it.
  */
-export interface PageFacts { boardBuildBlocked?: string; /** How the project is worked in: light shows what was checked, strict (the default here) the requirement list. */ mode?: Mode }
+export interface PageFacts { /** The version the person's own copy is named by. With it that copy is always written. */ version?: string; boardBuildBlocked?: string; /** How the project is worked in: light shows what was checked, strict (the default here) the requirement list. */ mode?: Mode }
 
 // ── The page ────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -474,7 +474,7 @@ async function hasFirmware(dir: string): Promise<boolean> {
 /** The last lines of a step's output, as a console on the page shows them. */
 const lastLines = (text: string, n: number): string => text.trim().split("\n").filter((l) => l.trim() && l.length < 300).slice(-n).join("\n");
 
-export async function writeResultPage(dir: string, projectName: string, checked: boolean, facts: PageFacts = {}): Promise<{ path: string; summary: string; title: string; bytes: number; /** The person's own copy, one file with the live board and the firmware in it. */ one?: string; /** Whether that copy loads the board. */ loads?: boolean; /** The steps of the project, each with what it left. */ steps: MadeStep[]; /** The project's own files, the main one first. */ sources: string[]; /** The live board's script, beside the page. */ live?: { script: string } }> {
+export async function writeResultPage(dir: string, projectName: string, checked: boolean, facts: PageFacts = {}): Promise<{ path: string; summary: string; title: string; bytes: number; /** The person's own copy, one file with the live board and the firmware in it. */ one?: string; /** Whether that copy loads the board. */ loads?: boolean; /** How the copy loads the board, the file for the board, and why there is none. */ way?: LoadWay["kind"]; firmware?: string; blocked?: string; /** The board's image is of this code. */ builtNow: boolean; /** The board by its everyday name. */ board?: string; /** The steps of the project, each with what it left. */ steps: MadeStep[]; /** The project's own files, the main one first. */ sources: string[]; /** The live board's script, beside the page. */ live?: { script: string } }> {
   const [state, request, savedFile, target, code] = await Promise.all([canvasState(dir), readRequest(dir), readSignals(dir), readTarget(dir), sources(dir)]);
   const files = code.files;
   const tidy = pathTidier(dir, os.homedir());
@@ -630,7 +630,7 @@ export async function writeResultPage(dir: string, projectName: string, checked:
   // On a computer that makes no simulated run (a Mac), the board is the only place the code runs: it is offered as it is.
   const fw = firmware && boardName && !failed && !stale && (ran || process.platform !== "linux" || Boolean(light && !light.ran)) ? await firmwareFor(dir, boardName).catch(() => undefined) : undefined;
   const plain = name.replace(/[^\w.-]+/g, "-").replace(/^[.-]+/, "") || "firmware";
-  const oneName = `${/^(?:result|live|index)$/i.test(plain) ? `${plain}-board` : plain}.html`;
+  const oneName = facts.version ? `${plain}-v${facts.version}.html` : `${/^(?:result|live|index)$/i.test(plain) ? `${plain}-board` : plain}.html`;
   const image = fw ? await readRegularBytes(fw.file, 32 * 1024 * 1024).catch(() => undefined) : undefined;
   const loading = fw && boardName ? { name, board: boardFullName(boardName) ?? boardName.replace(/_/g, " "), way: fw.way, one: oneName, ...(fw.command ? { command: fw.command.replace(/(\S+)\.bin$/, `${plain}.bin`) } : {}) } : undefined;
   const shown = loading ? loadSection(loading) : undefined;
@@ -986,12 +986,15 @@ ${playable ? LIVE_TAG : ""}<script>${PAGE_SCRIPT.replace(/\}$/, () => (playable 
   const script = beside ? await readRegular(beside, 32 * 1024 * 1024).catch(() => undefined) : undefined;
   // The person's own copy: everything in one file, the live board and the firmware included.
   let one: string | undefined;
-  if (script !== undefined || whole) {
+  if (script !== undefined || whole || facts.version) {
+    // One version at a time: the copies of older ones, and only files of that very name, give way to this one.
+    const older = new RegExp(`^${reEsc(plain)}-v\\d+\\.\\d+\\.(?:html|zip)$`);
+    if (facts.version) for (const f of await readdir(path.dirname(out)).catch(() => [])) if (older.test(f) && !f.startsWith(`${plain}-v${facts.version}.`)) await removeCanvasFile(dir, f).catch(() => undefined);
     let all = script === undefined ? html : html.replace(LIVE_TAG, () => `<script>${script}</script>`);
     if (whole) all = all.replace(shown!.html, () => whole.html).replace(shown!.script, () => whole.script);
     await writeWhole((one = await canvasPath(dir, oneName)), all);
   }
-  return { path: out, summary, title: `${name} workbench`, bytes: Buffer.byteLength(html), steps, sources: files.map((f) => f.rel), ...(one ? { one, loads: Boolean(whole) } : {}), ...(beside && script !== undefined ? { live: { script: beside } } : {}) };
+  return { path: out, summary, title: `${name} workbench`, bytes: Buffer.byteLength(html), steps, sources: files.map((f) => f.rel), ...(one ? { one, loads: Boolean(whole) } : {}), ...(whole ? { way: fw!.way.kind } : {}), ...(fw ? { firmware: fw.file } : {}), ...(blocked ? { blocked } : {}), builtNow: buildFresh && !emulatedBoard, ...(boardName && !emulatedBoard ? { board: sketch ? boardName.replace(/_/g, " ") : boardSaid } : {}), ...(beside && script !== undefined ? { live: { script: beside } } : {}) };
 }
 
 const LIVE_TAG = `<script src="live.js"></script>`;

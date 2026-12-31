@@ -1,5 +1,5 @@
 RESULT (simulated run, not hardware): 2 of 2 checks passed.
-MODE: light. The person can ask for strict (each requirement quoted, listed and signed off) at any time; nothing done so far is lost.
+MODE: light.
 
 PASSED (2)
 - 1 second period: pin led0 period_ms: measured 1000, required 1000 within 2 %
@@ -14,11 +14,14 @@ NOT CHECKED (1)
 WORKBENCH PAGE: firmware/tick/.deployable/result.html
 THERE IS SOMETHING TO TRY: show the page to the person with your report. Give the person the path.
 
-WHAT YOU HAVE (end your report with this table and the line under it, as they are; send the files the person cannot reach):
-| File | What it is | What to do with it |
-|---|---|---|
-| `tick/src/main.c` | Your program | Open it in your editor, or ask for a change |
-| `tick.html` | One page with the program to try, the test and its results and the code | Open it in a browser |
+END BLOCK (end your report with it, unchanged; a short explanation may go before it):
+## tick v1.0: ready to try
+Tested in simulation, not on a real board.
 
-✓ Written  ·  ✓ Run on this computer  ·  ○ Build for your board  ·  ○ Try it on your board
-Next: tell me which board you have, to get a file for it.
+| File | What to do with it |
+|---|---|
+| **`tick-v1.0.html`** (start here) | Open it to try the program and see the results |
+| `tick-v1.0.zip` | Keep it: your code. Attach it to a new chat to go on |
+
+**Checks:** 2 passed · 0 failed · 1 needs a real board (advertise over Bluetooth as "tick-tock")  
+**Next:** tell me which board you have, to get a file for it.

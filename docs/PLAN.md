@@ -7,8 +7,8 @@ owner's message, word for word. Do not edit it; agreed changes go under "Changes
 
 | Phase | State | Where |
 |---|---|---|
-| 0: look and plan | Written, waiting for approval | [PHASE-0.md](PHASE-0.md) |
-| 1: the chat, and where Claude is running | Not started. Needs approval of Phase 0 | |
+| 0: look and plan | Approved | [PHASE-0.md](PHASE-0.md) |
+| 1: the chat, and where Claude is running | Written, waiting for approval | [PHASE-1.md](PHASE-1.md) |
 | 2: the page and every board | Not started | |
 | 3: schematics, custom boards, existing code | Not started | |
 | 4: phones and tablets | Not started | |
@@ -16,7 +16,8 @@ owner's message, word for word. Do not edit it; agreed changes go under "Changes
 
 ## Changes agreed
 
-None yet. Suggested changes are in [PHASE-0.md](PHASE-0.md#suggested-changes-to-the-plan).
+- The [suggested changes of Phase 0](PHASE-0.md#suggested-changes-to-the-plan) are approved, except the first: the comparison before
+  Phase 1 was skipped. Version 0.10.1 stays in git (commit 14c2672), so it can still be compared later.
 
 ## The request
 

@@ -337,11 +337,36 @@
        ]
       }
      },
+     "about": {
+      "description": "One sentence for the END BLOCK: what the device does now, for the person. Not how it was tested: Deployable adds that",
+      "type": "string",
+      "maxLength": 300
+     },
+     "change": {
+      "description": "For a change to a version the person already has: what is different, in one sentence",
+      "type": "string",
+      "maxLength": 300
+     },
+     "question": {
+      "description": "Only while work waits for the person's answer: the question",
+      "type": "string",
+      "maxLength": 300
+     },
+     "choices": {
+      "description": "Decide for me: the design choices made without asking, the most important first",
+      "maxItems": 15,
+      "type": "array",
+      "items": {
+       "type": "string",
+       "maxLength": 200
+      }
+     },
      "mode": {
-      "description": "Only when the person asks to change how the work is done: light (the default) or strict (requirements quoted, listed and signed off; call plan next). Nothing done so far is lost",
+      "description": "Only when the person changes the settings: light (the default: build freely, ask when it matters), decide (decide for me: ask nothing about design) or strict (requirements quoted, listed and approved; call plan next). Kept with the project; nothing done so far is lost",
       "type": "string",
       "enum": [
        "light",
+       "decide",
        "strict"
       ]
      },
@@ -678,7 +703,7 @@
   },
   {
    "name": "result_page",
-   "description": "Write the project's result page (.deployable/result.html): what was asked, each requirement with its source and what showed it, the pins, and the timeline of the last simulated run. Show it to the person when the work is done: where the agent can publish pages (an artifact in Claude), publish this file; otherwise give its path.",
+   "description": "Write the project's result page (.deployable/result.html): what was asked, each requirement with its source and what showed it, the pins, and the timeline of the last simulated run. Show it to the person when the work is done: where the agent can publish pages (an artifact in Claude), publish this file; otherwise give its path. In every framework it returns the END BLOCK a report ends with: version, status, files, checks and the next step, made from the record.",
    "inputSchema": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -689,6 +714,43 @@
      },
      "open": {
       "description": "Open the page in the person's browser when this machine has one. Default true",
+      "type": "boolean"
+     },
+     "about": {
+      "description": "One sentence for the END BLOCK: what the device does now, for the person. Not how it was tested: Deployable adds that",
+      "type": "string",
+      "maxLength": 300
+     },
+     "change": {
+      "description": "For a change to a version the person already has: what is different, in one sentence",
+      "type": "string",
+      "maxLength": 300
+     },
+     "question": {
+      "description": "Only while work waits for the person's answer: the question",
+      "type": "string",
+      "maxLength": 300
+     },
+     "choices": {
+      "description": "Decide for me: the design choices made without asking, the most important first",
+      "maxItems": 15,
+      "type": "array",
+      "items": {
+       "type": "string",
+       "maxLength": 200
+      }
+     },
+     "mode": {
+      "description": "Only when the person changes the settings: light (the default: build freely, ask when it matters), decide (decide for me: ask nothing about design) or strict (requirements quoted, listed and approved; call plan next). Kept with the project; nothing done so far is lost",
+      "type": "string",
+      "enum": [
+       "light",
+       "decide",
+       "strict"
+      ]
+     },
+     "plain": {
+      "description": "true: the END BLOCK as plain text, where the client shows no tables",
       "type": "boolean"
      }
     }
@@ -736,8 +798,13 @@
       "type": "string"
      },
      "requirement": {
+      "description": "Requirement id, e.g. R3 (strict mode)",
+      "type": "string"
+     },
+     "says": {
+      "description": "Light mode, in place of requirement: the statement it is about, as given to verify in says or notChecked",
       "type": "string",
-      "description": "Requirement id, e.g. R3"
+      "maxLength": 200
      },
      "verdict": {
       "type": "string",
@@ -754,7 +821,6 @@
      }
     },
     "required": [
-     "requirement",
      "verdict"
     ]
    },
