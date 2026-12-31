@@ -1,5 +1,6 @@
 {
   "name": "deployable",
+  "displayName": "Deployable",
   "version": "0.10.1",
   "description": "Write, build, run and check firmware from inside your coding agent. Requirements are held to your own words, the code is built and run on simulated pins or an emulated chip, and each requirement is reported with what showed it.",
   "author": {
@@ -16,5 +17,27 @@
     "requirements",
     "simulation",
     "mcp"
-  ]
+  ],
+  "icon": "./.claude-plugin/icon.png",
+  "documentationUrl": "https://github.com/saipraveend/deployable-plugin/blob/main/docs/DETAILS.md",
+  "supportUrl": "https://github.com/saipraveend/deployable-plugin/issues",
+  "privacyPolicyUrl": "https://github.com/saipraveend/deployable-plugin/blob/main/PRIVACY.md",
+  "network": {
+    "hosts": [
+      "github.com",
+      "raw.githubusercontent.com",
+      "objects.githubusercontent.com",
+      "release-assets.githubusercontent.com",
+      "pypi.org",
+      "files.pythonhosted.org",
+      "releases.astral.sh",
+      "www.keil.com",
+      "dl.antmicro.com",
+      "fonts.googleapis.com",
+      "fonts.gstatic.com",
+      "api.renesas.com",
+      "ai.microchip.com",
+      "api.microchip.com"
+    ]
+  }
 }

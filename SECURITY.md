@@ -62,19 +62,28 @@ is sandboxed.
 
 ## What leaves your machine
 
+**Nothing large is downloaded before your yes.** The first reply that needs a large download says so, and Claude calls
+`setup`, which Claude Code puts to you whatever its permission mode. Your yes is kept for this computer in
+`~/.deployable/downloads-agreed`; delete it to be asked again. `DEPLOYABLE_DOWNLOADS=yes` in the environment says it beforehand.
+The server refuses to start an installer without one of the two. The asking itself is done by Claude Code: another client that
+ignores the mark on the tool would not ask. The small downloads below (chip data, Adafruit's libraries) are not asked about.
+
 - **The first Zephyr run** downloads Zephyr and its modules from github.com (the clone is checked against the commit
-  of release v4.5.1), and Python packages from pypi.org (west, cmake, ninja and two small image tools, pinned, and what
-  Zephyr's build scripts and the chip makers' modules ask for, which Deployable does not pin). Where this computer's Python is too
-  old, one is fetched with uv, also from pypi.org and github.com. A board's compiler comes from the Zephyr SDK
+  of release v4.5.1, and the modules are the commits that release names), and Python packages from pypi.org, each one version
+  held to its SHA-256 (`plugin/zephyr-python.txt`). Two things are not held that way: what a chip maker's module asks for on
+  its own (Espressif's image tool), and the build tools pip fetches for the few packages that come only as source. Where this
+  computer's Python is too old, one is fetched with uv (its SHA-256 pinned) from releases.astral.sh or github.com. A board's compiler comes from the Zephyr SDK
   releases on github.com, each file held to a SHA-256 this plugin pins.
 - **Adafruit's GFX, SSD1306 and BusIO libraries**, where an Arduino sketch includes them and this computer has no
-  copy, come from Adafruit's repositories on github.com at fixed versions.
+  copy, come from Adafruit's repositories on github.com at fixed versions, each checked against its commit.
 - **Libraries and makers' files** a build needs are fetched from where Zephyr's own list says, mostly github.com.
   Files a maker gives only compiled are held to the checksum in that list; under a licence of the maker's own they are
   fetched only after you have said yes. That yes reaches Deployable through the model (`maker_files`).
-- **Renode** (for the register trace) is downloaded from github.com and checked against a fixed SHA-256.
+- **Renode** (for the register trace) is downloaded from github.com and checked against a fixed SHA-256. While it runs, Renode
+  itself fetches register descriptions of the chip from its maker's server, dl.antmicro.com; they are not checked, and only name registers.
 - **Chip data** (SVD files, packs, pin data) is downloaded when a chip is first asked about: the pack index from
-  keil.com, packs from the chip makers' own servers that the index names, and files from the Open-CMSIS-Pack and
+  keil.com, packs from the chip makers' own servers that the index names (https only; the index gives no checksums, so they are
+  read as data and never run), and files from the Open-CMSIS-Pack and
   STMicroelectronics repositories on github.com. The request names the chip.
 - **Chip makers' servers** receive nothing until you add one: as a plugin of this marketplace (Claude Code then talks
   to it), by a yes to `knowledge_search`'s offer for the two that want no account (Renesas, Microchip; that yes
@@ -99,6 +108,7 @@ is sandboxed.
   was already there, and one you have edited is left as it is. Evidence holds build and program output as printed: check it for
   anything private before committing. Delete the folder to forget a project's record.
 - **`~/.deployable/`**, a folder readable by you alone (mode 0700; the key, the lessons and the lists in it are 0600):
+  - `downloads-agreed`: your yes to large downloads.
   - `canvas-key`: the signing key. Deleting it makes every existing record read as "recorded on another computer".
   - `zephyr/`, `renode/`: the downloaded tools. `devices/` and `knowledge-cache/`: downloaded chip data and
     vendor answers.

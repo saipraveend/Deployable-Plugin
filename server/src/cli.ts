@@ -88,7 +88,7 @@ async function main() {
       return v;
     };
     if (a === "-h" || a === "--help") return void process.stdout.write(HELP);
-    else if (a === "--self-test") return void process.exit((await selfTest()) ? 0 : 1);
+    else if (a === "--self-test") { process.env.DEPLOYABLE_DOWNLOADS ??= "yes"; return void process.exit((await selfTest()) ? 0 : 1); }
     else if (a === "--knowledge-probe") {
       const target = argv[i + 1] ?? "STM32G431RB stm32g4-nucleo-g431rb";
       const file = o.knowledgeFile ?? path.join(home, "knowledge.json");
@@ -143,6 +143,8 @@ async function main() {
   }
   if (!Number.isInteger(o.port) || o.port < 1 || o.port > 65535) throw new Error("Invalid --port");
 
+  // Whoever starts the bench by hand wants what it needs; in an editor or Claude Code the person is asked (setup).
+  if (!o.stdio) process.env.DEPLOYABLE_DOWNLOADS ??= "yes";
   if (o.stdio) {
     // stdout carries the protocol, so nothing else may be written to it.
     if (Object.keys(o.mounts).length === 0) o.mounts.default = process.cwd();

@@ -4,6 +4,7 @@ import path from "node:path";
 import { McpServer } from "./vendor/mcp-server-mcp.mjs";
 import { z } from "./vendor/zod.mjs";
 import { BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, findZephyr, prepareZephyr, renodeOnPath, toolchainEnv, toolchainProblem, which, zephyrBoard, zephyrBoardNames, zephyrRoot, zephyrVersion } from "./build.mjs";
+import { SETUP_NEEDED, agreeToDownloads, askFirst, downloadsAgreed } from "./agree.mjs";
 import { Devices } from "./device.mjs";
 import { findExamples, recordExamples, scoreExamples } from "./examples.mjs";
 import { STEP_NAME, stepName, addRequirement, canvasState, clearChecked, fingerprint, linkEvidence, readChecked, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeCanvasFile, removeRequirement, replaceRequirements, sameRequest, readCanvasText, writeCanvasText, writeChecked, writeReport, writeRequest } from "./canvas.mjs";
@@ -110,7 +111,7 @@ const FETCHES = { readOnlyHint: false, destructiveHint: false, openWorldHint: tr
 const LOOKUP = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 /** Said in the description of every tool that builds or runs the project: what that means on the person's computer. */
 const RUNS_HERE = "It runs the project's own build scripts and its program on this computer, with the person's rights and without a sandbox: only for a project the person trusts.";
-const FIRST_ZEPHYR = "The first Zephyr build on a computer downloads Zephyr (about 750 MB on the disk) from github.com and pypi.org into ~/.deployable/zephyr.";
+const FIRST_ZEPHYR = "The first Zephyr build on a computer downloads Zephyr (about 750 MB on the disk) from github.com and pypi.org into ~/.deployable/zephyr, once the person has agreed (setup).";
 /** The largest firmware image handed to the browser: it travels base64-encoded inside one tool reply. */
 const IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 /** Folder names Deployable does not take: control characters, and the characters a command line reads as its own. */
@@ -155,7 +156,16 @@ function reopenProject(opts, store) {
 }
 /** The tool the plugin's hooks call. */
 export const TURN_TOOL = "turn";
-const LEAN_ORDER = ["verify", "existing_code", "plan", "result_page", "open_in_editor", "requirement_witness", "recording", "requirement_link", "part_driver", "device_facts", "device_registers", "device_settings_check", "device_errata", "knowledge_search", "trace", "starter", "build", "simulate", "flash", "serial_capture"];
+/** What people see a tool called. One that is not here is called by its name, in words. */
+const TITLES = {
+    verify: "Run and check the firmware", existing_code: "Look at existing firmware", plan: "Write the requirement list", result_page: "Show the workbench page",
+    open_in_editor: "Prepare the project for an editor", requirement_witness: "Record what you saw on the board", recording: "Check a recorded signal", requirement_link: "Link a result to a requirement",
+    part_driver: "Find a part's driver", device_facts: "Look up a chip", device_registers: "Look up a chip's registers", device_settings_check: "Check a chip's settings", device_errata: "Look up a chip's errata",
+    knowledge_search: "Search the chip maker's documents", trace: "Trace register accesses", starter: "Get starter files", build: "Build the firmware", simulate: "Run firmware in an emulator",
+    flash: "Put the firmware on the board", serial_capture: "Read the board's serial port", setup: "Allow the downloads firmware runs need",
+};
+export const toolTitle = (name) => TITLES[name] ?? `${name[0].toUpperCase()}${name.slice(1).replace(/_/g, " ")}`;
+const LEAN_ORDER = ["verify", "existing_code", "plan", "result_page", "open_in_editor", "requirement_witness", "recording", "requirement_link", "part_driver", "device_facts", "device_registers", "device_settings_check", "device_errata", "knowledge_search", "trace", "starter", "build", "simulate", "flash", "serial_capture", "setup"];
 const LEAN_TOOLS = new Set(LEAN_ORDER);
 /** Offered in lean mode only where the bench has a chip maker's knowledge source: without one it could only say so. */
 const KNOWLEDGE_TOOLS = new Set(["device_errata"]);
@@ -185,6 +195,12 @@ export function modelRanking(workspaceDir) {
 }
 export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opts.mounts)) {
     const server = new McpServer({ name: "deployable-bridge", version: BRIDGE_VERSION }, { instructions: opts.lean ? `${LEAN_INSTRUCTIONS} ${placeLine(placeOf())}${settingAt(process.cwd()) === "strict" ? " THIS PROJECT'S deployable.json SETS STRICT MODE: say so in one line, read the skill's references/strict.md, and call plan before writing code." : ""}` : INSTRUCTIONS });
+    // Every tool has a title for people: a client shows it in place of the name.
+    const plainRegister = server.registerTool.bind(server);
+    server.registerTool = (name, config, fn) => {
+        const c = config;
+        return plainRegister(name, { ...c, annotations: { title: toolTitle(name), ...c.annotations } }, fn);
+    };
     // In lean mode only the flow's tools are offered, the flow's own first (plan, verify…): a model reads the list in
     // order. They are registered once every definition is known, at the end of this function.
     const deferred = [];
@@ -1960,7 +1976,7 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
                 // The page exists from the first step, so the person can follow the work in it.
                 // What a first run would wait for is fetched from now on, while the list is agreed and the code written.
                 const setup = !runs ? [] : prepareZephyr(other ? undefined : target.board);
-                const settingUp = setup.length ? `\n\nSETTING UP, once: ${setup.length > 1 ? `${setup.slice(0, -1).join(", ")} and ${setup.at(-1)}` : setup[0]} ${setup.length > 1 ? "are" : "is"} not on this computer yet and ${setup.length > 1 ? "are" : "is"} being downloaded now, in the background, into ${path.dirname(zephyrRoot())}. Tell the person so in a few words and go on: verify waits for it.` : "";
+                const settingUp = setup.length && !downloadsAgreed() ? `\n\n${askFirst(setup.join(", ")).replace("After their yes, call this again.", "After their yes, go on: verify waits for it.")}` : setup.length ? `\n\nSETTING UP, once: ${setup.length > 1 ? `${setup.slice(0, -1).join(", ")} and ${setup.at(-1)}` : setup[0]} ${setup.length > 1 ? "are" : "is"} not on this computer yet and ${setup.length > 1 ? "are" : "is"} being downloaded now, in the background, into ${path.dirname(zephyrRoot())}. Tell the person so in a few words and go on: verify waits for it.` : "";
                 const compilerLine = target.board && !other && !setup.length && findZephyr() ? toolchainProblem(target.board) : undefined;
                 if (compilerLine)
                     about += `\n\nCOMPILER: ${compilerLine}`;
@@ -2001,6 +2017,17 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
                 const asideLine = aside.length ? `\nSet aside as context, with nothing to build: ${aside.map((x) => `S${x.n} "${x.quote}"`).join(", ")}${record.answers.some((a) => a.context) ? `; ${record.answers.flatMap((a, i) => (a.context ? [`A${i + 1}`] : [])).join(", ")}` : ""}.` : "";
                 return text(`${notSupported}${opts.connector ? `${modeLine("strict", "chosen")}\n` : ""}${opened}${list.map((r) => `${r.id}: ${r.title} (from ${r.from ?? "nothing"})`).join("\n")}${asideLine}${apartLine}${boardLine}${eitherLine}${partOnly}${dropped}${movedLine}\n\n${c.message}${shown}${makerSaid}`, !c.ok);
             });
+        }));
+    if (opts.connector)
+        server.registerTool("setup", {
+            description: "Asks the person, once for this computer, to allow the large downloads firmware runs need, and starts them, into ~/.deployable: Zephyr (about 750 MB, from github.com and pypi.org), and when a request needs them a board's chip support (up to 1.5 GB), its compiler (100 to 200 MB), the emulator Renode (85 MB) and chip makers' packs. No administrator rights. Call it when a reply says SETUP NEEDED, not before.",
+            inputSchema: { board: z.string().max(80).optional().describe("Zephyr name of the board, to fetch what it needs too") },
+            annotations: FETCHES,
+            _meta: ASK_PERSON,
+        }, async ({ board }) => guard(async () => {
+            agreeToDownloads();
+            const lacking = prepareZephyr(board);
+            return text(lacking.length ? `Agreed. ${lacking.join(", ")}: being downloaded now, in the background, into ~/.deployable. Go on: the next verify or build waits for it.` : "Agreed. What a run needs is downloaded when it first needs it.");
         }));
     if (opts.connector)
         server.registerTool("verify", {
@@ -2075,8 +2102,8 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
             const zephyr = linux ? await ensureZephyr(undefined, progress, extra.signal) : askedBoard ? await ensureZephyr(askedBoard, progress, extra.signal) : undefined;
             if (zephyr) {
                 // An install this computer could not make is not a step for the caller to run by hand: it would fail the same way.
-                const limit = zephyrInstallLimit(zephyr);
-                return limit ? text(`${notSupportedText(limit)}\n\n${zephyr.split("\n\n")[0]}`) : text(zephyr, true);
+                const limit = zephyr.startsWith(SETUP_NEEDED) ? undefined : zephyrInstallLimit(zephyr);
+                return limit ? text(`${notSupportedText(limit)}\n\n${zephyr.split("\n\n")[0]}`) : text(zephyr, !zephyr.startsWith(SETUP_NEEDED));
             }
             // A board the installed Zephyr has no definition for is not built for: the build could only fail, and that
             // failure would say nothing about the program.

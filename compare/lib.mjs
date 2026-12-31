@@ -23,7 +23,7 @@ export function filesIn(dir, at = "") {
 
 /** One session with the plugin's server, as Claude Code starts it. */
 export async function server(cwd, work) {
-  const p = spawn("node", [path.join(ROOT, "plugin/deployable-connector.cjs"), "--stdio", "--lean"], { cwd, stdio: ["pipe", "pipe", "ignore"], env: { ...process.env, NODE_USE_ENV_PROXY: "1" } });
+  const p = spawn("node", [path.join(ROOT, "plugin/deployable-connector.cjs"), "--stdio", "--lean"], { cwd, stdio: ["pipe", "pipe", "ignore"], env: { ...process.env, NODE_USE_ENV_PROXY: "1", DEPLOYABLE_DOWNLOADS: "yes" } });
   const waiting = new Map();
   let buf = "", n = 0;
   p.stdout.on("data", (d) => { buf += d; for (let i; (i = buf.indexOf("\n")) >= 0; buf = buf.slice(i + 1)) { const m = JSON.parse(buf.slice(0, i)); waiting.get(m.id)?.(m); waiting.delete(m.id); } });

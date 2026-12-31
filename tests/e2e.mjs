@@ -17,7 +17,7 @@ async function session(name, work) {
   const client = new Client({ name: "e2e", version: "1" });
   try {
     const mcp = JSON.parse(readFileSync(path.join(plugin, ".mcp.json"), "utf8")).mcpServers.deployable;
-    await client.connect(new StdioClientTransport({ command: mcp.command, args: mcp.args.map((a) => a.replace("${CLAUDE_PLUGIN_ROOT}", plugin)), cwd, env: process.env, stderr: "ignore" }));
+    await client.connect(new StdioClientTransport({ command: mcp.command, args: mcp.args.map((a) => a.replace("${CLAUDE_PLUGIN_ROOT}", plugin)), cwd, env: { ...process.env, DEPLOYABLE_DOWNLOADS: "yes" }, stderr: "ignore" }));
     await work(async (tool, args) => {
       const r = await client.callTool({ name: tool, arguments: args }, undefined, { timeout: 15 * 60_000 });
       return { ok: !r.isError, text: r.content.map((c) => c.text).join("\n") };

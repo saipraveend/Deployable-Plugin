@@ -4,6 +4,7 @@ import { selectionFields, traceFields, undescribedSelections, type TraceFields }
 import { resolveStimuli, stimulated, type Stimulated, type StimulusAsked } from "./tracestimulus.js";
 import { existsSync } from "node:fs";
 import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { askFirst } from "./agree.js";
 import { privateDir, readRegular, within, writeWhole } from "./safefs.js";
 import { cleanOutput } from "./clean.js";
 import { zephyrRoot } from "./build.js";
@@ -2591,6 +2592,8 @@ export class Devices {
       if (!hit) continue;
       const packFile = path.join(cache, `${c.vendor}.${c.name}.${c.version}.pack`);
       // Written whole or not at all (see download), so a pack under its name is complete.
+      const ask = existsSync(packFile) || this.opts.fetch ? undefined : askFirst(`the pack ${c.vendor}.${c.name} from ${new URL(base).host} (tens to hundreds of MB)`);
+      if (ask) throw new Said(ask);
       if (!existsSync(packFile) && !(await this.download(`${base}${c.vendor}.${c.name}.${c.version}.pack`, packFile))) continue;
       // A pack is a zip archive; only the SVD is taken out of it.
       const member = packMember(hit.svd);

@@ -449,9 +449,11 @@ describe.skipIf(!hasBash)("the installers", () => {
     // The clone was there but west had not been set up: that step is done, the clone is not made again.
     expect(calls).toMatch(/^west init -l zephyr$/m);
     expect(calls).toMatch(/^west update hal_stm32 --narrow -o=--depth=1$/m);
-    // Every Python package is one of a version named here, or on Zephyr's own list.
-    expect(calls).toMatch(/^pip install --quiet west==\d+\.\d+\.\d+$/m);
-    expect(calls).toMatch(/^pip install --quiet -r \S+requirements-base\.txt lpc-checksum==\d+\.\d+\.\d+ imgtool==\d+\.\d+\.\d+$/m);
+    // Every Python package is one version, held to its SHA-256, and the list has all that this installer names.
+    expect(calls.match(/^pip .*$/gm)).toEqual([expect.stringMatching(/^pip install --quiet --require-hashes -r \S+\/zephyr-python\.txt$/)]);
+    const locked = readFileSync(path.join(PLUGIN, "zephyr-python.txt"), "utf8"), script_ = readFileSync(path.join(PLUGIN, "install-zephyr.sh"), "utf8");
+    for (const [name, v] of [["west", "WEST"], ["lpc-checksum", "LPC_CHECKSUM"], ["imgtool", "IMGTOOL"]] as const) expect(locked).toContain(`\n${name}==${new RegExp(`^${v}_VERSION="([^"]+)"`, "m").exec(script_)![1]} \\\n    --hash=sha256:`);
+    expect(locked.split(/\n(?=[a-z])/i).slice(1).every((p) => /^[\w.-]+==[^\s]+.*\n    --hash=sha256:[0-9a-f]{64}/.test(p))).toBe(true);
     // The compiler's files come from the SDK's release by name, without asking GitHub's API for a list first.
     const sdk = path.join(root, "zephyr-sdk-9.9.9");
     expect(release.downloads()).toEqual(["sha256.sum", ...release.files.slice(0, 2)]);

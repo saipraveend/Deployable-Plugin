@@ -7,6 +7,8 @@ downloaded, what is kept where, and how to work on the plugin.
 
 ## The first run
 
+- Before the first large download Claude Code asks you, once for this computer. Without your yes nothing is downloaded and
+  nothing is run.
 - The first Zephyr request sets Zephyr 4.5.1 up on this computer: **about 750 MB on the disk, from github.com and
   pypi.org, once, into `~/.deployable/zephyr`, a few minutes** on a fast line. It needs `git`, `curl` and a C
   compiler (`gcc`). Where one is missing, Claude shows you the one command that installs it (Debian and Ubuntu);
@@ -15,8 +17,7 @@ downloaded, what is kept where, and how to work on the plugin.
 - The page's **Try it** tab has its own compiler: 150 MB to download and about 250 MB on the disk, once, beside the first
   run. `DEPLOYABLE_LIVE=off` in the environment leaves that tab and its compiler out.
 - The first build for a real board also downloads that board's compiler (100 to 200 MB) and the chip maker's files
-  for Zephyr (up to 1.5 GB for the makers with most chips). It starts as soon as you name the board, while the code
-  is being written.
+  for Zephyr (up to 1.5 GB for the makers with most chips). For a Raspberry Pi Pico 2 everything together took 1.6 GB.
 - An Arduino sketch that includes Adafruit's GFX, SSD1306 or BusIO library, and finds no copy on this computer, gets
   it from Adafruit's GitHub, at a fixed version, into `~/.deployable/arduino`.
 - A library the code uses (LVGL, Mbed TLS, a file system) is fetched when a build first needs it. Wi-Fi and Bluetooth

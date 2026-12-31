@@ -4,7 +4,9 @@
 
 ![A temperature lamp running on the Deployable workbench: an OLED shows the temperature rising, a ring of 12 LEDs turns from blue to red, a button switches Celsius to Fahrenheit, and every requirement is ticked](docs/images/lamp.gif)
 
-<sub>A real run, replayed: an Arduino sketch with Adafruit's own display library, on simulated pins. Request: "A room temperature lamp for my Arduino Uno. Show the temperature on a small OLED and as a colour on a ring of 12 LEDs, blue when cold and red when hot. A button switches between Celsius and Fahrenheit."</sub>
+<sub>**Simulated run**, replayed: an Arduino sketch with Adafruit's own display library, on simulated pins. Request: "A room temperature lamp for my Arduino Uno. Show the temperature on a small OLED and as a colour on a ring of 12 LEDs, blue when cold and red when hot. A button switches between Celsius and Fahrenheit."</sub>
+
+**On a real board:** an Arduino GIGA R1 with its Display Shield, loaded from the page Deployable made, on Windows 11 in Chrome. The light, the screen, touch and restarting after unplugging all worked. It is the only board tried so far.
 
 Beta 0.10.1 · in your browser, or on Linux and Windows with WSL · free and open source, [Apache-2.0](LICENSE)
 
@@ -28,7 +30,7 @@ Paste this into a terminal, in the folder where you keep your projects. It insta
 claude plugin install deployable --marketplace saipraveend/deployable-plugin && claude "Write firmware that blinks an LED twice a second and prints a counter once a second. I don't have a board yet, so run it on simulated pins."
 ```
 
-You need [Claude Code](https://code.claude.com/docs/en/setup) 2.1.292 or newer, [Node.js](https://nodejs.org) 20 or newer, `git`, `curl` and a C compiler (`gcc`). No board, no Zephyr, no Arduino IDE. The first run sets up about 1 GB on your disk, once.
+You need [Claude Code](https://code.claude.com/docs/en/setup) 2.1.292 or newer, [Node.js](https://nodejs.org) 20 or newer, `git`, `curl` and a C compiler (`gcc`). No board, no Zephyr, no Arduino IDE. The first run asks before it downloads, then sets up about 1 GB on your disk, once (more for some boards).
 
 <details>
 <summary><b>Install from inside Claude Code</b></summary>
@@ -57,7 +59,7 @@ Not sure what to ask? Type `/deployable:start`. You can also just say what you w
 | **Terminal** (also inside JetBrains) | The commands above. |
 | **Terminal, before version 2.1.275** | In your shell, not in Claude: `claude plugin marketplace add saipraveend/deployable-plugin`, then `claude plugin install deployable@deployable`. |
 | **VS Code extension** | Paste `vscode://anthropic.claude-code/install-plugin?plugin=deployable&marketplace=saipraveend/deployable-plugin` into your browser's address bar, or type `/plugins`. On the **Marketplaces** tab add `saipraveend/deployable-plugin`, then install **deployable** on the **Plugins** tab. |
-| **Desktop app**, Code tab | Add it to your account with the browser steps under [Start](#start), or once in a terminal as above. |
+| **Desktop app**, Code tab | Not in its WSL sessions: they do not load plugins. Otherwise add it to your account with the browser steps under [Start](#start), or once in a terminal as above. |
 | **Claude Code on the web** | The browser steps under [Start](#start). A plugin installed only on your computer is not in your browser sessions. |
 
 We ran the terminal steps. The other rows follow [Claude Code's own guide](https://code.claude.com/docs/en/discover-plugins).
@@ -67,6 +69,8 @@ We ran the terminal steps. The other rows follow [Claude Code's own guide](https
 ## What you can ask for
 
 **There is no command to learn.** Say what the device should do, and Claude uses Deployable by itself. To call it by name, start your request with `/deployable:firmware`. Name your board or say you have none, name the parts, and give numbers ("twice a second", "above 28 °C"): the simulated run is measured against them.
+
+These three were typed into Claude Code with the plugin and passed their checks in simulation: the blinking LED under [Start](#start), **New firmware**, and **A screen or lights** below.
 
 | You want | Say something like |
 |---|---|
@@ -100,10 +104,12 @@ Before it edits a project of yours, Claude runs it and keeps that run. After eac
 | | Runs on simulated pins | File for your board |
 |---|---|---|
 | **Arduino sketches** | ✅ With OLED and character displays, NeoPixel and FastLED strips, servos, DHT and ultrasonic sensors | With `arduino-cli`, or press Upload in the Arduino IDE |
-| **Zephyr** | ✅ With displays, LED strips and sensors | ✅ 1,191 boards from 61 chip makers, compiler included |
+| **Zephyr** | ✅ With displays, LED strips and sensors | ✅ For the 1,191 boards Zephyr 4.5.1 describes, compiler included. [Which we built for](docs/DETAILS.md#what-is-supported); one was tried for real |
 | **ESP-IDF, STM32Cube, PlatformIO, MicroPython, Rust and others** | Not yet. Claude writes the code, and you check it on the board | With the tools you have installed |
 
 Name your board the way you would say it: "Pico 2", "ESP32-S3 DevKitC", "Nucleo G431RB". The page has a button that puts the program on it.
+
+How each kind is loaded, from the makers' guides. Only the GIGA on Windows was tried:
 
 | Your board | How it is loaded | Windows | Mac | Linux |
 |---|---|---|---|---|
@@ -118,13 +124,14 @@ The page sees which computer it is on and shows the steps for that one.
 
 **Not simulated:** Wi-Fi, Bluetooth, USB, CAN, motors under load, and anything electrical. The code for them is still written, and Claude says it was not checked.
 
-**Tried on a real board so far:** one, an Arduino GIGA R1 WiFi with its Display Shield, loaded from the page on a Windows computer, a tap on its screen included. **Not tried by us yet:** any other physical board, macOS, and Windows without WSL. macOS has no simulated run. A pass in simulation is not a pass on hardware, so do not rely on it alone for a device that can hurt someone. [How far each part was tested](docs/DETAILS.md#what-is-supported).
+**Not tried by us yet:** any physical board but the GIGA, Deployable's own tools for flashing and reading a serial port with a real board, macOS, and running Claude Code in WSL. macOS has no simulated run. A pass in simulation is not a pass on hardware, so do not rely on it alone for a device that can hurt someone. [How far each part was tested](docs/DETAILS.md#what-is-supported).
 
 ## Good to know
 
 - **Cost:** about 350 tokens are added to each session, and about 9,000 more when you make a firmware request, before the code itself (strict mode: about 11,000).
 - **Safety:** Deployable runs your project's build scripts and program on your computer with your rights, so use it on projects you trust. Programming a board and using its serial port ask you first, every time. More in [SECURITY.md](SECURITY.md).
-- **Privacy:** no telemetry. [What leaves your computer](SECURITY.md#what-leaves-your-machine).
+- **Downloads:** you are asked before the first large one, once for each computer.
+- **Privacy:** no telemetry, and we collect nothing: [privacy](PRIVACY.md). [What leaves your computer](SECURITY.md#what-leaves-your-machine).
 
 <details>
 <summary><b>Let Claude ask your chip's maker</b></summary>
@@ -195,6 +202,7 @@ claude plugin install deployable@deployable --scope project
 | Claude says it does not have Deployable | Add it with the steps under [Start](#start), then start a **new** session: one that was already open does not get it. |
 | `/plugin` or `--marketplace` is not understood | Update Claude Code with `claude update`. |
 | `deployable` is not in `/mcp`, or failed | Run `node --version` in the shell you start Claude Code from. It must say 20 or higher. Then restart Claude Code. |
+| `SETUP NEEDED` | Say yes when Claude Code asks about downloads. Without it nothing is run. |
 | It asks for a compiler or another tool | Run the one command Claude shows, then say "carry on". |
 | The first run is slow or was cut short | Ask again: the download carries on where it stopped. |
 | `NOT SUPPORTED BY DEPLOYABLE` | Not an error. It names what cannot be checked, and Claude carries on without claiming a result. |
@@ -214,7 +222,7 @@ Either way, start a new session afterwards: an open one keeps the version it beg
 
 **Remove it** with `claude plugin uninstall deployable@deployable`, and delete `~/.deployable` to free the disk space.
 
-**More:** [everything in detail](docs/DETAILS.md) · [the chip makers' servers](makers/README.md) · [security and privacy](SECURITY.md) · [working on the plugin](CONTRIBUTING.md)
+**More:** [everything in detail](docs/DETAILS.md) · [what changed](CHANGELOG.md) · [the chip makers' servers](makers/README.md) · [security and privacy](SECURITY.md) · [working on the plugin](CONTRIBUTING.md)
 
 ## Licence and credit
 
