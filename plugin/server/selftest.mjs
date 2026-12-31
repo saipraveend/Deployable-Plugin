@@ -131,7 +131,7 @@ export async function selfTest(log = console.log, opts = {}) {
     const mark = { pass: "PASS", fail: "FAIL", skip: "skip" };
     const width = Math.max(...checks.map((c) => c.name.length));
     log("");
-    log("  Deployable bench self-test");
+    log("  Deployable self-test");
     log("");
     for (const c of checks)
         log(`  ${mark[c.result]}  ${c.name.padEnd(width)}  ${c.detail}`);

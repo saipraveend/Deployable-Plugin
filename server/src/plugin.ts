@@ -14,7 +14,7 @@ import { selfTest } from "./selftest.js";
 
 /**
  * What the plugin starts: Deployable's tools over stdin and stdout, for the agent that started it. It listens on no
- * port (only --sim, which the plugin does not use, answers on this computer as a pretend instrument). The bench over HTTP is started by cli.ts, which is not part of the plugin.
+ * port (only --sim, which the plugin does not use, answers on this computer as a pretend instrument).
  */
 const HELP = `deployable-connector ${BRIDGE_VERSION}
 Deployable's tools for a coding agent, over stdin and stdout. It offers no address for others to connect to.
@@ -26,7 +26,7 @@ Usage: deployable-connector --stdio [options]
                           The Claude Code plugin starts it this way.
   --mount <name=dir>      Expose an existing directory as a project (repeatable). The current directory is mounted
                           as "default" unless you mount something else.
-  --instrument <spec>     Bench instrument as name=tcp://host[:port] (repeatable; port defaults to 5025)
+  --instrument <spec>     Instrument as name=tcp://host[:port] (repeatable; port defaults to 5025)
   --workspace-dir <dir>   Where Deployable keeps its state (default ~/.deployable/workspaces)
   --knowledge <file>      Chip makers' MCP servers to look documentation up in (default: ~/.deployable/knowledge.json).
                           Give it before --knowledge-check or --knowledge-probe to check another file
@@ -48,7 +48,7 @@ async function main() {
   const argv = process.argv.slice(2);
   const home = path.join(os.homedir(), ".deployable");
   const o = {
-    port: 0, host: "127.0.0.1", token: "", origins: [] as string[], instruments: [] as Instrument[],
+    instruments: [] as Instrument[],
     sim: false,
     workspaceDir: path.join(home, "workspaces"),
     stdio: false,
@@ -115,7 +115,7 @@ async function main() {
   const names = Object.keys(o.mounts);
   if (o.sim) o.instruments.push(...(await startSimulatedBench()).instruments);
   await ownFolders(home, o.workspaceDir);
-  // Chip makers' knowledge sources, as for a bench: --knowledge <file>, or knowledge.json beside the projects
+  // Chip makers' knowledge sources, as for a computer: --knowledge <file>, or knowledge.json beside the projects
   // folder (~/.deployable/knowledge.json). A file that cannot be read is reported and the server starts without it.
   const knowledgeFile = o.knowledgeFile ?? (existsSync(path.join(path.dirname(o.workspaceDir), "knowledge.json")) ? path.join(path.dirname(o.workspaceDir), "knowledge.json") : undefined);
   const cache = path.join(path.dirname(o.workspaceDir), "knowledge-cache");
@@ -123,9 +123,9 @@ async function main() {
     console.error(`Knowledge sources not loaded from ${knowledgeFile}: ${e.message.slice(0, 300)}`);
     return new Knowledge([], cache);
   });
-  const server = buildMcp({ ...o, defaultProject: names.length === 1 ? names[0] : undefined, noSync: true, connector: true, knowledge });
+  const server = buildMcp({ ...o, defaultProject: names.length === 1 ? names[0] : undefined, knowledge });
   await server.connect(new StdioServerTransport());
-  console.error(`deployable-bridge ${BRIDGE_VERSION} on stdio; projects: ${names.map((n) => `${n}=${o.mounts[n]}`).join(", ")}${knowledge?.list().length ? `; knowledge: ${knowledge.list().map((k) => k.vendor).join(", ")}` : ""}`);
+  console.error(`deployable ${BRIDGE_VERSION} on stdio; projects: ${names.map((n) => `${n}=${o.mounts[n]}`).join(", ")}${knowledge?.list().length ? `; knowledge: ${knowledge.list().map((k) => k.vendor).join(", ")}` : ""}`);
   // When the session that started this process ends, the builds, simulations and emulators it started end with
   // it: a background build or a native_sim run left behind would keep a core busy for nothing. Vendor servers the
   // knowledge look-ups started are closed too. The wait is a few seconds: the SDK closes a vendor server's input,

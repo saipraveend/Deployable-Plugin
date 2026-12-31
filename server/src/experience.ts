@@ -7,7 +7,7 @@ import { cleanOutput } from "./clean.js";
 import { canvasPath, canvasPathForRead, privateDir, readRegular, writeWhole } from "./safefs.js";
 
 /**
- * Experience: how the bench gets better with use.
+ * Experience: how Deployable gets better with use.
  *
  * Every automatic fix that is followed by the failure going away teaches a lesson: one
  * sentence, scoped to a board, saying what caused the failure and how to avoid it. Later
@@ -20,9 +20,9 @@ import { canvasPath, canvasPathForRead, privateDir, readRegular, writeWhole } fr
  * model, and no weights are trained: what improves is what each model is told.
  *
  * Verified fixes are also kept as before/after pairs. That is the raw material for training
- * a model of our own later, and it never leaves this bench.
+ * a model of our own later, and it never leaves this computer.
  *
- * Files, under the bench's workspace directory:
+ * Files, under Deployable's workspace directory:
  *   .experience/lessons.json   the lessons and their scores
  *   .experience/runs.jsonl     one line per autopilot run: outcome, fixes, tokens
  *   .experience/fixes.jsonl    verified fixes: the failure, and the files before and after
@@ -73,14 +73,14 @@ export interface RunRecord {
 
 const MAX_LESSONS_PER_SCOPE = 40;
 const RETIRE_AT = -2;
-/** Size at which a record file moves to <name>.1.jsonl (replacing the one before), so a busy bench keeps at most twice this. */
+/** Size at which a record file moves to <name>.1.jsonl (replacing the one before), so a busy computer keeps at most twice this. */
 const RUNS_MAX_BYTES = 4 * 1024 * 1024;
 const FIXES_MAX_BYTES = 32 * 1024 * 1024;
 /** A fix pair larger than this is not a fix someone could learn from (the whole project, many times over), so it is not kept. */
 const MAX_PAIR_BYTES = 1024 * 1024;
 
 /**
- * Where Deployable keeps its own state on this computer when a caller names no other place: the folder the bench
+ * Where Deployable keeps its own state on this computer when a caller names no other place: the folder Deployable
  * uses unless it is started with another. DEPLOYABLE_STATE_DIR names another place (tests use that, so that none of
  * them writes into the person's home).
  */
@@ -312,7 +312,7 @@ export async function writeAtomic(file: string, text: string, mode = 0o600): Pro
 }
 
 /**
- * A file kept by the bench, read under its lock to be changed. Missing: undefined. One that does not parse, or is not
+ * A file kept by Deployable, read under its lock to be changed. Missing: undefined. One that does not parse, or is not
  * what `ok` expects, is moved aside (<name>.damaged-<time>) for a person to look at, and undefined returned: the write
  * that follows must not put an empty store where the old one was.
  */
@@ -628,7 +628,7 @@ export async function scoreShownLessons(root: string, dir: string, scope: string
 /* ───── figures ───── */
 
 export interface Figures {
-  /** Automatic runs that reached the bench. */
+  /** Automatic runs that reached Deployable. */
   runs: number;
   /** Runs whose result is known: decided by the checks, or later on the board. */
   checked: number;

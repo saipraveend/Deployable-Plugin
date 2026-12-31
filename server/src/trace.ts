@@ -201,7 +201,7 @@ export interface TraceReport {
    */
   logCut?: boolean;
   /**
-   * With `ran` false: a run was stopped by the real time it is allowed on this bench before its log held all that
+   * With `ran` false: a run was stopped by the real time it is allowed on this computer before its log held all that
    * is read of a run. How far a run gets in that time depends on how fast and how busy the machine is, so nothing
    * of it is reported: there is no result, and `reason` says which run it was and how far it had got.
    */
@@ -449,16 +449,6 @@ async function readAt(file: string, offset: number, limit: number): Promise<Buff
   } catch { return Buffer.alloc(0); } finally { await handle?.close().catch(() => undefined); }
 }
 
-/** The first `limit` bytes of a file; fewer when it is shorter or cannot be read. */
-async function readStart(file: string, limit: number): Promise<Buffer> {
-  let handle;
-  try {
-    handle = await open(file, "r");
-    const buffer = Buffer.alloc(limit);
-    const { bytesRead } = await handle.read(buffer, 0, limit, 0);
-    return buffer.subarray(0, bytesRead);
-  } catch { return Buffer.alloc(0); } finally { await handle?.close().catch(() => undefined); }
-}
 const hex = (n: number) => `0x${(n >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
 
 /** The bits of a register a field of this place and width takes. */
@@ -791,7 +781,7 @@ export interface TraceRequest {
  * warmEmulator).
  */
 export interface TraceTools { run: typeof run; oneEmulator?: boolean; keepEmulator?: boolean }
-/** The programs as a trace starts them on this bench. */
+/** The programs as a trace starts them on this computer. */
 const BENCH_TOOLS: TraceTools = { run: (command, ...rest) => run(armTool(command), ...rest), oneEmulator: process.platform !== "win32", keepEmulator: true };
 
 /**
@@ -1021,7 +1011,7 @@ function keepSpare(emulator: Emulator): void {
 }
 /**
  * Starts an emulator ahead of a trace that is likely to come (a board build whose image is traced once it is made),
- * so that the trace does not wait seconds for it to start. Only on a bench where traces keep their emulator, and
+ * so that the trace does not wait seconds for it to start. Only on a computer where traces keep their emulator, and
  * where the emulator has not just failed to work that way; one already waiting is enough. It is let go if no trace
  * comes within SPARE_MS.
  */
@@ -1075,7 +1065,7 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = BENCH
       await copyFile(req.firmware, image);
     } catch { return none("the firmware image could not be read"); }
     const headers = await tools.run("arm-none-eabi-readelf", ["-lW", image], { timeoutMs: 30_000 });
-    if (headers.spawnError || headers.exitCode !== 0) return none(headers.spawnError ? "the Arm binary tools are not installed on this bench" : "the firmware image could not be read");
+    if (headers.spawnError || headers.exitCode !== 0) return none(headers.spawnError ? "the Arm binary tools are not installed on this computer" : "the firmware image could not be read");
     // The image as one flat binary runs from its lowest stored address to its highest: parts stored far apart (an
     // image with a part in external memory, or one made to look so) would make a binary of gigabytes. Such an
     // image is refused before the binary is made.
@@ -1214,7 +1204,7 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = BENCH
         }
         if (r.answered) monitorFailures.delete(tools.run);
       }
-      if (r.spawnError) return { fail: none("the emulator (Renode) is not installed on this bench") };
+      if (r.spawnError) return { fail: none("the emulator (Renode) is not installed on this computer") };
       const text = await readHead(log, logLimit);
       const lines = withoutPauses(text.slice(0, text.lastIndexOf("\n") + 1));
       // What is read of the run is decided by the log alone, not by the moment the run was stopped: up to where it
@@ -1225,7 +1215,7 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = BENCH
       // doing, and a busier one would have got less far. Nothing of such a run is judged or reported.
       if (r.timedOut && !upTo.waited && !cut) {
         const accesses = lines.split("[cpu:").length - 1;
-        return { fail: none(`the emulator did not get through the run in the ${limitMs / 1000} seconds of real time a run is allowed on this bench (run ${runs} of the trace; ${accesses} register access${accesses === 1 ? "" : "es"} had been logged when it was stopped). Nothing is concluded from part of a run stopped this way, because how far it gets depends on how fast and how busy the bench is: there is no result, and the trace can be made again`, { expired: true, runs }) };
+        return { fail: none(`the emulator did not get through the run in the ${limitMs / 1000} seconds of real time a run is allowed on this computer (run ${runs} of the trace; ${accesses} register access${accesses === 1 ? "" : "es"} had been logged when it was stopped). Nothing is concluded from part of a run stopped this way, because how far it gets depends on how fast and how busy the computer is: there is no result, and the trace can be made again`, { expired: true, runs }) };
       }
       if (!text) return { fail: none(`the emulator wrote no access log (exit code ${r.exitCode})`) };
       const read = readTrace(upTo.text, regions, registers, undefined, clearing, waits, stimuli.map((s) => s.address));
@@ -1253,7 +1243,7 @@ export async function traceFirmware(req: TraceRequest, tools: TraceTools = BENCH
     //
     // How many waits are looked into is a count (MAX_ASSUMPTIONS), never the real time the runs took. A run that
     // could not be made (stopped by its real-time limit, or cancelled) ends the trace with no result: the runs
-    // before it are not reported in its place, since a bench that was less busy would have reported more.
+    // before it are not reported in its place, since a computer that was less busy would have reported more.
     const clearing: SelfClearing[] = [];
     const waits: EndedWait[] = [];
     let done = await pass(clearing, waits);

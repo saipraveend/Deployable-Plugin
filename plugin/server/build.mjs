@@ -155,7 +155,7 @@ const onPath = (dir) => {
 export const which = (cmd) => (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter).filter(Boolean).flatMap((d) => (process.platform === "win32" ? [`${path.join(d, cmd)}.exe`, path.join(d, cmd)] : [path.join(d, cmd)])).find((f) => existsSync(f));
 /**
  * Where Zephyr is, found when it is first needed, so that installing it during a session needs no restart.
- * ZEPHYR_BASE wins; otherwise the place Deployable's installer uses, then the hosted bench's. Which compiler a
+ * ZEPHYR_BASE wins; otherwise the place Deployable's installer uses, then /opt/zephyr. Which compiler a
  * board is built with is chosen per build (toolchainEnv).
  */
 export function findZephyr() {
@@ -253,10 +253,6 @@ function installOnce(script, args, timeoutMs, onOutput, signal, waitMs) {
         if (stop)
             signal?.removeEventListener("abort", stop);
     });
-}
-/** What is being installed right now, for a status line. */
-export function installsRunning() {
-    return [...jobs.keys()].map((k) => k.split(" ").slice(1).join(" ") || path.basename(k.split(" ")[0]));
 }
 /** The hosts Deployable's installers download from: Zephyr and its SDK, Python packages, Renode. */
 const INSTALL_HOSTS = /^(?:(?:[a-z0-9-]+\.)*github\.com|(?:[a-z0-9-]+\.)*githubusercontent\.com|(?:[a-z0-9-]+\.)*pypi\.org|files\.pythonhosted\.org|(?:[a-z0-9-]+\.)*renode\.io|(?:[a-z0-9-]+\.)*antmicro\.com|(?:[a-z0-9-]+\.)*zephyrproject\.org)$/;
@@ -1266,14 +1262,14 @@ export function planBuild(action, p, dir = process.cwd()) {
             }
             if (action === "clean")
                 return [{ removeDir: "build" }];
-            throw new Error("Running tests is not supported for Zephyr projects through the bridge yet.");
+            throw new Error("Running tests is not supported for Zephyr projects yet.");
         case "espidf": {
             const t = board ? [`-DIDF_TARGET=${board}`] : [];
             if (action === "build")
                 return [{ cmd: "idf.py", args: [...t, "build"] }];
             if (action === "clean")
                 return [{ cmd: "idf.py", args: ["fullclean"] }];
-            throw new Error("Running tests is not supported for ESP-IDF projects through the bridge yet.");
+            throw new Error("Running tests is not supported for ESP-IDF projects yet.");
         }
         case "cmake": {
             const build = [

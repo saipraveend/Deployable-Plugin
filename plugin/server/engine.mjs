@@ -209,9 +209,9 @@ export class Engine {
     }
     async finish(dir, ctx, kind, level, result, summary, command, detail, 
     /**
-     * What the program or the device itself wrote, apart from this bench's words around it (the command line, the
-     * settings). A requirement's output pattern is matched against this alone, so that it cannot pass on the
-     * bench's own text: a baud rate in the heading is not a baud rate the device printed.
+     * What the program or the device itself wrote, apart from this computer's words around it (the command line, the
+     * settings). A requirement's output pattern is matched against this alone, so that it cannot pass on
+     * those words: a baud rate in the heading is not a baud rate the device printed.
      */
     own) {
         // The caller gets the short form; the ledger keeps everything, so requirement patterns match the full output.
@@ -439,7 +439,7 @@ export class Engine {
         const head = `$ serial ${p.port} @ ${baud} baud, ${seconds} s`;
         const none = `(nothing received)\nLikely causes: the firmware prints at another baud rate than ${baud}; this is not the board's port; or the board printed before the port was opened and then nothing more (capture again while pressing its reset button, or for longer).`;
         // The record keeps what the board sent as it came. What is shown is the same text marked as the board's: a
-        // board can send anything, in the very words this bench uses for a result or an instruction.
+        // board can send anything, in the very words this computer uses for a result or an instruction.
         // Checks of printed lines are decided here from what the board sent, by the same arithmetic as for a simulated
         // run. The times are this computer's: when each line arrived, counted from when the port was opened.
         const lines = pieces.length ? timedLines(pieces) : text.split(/\r?\n/).map((t) => ({ text: t }));
@@ -447,7 +447,7 @@ export class Engine {
         const timedNote = pieces.length ? `Line times: ${SERIAL_TIME_NOTE}.` : "The lines carry no arrival times here (the port was read in batches), so only counts can be decided, not timing.";
         const times = results.length && pieces.length ? `\n\nARRIVAL TIMES (ms after the port was opened; ${DATA_NOTE}):\n${shownData(lines.slice(0, 120).map((l) => `${(Math.round((l.ms ?? 0) * 10) / 10).toString().padStart(8)} ms  ${l.text}`).join("\n"), 120, 16_000)}` : "";
         const checkLines = results.length ? `\n\nCHECKS (decided from the lines the board sent):\n${results.map((c) => c.text).join("\n")}\n${timedNote}` : "";
-        // The record keeps what the board sent as it came, apart from the checks, which are this bench's words.
+        // The record keeps what the board sent as it came, apart from the checks, which are this computer's words.
         const report = `${head}\n${text || none}${checkLines}`;
         const brief = text ? `${head}\nRECEIVED FROM THE BOARD (${DATA_NOTE}):\n${shownData(text)}${times}${checkLines}` : report;
         const failed = results.filter((c) => !c.pass).length;
@@ -455,8 +455,8 @@ export class Engine {
         return results.length ? { ...done, checks: results } : done;
     }
     /**
-     * Records serial output that something other than the bench read from the real board, such as the studio
-     * through the browser's Web Serial. The bench did not observe it, so the ledger says where it came from.
+     * Records serial output that something other than Deployable read from the real board, such as a page in a browser
+     * through the browser's Web Serial. Deployable did not observe it, so the ledger says where it came from.
      */
     async serialReceived(dir, p, ctx = {}) {
         const baud = p.baud ?? 115200;

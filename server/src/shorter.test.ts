@@ -108,7 +108,7 @@ describe("the reply", () => {
     const root = mkdtempSync(path.join(tmpdir(), "shorter-")), dir = path.join(root, "red_blink");
     mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(dir, "red_blink.ino"), "void setup() {}\nvoid loop() {}\n");
-    const server = buildMcp({ workspaceDir: path.join(root, ".home", "workspaces"), mounts: { red_blink: dir }, defaultProject: "red_blink", instruments: [], allowFlash: true, allowScpiWrite: false, token: "", origins: [], connector: true, lean: true, noSync: true } as unknown as BridgeOptions);
+    const server = buildMcp({ workspaceDir: path.join(root, ".home", "workspaces"), mounts: { red_blink: dir }, defaultProject: "red_blink", instruments: [], allowFlash: true, allowScpiWrite: false, lean: true } as unknown as BridgeOptions);
     const client = new Client({ name: "t", version: "1" }), [a, b] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(a), client.connect(b)]);
     const call = async (name: string, args: Record<string, unknown>) => ((await client.callTool({ name, arguments: args })).content as { text: string }[]).map((c) => c.text).join("\n");

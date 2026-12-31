@@ -17,7 +17,7 @@ import { checkSignals, eventLines, runText, type PinEvent, type SignalRun } from
  * the verify tool for the three that gave a wrong or lost answer (F1, F2, F3).
  */
 
-const base = (root: string, mount: string): BridgeOptions => ({ host: "127.0.0.1", port: 0, token: "test-token-123456", origins: [], workspaceDir: path.join(root, ".home", "workspaces"), instruments: [], allowFlash: false, allowScpiWrite: false, mounts: { default: mount }, defaultProject: "default", connector: true, lean: true, noSync: true });
+const base = (root: string, mount: string): BridgeOptions => ({ workspaceDir: path.join(root, ".home", "workspaces"), instruments: [], allowFlash: false, allowScpiWrite: false, mounts: { default: mount }, defaultProject: "default", lean: true });
 
 async function bench(extra: Partial<BridgeOptions> = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "findings2-"));

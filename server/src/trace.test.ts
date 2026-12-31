@@ -8,7 +8,7 @@ import * as trace from "./trace.js";
 import { judgeTrace, registerMap, traceFirmware, type TraceGate, type TracePeripheral, type TraceReport, type TraceTools } from "./trace.js";
 
 /**
- * A trace's report is a function of the image and of what is asked of it, not of how busy the bench is.
+ * A trace's report is a function of the image and of what is asked of it, not of how busy Deployable is.
  *
  * No emulator is started here and nothing waits: the programs a trace starts are stood in for, and each test
  * states what the emulator's log held when the run ended and whether the run was stopped by its real-time limit.
@@ -678,7 +678,7 @@ describe("an image whose stored parts are far apart", () => {
 /* ───── the one emulator of a trace, when it does not work ───── */
 
 /**
- * The tools of a trace on a bench whose emulator, driven through its monitor, does not do what it is given: `how`
+ * The tools of a trace on a computer whose emulator, driven through its monitor, does not do what it is given: `how`
  * says in which way. Started for one run with a script of its own, the emulator works, as in `tools`.
  */
 function brokenMonitor(emulate: (run: number, hooks: number) => Ran, how: "ends at once" | "is not installed" | "never answers" | "ends in its first run" | "works"): TraceTools & { starts: number; own: number; stops: number } {
@@ -755,7 +755,7 @@ describe("a trace whose one emulator does not work", () => {
   it("says the emulator is not installed when it is not, as before", async () => {
     const t = brokenMonitor(image, "is not installed");
     const never: TraceTools = { ...t, run: async (command, args, opts) => (command === "renode" ? { command, exitCode: null, output: "", durationMs: 0, timedOut: false, spawnError: "spawn renode ENOENT" } : t.run(command, args, opts)) };
-    expect(await traceFirmware(request, never)).toMatchObject({ ran: false, reason: "the emulator (Renode) is not installed on this bench" });
+    expect(await traceFirmware(request, never)).toMatchObject({ ran: false, reason: "the emulator (Renode) is not installed on this computer" });
   });
 
   it("is not tried that way again after it failed for two traces in a row, and no emulator is started ahead of a trace", async () => {

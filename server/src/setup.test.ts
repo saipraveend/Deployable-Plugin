@@ -26,7 +26,7 @@ describe.skipIf(process.platform !== "linux")("a download the person has not agr
     const work = path.join(dir, "work", "fw");
     mkdirSync(work, { recursive: true });
     writeFileSync(path.join(work, "fw.ino"), "void setup() {}\nvoid loop() {}\n");
-    const server = buildMcp({ workspaceDir: path.join(dir, "ws"), mounts: { fw: work }, instruments: [], allowFlash: true, allowScpiWrite: false, token: "", origins: [], connector: true, lean: true, noSync: true } as unknown as BridgeOptions);
+    const server = buildMcp({ workspaceDir: path.join(dir, "ws"), mounts: { fw: work }, instruments: [], allowFlash: true, allowScpiWrite: false, lean: true } as unknown as BridgeOptions);
     const client = new Client({ name: "t", version: "1" });
     const [a, b] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(a), client.connect(b)]);
@@ -76,7 +76,7 @@ describe.skipIf(process.platform !== "linux")("a download the person has not agr
 describe("what each tool says of itself", () => {
   it("has a title for people, and says whether it only reads", async () => {
     for (const lean of [true, false]) {
-      const server = buildMcp({ workspaceDir: mkdtempSync(path.join(tmpdir(), "titles-")), mounts: {}, instruments: [], allowFlash: true, allowScpiWrite: true, trace: true, token: "", origins: [], connector: lean, lean } as unknown as BridgeOptions);
+      const server = buildMcp({ workspaceDir: mkdtempSync(path.join(tmpdir(), "titles-")), mounts: {}, instruments: [], allowFlash: true, allowScpiWrite: true, trace: true, lean } as unknown as BridgeOptions);
       const client = new Client({ name: "t", version: "1" });
       const [a, b] = InMemoryTransport.createLinkedPair();
       await Promise.all([server.connect(a), client.connect(b)]);

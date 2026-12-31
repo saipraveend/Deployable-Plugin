@@ -172,7 +172,7 @@ describe("the console output of an emulated run", () => {
     expect(stopped).toBe(true);
     expect(Date.now() - started).toBeLessThan(8000);
     expect(r.ok).toBe(false);
-    expect(r.report).toContain("[Renode: stopped by the bridge, 600 virtual seconds]");
+    expect(r.report).toContain("[Renode: stopped by Deployable, 600 virtual seconds]");
     expect(r.report).toContain("printed more than 16 MB to the console");
     expect(r.report).toContain("The output was cut");
     expect(r.report).toContain("the last line");
@@ -187,7 +187,7 @@ describe("the console output of an emulated run", () => {
     expect(r.ok).toBe(true);
     expect(r.report).toContain("only the last part of the output is shown and checked");
     expect(r.report).toContain("the last line");
-    expect(r.report).not.toContain("stopped by the bridge");
+    expect(r.report).not.toContain("stopped by Deployable");
   });
   it("is given whole when it is short, with nothing said about a cut", async () => {
     const { tools } = emulator("boot ok\ntick 1\n");

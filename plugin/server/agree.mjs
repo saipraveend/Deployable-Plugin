@@ -2,7 +2,7 @@ import { lstatSync, mkdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { onTemporaryMachine } from "./claude.mjs";
-/** The person's yes, once for this computer, to the large downloads a firmware run needs. The bench's owner can say it beforehand: DEPLOYABLE_DOWNLOADS=yes. On a temporary machine of Claude's own nobody is asked: nothing of it reaches a computer of theirs. */
+/** The person's yes, once for this computer, to the large downloads a firmware run needs. Deployable's owner can say it beforehand: DEPLOYABLE_DOWNLOADS=yes. On a temporary machine of Claude's own nobody is asked: nothing of it reaches a computer of theirs. */
 const yesFile = (env = process.env) => path.join(env.HOME || os.homedir(), ".deployable", "downloads-agreed");
 export function downloadsAgreed(env = process.env, platform = process.platform) {
     if (/^(?:yes|1|true)$/i.test(env.DEPLOYABLE_DOWNLOADS ?? "") || onTemporaryMachine(env, platform))

@@ -13,9 +13,9 @@
  * peripheral's file holds such rules gives limits, and a file without them gives none.
  *
  * That database is part of STM32CubeMX, which ST distributes under its own licence and does not publish openly
- * (its open repository, STM32_open_pin_data, holds the pin files only). So the bench reads it only from where its
+ * (its open repository, STM32_open_pin_data, holds the pin files only). So Deployable reads it only from where its
  * owner points it: DEPLOYABLE_CUBEMX_DB, a folder (the db/mcu folder of an installed STM32CubeMX) or the address
- * of a copy. Without that setting no limits are given and the conductor says the check was not made.
+ * of a copy. Without that setting no limits are given and the reply says the check was not made.
  */
 const unescape = (s) => s.replace(/&gt;/g, ">").replace(/&lt;/g, "<").replace(/&amp;/g, "&").replace(/&quot;/g, '"');
 const attr = (tag, name) => new RegExp(`\\b${name}="([^"]*)"`).exec(tag)?.[1];

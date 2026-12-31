@@ -10,8 +10,7 @@ import { LinkRefused, appendRegular, canvasPath, canvasPathForRead, readRegular,
  * The canvas: what the device must do, and the evidence that it does.
  *
  * It is plain data in the project's `.deployable/` folder, so it travels with the
- * code, diffs in git, and reads the same from the VS Code extension, the web studio
- * and any agent. Nothing here calls a model.
+ * code, diffs in git, and reads the same from any agent. Nothing here calls a model.
  *
  *   requirements.json   the cards
  *   evidence.jsonl      append-only ledger of every build, test, emulation, flash and measurement
@@ -66,7 +65,7 @@ export interface Link {
   /** `inconclusive`: the evidence holds nothing that could decide it, e.g. the board printed nothing at all. */
   verdict: "pass" | "fail" | "inconclusive";
   /**
-   * `check`: the bridge matched the requirement's pattern against the output. `said`: an agent reported what the
+   * `check`: Deployable matched the requirement's pattern against the output. `said`: an agent reported what the
    * person saw at the board and the person could not be asked to confirm it; kept and shown, and never counted as
    * the person's word or as a result. Otherwise a judgement.
    */
@@ -259,14 +258,6 @@ export async function writeCanvasText(dir: string, parts: string[], text: string
   return at;
 }
 
-/** Adds text to the end of one of Deployable's files in the project. A link at its name, or above it, is refused. */
-export async function appendCanvasText(dir: string, parts: string[], text: string): Promise<string> {
-  mustNameAFile(parts);
-  const at = await canvasPath(dir, ...parts);
-  await appendRegular(at, text);
-  return at;
-}
-
 /** Removes one of Deployable's files in the project. A link left at its name is removed itself, never what it leads to. */
 export async function removeCanvasFile(dir: string, ...parts: string[]): Promise<void> {
   if (!namesAFile(parts)) return;
@@ -426,7 +417,7 @@ export async function readEvidenceOutput(dir: string, id: string): Promise<strin
 }
 
 /**
- * What the program itself printed in a run, where the bench kept it apart from its own report. A requirement's
+ * What the program itself printed in a run, where Deployable kept it apart from its own report. A requirement's
  * output pattern is matched against this: the report quotes the checks ("FAIL lines matching /hello/"), and a
  * pattern must not pass on that echo. An empty text is an answer too: the program printed nothing.
  */
@@ -442,7 +433,7 @@ export async function recordEvidence(
   dir: string,
   entry: Omit<Evidence, "id" | "at" | "fingerprint" | "mac" | "foreign"> & { fingerprint?: string },
   output: string,
-  /** What the program itself printed, kept apart from the bench's report (see readProgramOutput). */
+  /** What the program itself printed, kept apart from Deployable's report (see readProgramOutput). */
   own?: string,
 ): Promise<Evidence> {
   // A step that ran a while should pass the fingerprint taken when it started (the sources it really used).
@@ -787,8 +778,8 @@ export async function linkEvidence(
   } else if (req.expect && silentBoard) {
     link = { evidence: evidence.id, verdict: "inconclusive", by: "check", at, note: note ?? "Nothing was received from the board, so the output could not be checked. Check the port and press RESET while reading." };
   } else if (req.expect) {
-    // What the program printed, where the bench kept that apart. Only a record that has no such text (one made
-    // before it was kept) is matched on the bench's report; a program that printed nothing matches nothing.
+    // What the program printed, where Deployable kept that apart. Only a record that has no such text (one made
+    // before it was kept) is matched on Deployable's report; a program that printed nothing matches nothing.
     const output = (await readProgramOutput(dir, evidence.id)) ?? (await readEvidenceOutput(dir, evidence.id)) ?? "";
     // Case does not decide a requirement: "Heartbeat 1" meets /^heartbeat \d+/. A model fix for a capital letter wastes a run.
     // The pattern is run within a time limit: one that does not finish on this output decides nothing, and is never a pass.

@@ -10,7 +10,6 @@ import {
 } from "./canvas.js";
 import { writeResultPage } from "./page.js";
 import { LinkRefused } from "./safefs.js";
-import { renderSharePage } from "./share.js";
 import { readTarget, writeTarget } from "./target.js";
 
 const made: string[] = [];
@@ -207,9 +206,6 @@ describe("a canvas that came with the folder", () => {
     expect(page.summary).toMatch(/^0 of 1 requirement passed/);
     expect(page.summary).not.toMatch(/[1-9]\d* shown on real hardware/);
     expect(html).not.toContain("You checked this at the board");
-    const shared = renderSharePage("p", await canvasState(dir), new Date(0));
-    expect(shared).not.toContain("Passed on");
-    expect(shared).not.toContain("a person's judgement");
 
     await recordEvidence(dir, run({ kind: "flash", level: "hardware", summary: "board programmed", command: "zephyr flash" }), "ok");
     await linkEvidence(dir, { requirement: "R1", verdict: "pass", note: "the relay clicks", actor: "user" });
@@ -465,7 +461,7 @@ describe("a requirement's output pattern", () => {
     await addRequirement(dir, { title: "Prints its baud rate", statement: "The console prints 115200.", method: "serial", expect: "115200" });
     const report = "$ serial /dev/ttyACM0 @ 115200 baud, 5 s\nhello";
     const serial = (bytes: number) => run({ kind: "serial", level: "hardware", summary: "read", command: "serial", detail: { port: "/dev/ttyACM0", baud: 115200, bytes } });
-    // The board printed only hello: the 115200 in the bench's own first line is not the board's.
+    // The board printed only hello: the 115200 in Deployable's own first line is not the board's.
     const hello = await recordEvidence(dir, serial(6), report, "hello\n");
     expect((await linkEvidence(dir, { requirement: "R1", evidence: hello.id, actor: "agent" })).link).toMatchObject({ verdict: "fail", by: "check" });
     // A capture, or a recording, whose own text is empty: nothing to match, whatever the report says.

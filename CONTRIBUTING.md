@@ -1,34 +1,30 @@
 # Contributing
 
-Deployable is in beta. The most useful thing you can send is a report of what happened when you used it: open an
-issue with one of the two forms (something went wrong; Deployable said "not supported"). Security problems go
-through the repository's **Security** tab, not a public issue ([SECURITY.md](SECURITY.md)).
+The most useful thing you can send is [how it went on your board](https://github.com/saipraveend/deployable-plugin/issues/new/choose). Report security problems [privately](SECURITY.md).
 
 ## Changing the code
 
 ```bash
 npm install
-npx tsc --noEmit
-npx vitest run        # needs Node 22; a few minutes with Zephyr installed, a minute or two without
-npm run bundle        # writes plugin/server/ and plugin/THIRD_PARTY_NOTICES.md
-npm run skill         # copies the plugin's skill to .claude/skills
+npm run check
 ```
 
-- The source is in `server/src`; the skill is `plugin/skills/firmware/SKILL.md`, kept short, with the
-  detail in `references/`. A rule goes in only if it prevents a failure on a real board or is a fact a model gets wrong; one that
-  only suits the simulated run is advice in `references/checkable.md`. Never edit
-  `plugin/server/` by hand: change the source, run `npm run bundle`, and commit both. CI builds
-  it again and fails if the committed files are not exactly what the source builds.
-- Add a test for what you change. Tests that need Zephyr, an Arm compiler or an emulator skip themselves where
-  those are missing, so the suite passes on a plain machine.
-- Decisions about a requirement are made by rules over figures from a run, never by a model. A change that lets a
-  simulated run count as hardware, or a judgement overrule a failed check, will not be merged.
-- A change to the skill or to what a tool replies can make results worse. [compare/](compare/README.md) measures that against the same
-  model with no plugin.
-- When Deployable cannot do something, the reply says `NOT SUPPORTED BY DEPLOYABLE`, what it still does, and how to
-  carry on (`server/src/support.ts`). It is not reported as an error.
-- Write messages and comments in plain words and short sentences, as the code already does. Comments say why.
-- Do not put a name of a person, a path in your home folder, a token or a key in a commit. Test data that needs a
-  path uses a made-up one. The author's name stands in `NOTICE`, `CITATION.cff` and the README's credit, and nowhere else.
+This checks the types, runs the tests (Node 22), writes the bundle and validates the plugin. `npm run e2e` runs the plugin on real toolchains; it also needs `gcc-arm-none-eabi` and `qemu-system-arm`. `npm run evals` checks how Claude uses the plugin, on your own Claude account.
 
-By contributing you agree that your work is under the repository's licence, Apache-2.0 ([LICENSE](LICENSE)). `plugin/NOTICE` is a copy of [NOTICE](NOTICE): change them together.
+| Folder | What it is |
+|---|---|
+| `plugin/` | What users install: the skill, the server and the installers |
+| `server/src/` | The server's source and tests |
+| `makers/` | The chip makers' own servers, one small plugin each |
+| `tests/` | End-to-end checks, and cases for `claude plugin eval` |
+| `examples/` | A finished project to look at |
+
+- Never edit `plugin/server/` by hand. Change `server/src`, run `npm run bundle`, and commit both: CI fails if they differ.
+- Add a test for what you change. Tests that need Zephyr, an Arm compiler or an emulator skip themselves where those are missing.
+- Rules over a run's figures decide a requirement, never a model. A simulated run never counts as hardware, and a judgement never overrules a failed check.
+- When Deployable cannot do something, the reply says `NOT SUPPORTED BY DEPLOYABLE` and how to carry on (`server/src/support.ts`).
+- Keep the skill short. A rule goes in only if it prevents a failure on a real board, or is a fact a model gets wrong.
+- Write plain words and short sentences. Comments say why.
+- Commit no personal name, home path, token or key.
+
+Your work is contributed under [Apache-2.0](LICENSE). `plugin/NOTICE` and `plugin/LICENSE` are copies of the ones here: change them together.

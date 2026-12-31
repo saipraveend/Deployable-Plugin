@@ -228,7 +228,7 @@ describe("in the connector", () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "ending-")), dir = path.join(root, "fw");
     await mkdir(dir, { recursive: true });
     await writeFile(path.join(dir, "fw.ino"), "void setup() {}\nvoid loop() {}\n");
-    const server = buildMcp({ host: "127.0.0.1", port: 0, token: "test-token-123456", origins: [], workspaceDir: path.join(root, ".home", "workspaces"), instruments: [], allowFlash: false, allowScpiWrite: false, mounts: { fw: dir }, defaultProject: "fw", connector: true, lean: true } as unknown as Parameters<typeof buildMcp>[0]);
+    const server = buildMcp({ workspaceDir: path.join(root, ".home", "workspaces"), instruments: [], allowFlash: false, allowScpiWrite: false, mounts: { fw: dir }, defaultProject: "fw", lean: true } as unknown as Parameters<typeof buildMcp>[0]);
     const [a, b] = InMemoryTransport.createLinkedPair();
     await server.connect(a);
     const client = new Client({ name: "t", version: "1" }, { capabilities: { elicitation: {} } });

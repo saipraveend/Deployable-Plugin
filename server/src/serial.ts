@@ -8,7 +8,7 @@ import { run } from "./exec.js";
 /**
  * Serial access. Uses the `serialport` package when it is installed; otherwise falls
  * back to what the operating system already provides (PowerShell's SerialPort on
- * Windows, stty on Linux and macOS), so the bridge works bundled with no native modules.
+ * Windows, stty on Linux and macOS), so Deployable works bundled with no native modules.
  */
 
 export interface PortInfo {

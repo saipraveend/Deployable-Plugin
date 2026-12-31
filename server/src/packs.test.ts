@@ -41,7 +41,7 @@ function deviceVectors(p: BoardPack): string[] {
   return table.replace(/\/\*[\s\S]*?\*\//g, "").split(",").map((e) => e.trim()).filter(Boolean).slice(16);
 }
 
-describe("Makefiles parse on old GNU make (PKX-1)", () => {
+describe("Makefiles parse on old GNU make", () => {
   // make before 4.3 (macOS has 3.81) takes a "#" inside $(...) for the start of a comment, and has no 4.x syntax.
   it.each(MAKE_PACKS.map((p) => [p.id, p] as const))("%s: no bare # outside recipes, no make 4 syntax", (_, p) => {
     const lines = p.files.Makefile!.split("\n").filter((l) => !l.startsWith("\t") && !/^\s*#/.test(l));
@@ -52,7 +52,7 @@ describe("Makefiles parse on old GNU make (PKX-1)", () => {
   });
 });
 
-describe("float printf detection (PK-7)", () => {
+describe("float printf detection", () => {
   const ldflags = (dir: string) => make(dir, ["-n", "firmware.elf"]);
   it.runIf(HAS_MAKE).each(MAKE_PACKS.map((p) => [p.id, p] as const))("%s: a float format in a header or with a space flag links float printf", async (_, p) => {
     const inHeader = await project(p, { "src/fmt.h": '#define VOLT_FMT "%.3f V\\n"\n', "src/main.c": '#include "fmt.h"\n#include <stdio.h>\nint main(void) { printf(VOLT_FMT, 1.0); return 0; }\n' });
@@ -68,7 +68,7 @@ describe("float printf detection (PK-7)", () => {
   });
 });
 
-describe("make test (PKX-2, PK-3)", () => {
+describe("make test", () => {
   const nrf = MAKE_PACKS.find((p) => p.id === "nrf51-microbit-baremetal")!;
   const failing = '#include <stdio.h>\nint main(void) { printf("R1 parse: got %d want %d", 3, 4); return 1; }\n';
   const passing = '#include <stdio.h>\nint main(void) { printf("PASS R1 parse"); return 0; }\n';
@@ -125,7 +125,7 @@ describe("make test (PKX-2, PK-3)", () => {
   });
 });
 
-describe("interrupt masking without CMSIS (PK-1)", () => {
+describe("interrupt masking without CMSIS", () => {
   it.each(MAKE_PACKS.map((p) => [p.id, p] as const))("%s: the brief names only functions the pack provides", (_, p) => {
     expect(p.files["bsp/board.h"]).toMatch(/board_irq_save\(void\)[\s\S]*board_irq_restore\(uint32_t m\)[\s\S]*board_irq_enable\(uint32_t n\)/);
     for (const brief of [p.brief, leanBrief(p)]) {
@@ -156,7 +156,7 @@ describe("interrupt masking without CMSIS (PK-1)", () => {
   });
 });
 
-describe("vector tables (PK-2)", () => {
+describe("vector tables", () => {
   it.each(MAKE_PACKS.map((p) => [p.id, p] as const))("%s: every named handler is a weak default and its number is shown", (_, p) => {
     const v = deviceVectors(p);
     const named = v.filter((h) => h !== "Default_Handler");
@@ -197,7 +197,7 @@ async function qemuRate(dir: string, machine: string, seconds: number): Promise<
   return rates[Math.floor(rates.length / 2)]!;
 }
 
-describe("LM3S6965 tick on QEMU (PK-4)", () => {
+describe("LM3S6965 tick on QEMU", () => {
   const lm = MAKE_PACKS.find((p) => p.id === "lm3s6965-baremetal")!;
   const ticker = (setup = "") => `#include "board.h"\n#include <stdio.h>\nint main(void)\n{\n    board_init();\n${setup}    for (;;) { printf("t %lu\\n", (unsigned long)millis()); delay_ms(250); }\n}\n`;
 
@@ -228,7 +228,7 @@ describe("LM3S6965 tick on QEMU (PK-4)", () => {
   });
 });
 
-describe("Netduino 2 pins (PK-8)", () => {
+describe("Netduino 2 pins", () => {
   // Secret Labs' firmware for the board: the user LED and USART1's pins, each written as port * 16 + pin.
   const selector = readFileSync(path.resolve("tests/fixtures/packs/netduino2_platform_selector.h"), "utf8");
   const pin = (n: number) => `P${String.fromCharCode(65 + (n >> 4))}${n & 15}`;
@@ -263,7 +263,7 @@ describe("Netduino 2 pins (PK-8)", () => {
   });
 });
 
-describe("vector tables against the vendor's start-up files (PK-5)", () => {
+describe("vector tables against the vendor's start-up files", () => {
   // The vector tables of the start-up files of the releases the packs name (tests/fixtures/packs/, cut down).
   const vendor: Record<string, string> = {
     "stm32g431-nucleo-baremetal": "startup_stm32g431xx.s", "stm32f405-baremetal": "startup_stm32f405xx.s",
@@ -329,7 +329,7 @@ describe("registers against ST's CMSIS headers", () => {
   });
 });
 
-describe("Zephyr brief (PK-6)", () => {
+describe("Zephyr brief", () => {
   it.each(ZEPHYR_PACKS.map((p) => [p.id, p] as const))("%s: allows prj.conf options and devicetree pins", (_, p) => {
     for (const brief of [p.brief, leanBrief(p)]) {
       expect(brief).not.toMatch(/Do not write or change them|Do not use drivers/);

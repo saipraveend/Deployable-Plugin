@@ -176,7 +176,7 @@ export const which = (cmd: string): string | undefined =>
 
 /**
  * Where Zephyr is, found when it is first needed, so that installing it during a session needs no restart.
- * ZEPHYR_BASE wins; otherwise the place Deployable's installer uses, then the hosted bench's. Which compiler a
+ * ZEPHYR_BASE wins; otherwise the place Deployable's installer uses, then /opt/zephyr. Which compiler a
  * board is built with is chosen per build (toolchainEnv).
  */
 export function findZephyr(): string | undefined {
@@ -267,11 +267,6 @@ function installOnce(script: string, args: string[], timeoutMs: number, onOutput
     if (timer) clearTimeout(timer);
     if (stop) signal?.removeEventListener("abort", stop);
   });
-}
-
-/** What is being installed right now, for a status line. */
-export function installsRunning(): string[] {
-  return [...jobs.keys()].map((k) => k.split(" ").slice(1).join(" ") || path.basename(k.split(" ")[0]!));
 }
 
 /** The hosts Deployable's installers download from: Zephyr and its SDK, Python packages, Renode. */
@@ -1201,12 +1196,12 @@ export function planBuild(action: BuildAction, p: BuildParams, dir: string = pro
         return [{ cmd: "west", args: ["build", "-p", fresh, "-b", board, ...where], ...(Object.keys(tools).length ? { env: tools } : {}), cwd: base }];
       }
       if (action === "clean") return [{ removeDir: "build" }];
-      throw new Error("Running tests is not supported for Zephyr projects through the bridge yet.");
+      throw new Error("Running tests is not supported for Zephyr projects yet.");
     case "espidf": {
       const t = board ? [`-DIDF_TARGET=${board}`] : [];
       if (action === "build") return [{ cmd: "idf.py", args: [...t, "build"] }];
       if (action === "clean") return [{ cmd: "idf.py", args: ["fullclean"] }];
-      throw new Error("Running tests is not supported for ESP-IDF projects through the bridge yet.");
+      throw new Error("Running tests is not supported for ESP-IDF projects yet.");
     }
     case "cmake": {
       const build: Step[] = [

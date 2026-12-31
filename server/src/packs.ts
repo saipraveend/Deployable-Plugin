@@ -6,11 +6,11 @@
  * moves between those boards unchanged. Zephyr packs fix the project files and leave the
  * rest to the RTOS.
  *
- * This file is plain data with no imports: the browser studio and the bench both use it.
+ * This file is plain data with no imports.
  * What is checked, and where: packs.test.ts builds every bare-metal pack where arm-none-eabi-gcc is installed, and
  * holds its vector table to the vendor's start-up file (tests/fixtures/packs/) and its register addresses to ST's
  * CMSIS headers where a Zephyr workspace has them. `--self-test` builds every pack and runs it on each emulator it
- * is mapped to, timing its tick against the emulator's clock. Nothing here has been run on the boards themselves.
+ * is mapped to, timing its tick against the emulator's clock.
  */
 
 export type PackFiles = Record<string, string>;
@@ -27,7 +27,7 @@ export interface BoardPack {
   brief: string;
   /** Where the application goes. */
   entry: string;
-  /** How the project is built. Zephyr packs need a Zephyr workspace on the bench. */
+  /** How the project is built. Zephyr packs need a Zephyr workspace on Deployable. */
   buildSystem: "make" | "zephyr";
   /** The build system's name for the board, where it needs one. */
   board?: string;
@@ -646,14 +646,14 @@ interface Cmsis {
   commit: string;
 }
 
-/** Arm's CMSIS core headers, the same release the bench installs. */
+/** Arm's CMSIS core headers, the same release Deployable installs. */
 const CMSIS_CORE_VERSION = "v6.2.0";
 /** The commit each release tag names: what a fetch must land on (see Cmsis.commit). */
 export const CMSIS_CORE_COMMIT = "6f0a58d01aa9bd2feba212097f9afe7acd991d52";
 export const CMSIS_DSP_COMMIT = "4b4fa8ff218ca5ac20bad71b653a37d93815f24b";
 /** A recipe line that stops the build unless the clone in `dir` is at `commit`. Nothing is installed from a clone that is not. */
 const PINNED = (dir: string, commit: string, what: string) => `\t@[ "$$(git -C ${dir} rev-parse HEAD)" = "${commit}" ] || { echo "${what}: the release tag no longer names commit ${commit}. Nothing was installed: check the release before building."; exit 1; }`;
-/** Arm's CMSIS-DSP library, the same release the bench builds. */
+/** Arm's CMSIS-DSP library, the same release Deployable builds. */
 export const CMSIS_DSP_VERSION = "v1.17.1";
 /** The function groups of CMSIS-DSP that are built: each is one file that includes the group's sources. */
 export const CMSIS_DSP_GROUPS = ["BasicMathFunctions", "FastMathFunctions", "FilteringFunctions", "ControllerFunctions", "TransformFunctions", "StatisticsFunctions", "SupportFunctions", "CommonTables", "ComplexMathFunctions", "MatrixFunctions", "InterpolationFunctions", "WindowFunctions"];
@@ -667,7 +667,7 @@ export const dspVariant = (cpu: string) => cpu.replace(/-m(?:cpu|fpu|float-abi)=
  * expression over symbol names. These are the compiler runtime's own names (the Arm run-time ABI's __aeabi_
  * helpers, and libgcc's names for the divisions), the same for every chip this compiler builds for: nothing here
  * is one chip's. The build prints which of them the image links, and which functions call them, on lines of their
- * own; the conductor (packages/core/src/arithmetic.ts) sorts the names into kinds for its wording.
+ * own.
  */
 export const SOFTWARE_ARITHMETIC = "__aeabi_u?[il]divmod|__aeabi_u?idiv|__u?divmod[sd]i4|__u?(div|mod)[sd]i3|__aeabi_[fd][a-z0-9]+|__aeabi_c[fd][a-z]+|__aeabi_u?[il]2[fd]";
 
@@ -708,7 +708,7 @@ CONSOLE = built in
 endif
 ${cmsis ? `
 # ST's CMSIS device header (${cmsis.header}) and Arm's CMSIS core headers (both Apache-2.0).
-# The bench has them in /opt/cmsis. Elsewhere, the first build that needs them fetches the same
+# Taken from /opt/cmsis where it is there. Elsewhere, the first build that needs them fetches the same
 # releases into cmsis/ (git required, once); "make cmsis" does it on purpose.
 CMSIS  ?= /opt/cmsis
 ifeq ($(wildcard $(CMSIS)/device/${cmsis.family}/${cmsis.header}),)
@@ -820,7 +820,7 @@ test: $(NEED_CMSIS) $(GEN)
 \t  else echo "FAIL $$t did not compile"; fail=1; fi; done; exit $$fail
 
 ${flash.length ? `# Programs the board through its debug probe, with whichever of these tools is installed.
-# (The tools are tried in this order; the commands have not been run by Deployable, which has no board attached.)
+# (The tools are tried in this order.)
 flash: firmware.elf firmware.bin
 \t@${flash.map((f) => `if command -v ${f.split(" ")[0]} >/dev/null 2>&1; then echo '${f}'; ${f}; el`).join("")}se echo "No flashing tool found. Install one of: ${flash.map((f) => f.split(" ")[0]).join(", ")}."; exit 1; fi
 
@@ -1618,7 +1618,7 @@ export const BOARD_PACKS: BoardPack[] = [
     cpuFlags: "-mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard", clock: "16 MHz internal HSI16 clock", led: "green LED LD2 on PA5", consoleIrq: "USART2_IRQHandler",
     // 32 KB of RAM in one piece from 0x20000000, by the vendor's pack description (SRAM, 0x8000) and by ST's own
     // linker script for the part (RAM 32K, stack at its top): SRAM1, SRAM2 and, mapped directly behind them, the
-    // CCM SRAM. The package used to stop at 22 KB, before the CCM part.
+    // CCM SRAM.
     flashOrigin: "0x08000000", flashK: 128, ramK: 32, boardC: STM32G4_BOARD_C,
     irqs: STM32G431_IRQS, cmsis: { family: "g4", device: "STM32G431xx", header: "stm32g4xx.h", version: "v1.2.6", commit: "25664ddc3a7624ae9627ae8c4c672073dc5b2539" },
     reserved: { PA2: "console UART TX (USART2, ST-LINK virtual COM port)", PA3: "console UART RX (USART2)", PA5: "user LED LD2" },
@@ -1716,10 +1716,6 @@ export const BOARD_PACKS: BoardPack[] = [
   }),
 ];
 
-export function findPack(targetId: string | undefined): BoardPack | undefined {
-  return targetId ? BOARD_PACKS.find((p) => p.targets.includes(targetId)) : undefined;
-}
-
 /** Where a pack runs without the board: the simulate arguments, or that it runs on the board only. */
 function runsOn(p: BoardPack): string {
   const { qemu, renode } = p.emulators;
@@ -1728,8 +1724,8 @@ function runsOn(p: BoardPack): string {
 }
 
 /**
- * The brief for an agent working on its own (Claude Code with Deployable's tools), about a tenth of `brief`, which is
- * written for the studio: what the starter does, where the application goes, the pins it uses, how to build and run.
+ * The brief for an agent working on its own (Claude Code with Deployable's tools), about a tenth of `brief`, the long one:
+ * what the starter does, where the application goes, the pins it uses, how to build and run.
  * The details are in the files it wrote (bsp/board.h, bsp/startup.c), which the agent can read.
  */
 export function leanBrief(p: BoardPack): string {

@@ -22,8 +22,8 @@ import { toSketchNames, type MadeSketch } from "./sketch.js";
 export const LIVE_BOARD = "native_sim_live";
 /** A board of Zephyr's with the same processor, by which its compiler is found and installed. */
 const LIVE_BUILD = "live-build";
-/** Where the program is loaded, and how large it may be. */
-const RAM = 0x80000000, CODE_LIMIT = 4 * 1024 * 1024;
+/** How large the program may be. */
+const CODE_LIMIT = 4 * 1024 * 1024;
 
 /** The board's description: the simulated board's parts that are not the host computer's, on the page's processor. */
 const BOARD_DTS = `/* Written by Deployable: the live board, with the parts of Zephyr's native_sim. */

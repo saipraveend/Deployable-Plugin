@@ -118,7 +118,7 @@ async function simulateQemu(input) {
         : "";
     const crashed = FAULT.test(output);
     // Firmware normally runs forever, so being stopped at the time limit is the expected outcome.
-    const ended = r.timedOut ? `ran for ${req.seconds} s, then stopped by the bridge` : `emulator exited on its own with code ${r.exitCode}`;
+    const ended = r.timedOut ? `ran for ${req.seconds} s, then stopped by Deployable` : `emulator exited on its own with code ${r.exitCode}`;
     const startFailed = !r.timedOut && r.exitCode !== 0;
     const EMULATION = "This is an emulation: the CPU core and the modelled peripherals behave like the chip, unmodelled peripherals do not. A clean run here is not proof on hardware.";
     const printed = output ? tail(output, 6000) : "";
@@ -236,7 +236,7 @@ async function simulateRenode(req, tools) {
         const emulatorLog = emulator ? tail(emulator, 2000) : "";
         const text = (uartHeading, uartBody, logHeading, logBody) => [
             `$ renode ${req.machine} · ${path.basename(req.firmware)} · ${uart}`,
-            `[Renode: ${flooded ? "stopped by the bridge" : r.timedOut ? "did not finish in time" : `exit code ${r.exitCode}`}, ${req.seconds} virtual seconds${req.systickHz ? `, SysTick at ${req.systickHz} Hz` : ""}]`,
+            `[Renode: ${flooded ? "stopped by Deployable" : r.timedOut ? "did not finish in time" : `exit code ${r.exitCode}`}, ${req.seconds} virtual seconds${req.systickHz ? `, SysTick at ${req.systickHz} Hz` : ""}]`,
             !captured && !r.timedOut ? "[The run did not get as far as reading the console: the script stopped early. See the emulator log below.]" : "",
             flooded ? `[The firmware printed more than ${UART_LOG_LIMIT / (1024 * 1024)} MB to the console, so the run was stopped before its time was up. The output was cut: only its last part is shown and checked.]` : read?.more ? "[The firmware printed more than is read; only the last part of the output is shown and checked.]" : "",
             crashed ? "[The emulated CPU faulted, or the firmware reported a fatal error: see the output below.]" : "",
@@ -261,7 +261,7 @@ async function simulateRenode(req, tools) {
         await rm(dir, { recursive: true, force: true });
     }
 }
-/** @param tools the programs the run starts (the emulator): this bench's own unless a test stands in for them */
+/** @param tools the programs the run starts (the emulator): this computer's own unless a test stands in for them */
 export function simulate(req, tools = BENCH) {
     return req.engine === "qemu" ? simulateQemu(req) : simulateRenode(req, tools);
 }

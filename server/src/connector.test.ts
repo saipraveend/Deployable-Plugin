@@ -8,16 +8,15 @@ import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it } from "vitest";
 import { canvasState, fingerprint, linkEvidence, readEvidence, readRequirements, recordEvidence, writeRequest } from "./canvas.js";
 import { Knowledge } from "./knowledge.js";
-import { clientAddress } from "./bridge.js";
 import { narrowFacts, openerFor } from "./replies.js";
 import { buildMcp, type BridgeOptions } from "./server.js";
 import { frameworkOf } from "./framework.js";
 import { lessonScope, recordRun } from "./experience.js";
-import { artifactsIn, WorkspaceStore } from "./workspace.js";
+import { artifactsIn } from "./workspace.js";
 
 /**
  * The tools as an agent run on its own meets them (the plugin: stdio, lean): what it may and may not record, and
- * what it is told. No Zephyr build is made here; runs are recorded as the bench records them.
+ * what it is told. No Zephyr build is made here; runs are recorded as Deployable records them.
  */
 
 const REQUEST = "Blink the green LED twice a second and print the count on the serial port every 500 ms.";
@@ -32,7 +31,7 @@ const VALUES = [
   { name: "PRINT_MS", value: "500", unit: "ms", from: "S2" },
 ];
 
-const base = (root: string, mount: string): BridgeOptions => ({ host: "127.0.0.1", port: 0, token: "test-token-123456", origins: [], workspaceDir: path.join(root, ".home", "workspaces"), instruments: [], allowFlash: false, allowScpiWrite: false, mounts: { default: mount }, defaultProject: "default", connector: true, lean: true, noSync: true });
+const base = (root: string, mount: string): BridgeOptions => ({ workspaceDir: path.join(root, ".home", "workspaces"), instruments: [], allowFlash: false, allowScpiWrite: false, mounts: { default: mount }, defaultProject: "default", lean: true });
 
 /** `person`: a client that can put a question to the person, who answers every one that way. Without it the client cannot ask. */
 type Person = "yes" | "no";
@@ -340,31 +339,6 @@ describe("a build's files", () => {
   });
 });
 
-describe("a synced workspace", () => {
-  it("does not prune the person's files through a folder that became a link leading out", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "prune-"));
-    const outside = path.join(root, "mine");
-    await mkdir(outside, { recursive: true });
-    await writeFile(path.join(outside, "main.c"), "the person's own file\n");
-    const store = new WorkspaceStore(path.join(root, "ws"));
-    await store.sync("p", [{ path: "src/main.c", content: "x" }], false);
-    const dir = store.projectDir("p");
-    // A build replaces src with a link to the person's folder; the next sync no longer has src/main.c.
-    await rm(path.join(dir, "src"), { recursive: true });
-    await symlink(outside, path.join(dir, "src"));
-    await store.sync("p", [{ path: "other.c", content: "y" }], true);
-    expect(await readFile(path.join(outside, "main.c"), "utf8")).toBe("the person's own file\n");
-  });
-});
-
-describe("the bench's guard on guessed tokens", () => {
-  it("believes a forwarded address only behind the bench's own proxy", () => {
-    const req = { headers: { "x-forwarded-for": "203.0.113.9" }, socket: { remoteAddress: "127.0.0.1" } } as unknown as Parameters<typeof clientAddress>[0];
-    expect(clientAddress(req)).toBe("127.0.0.1");
-    expect(clientAddress(req, true)).toBe("203.0.113.9");
-  });
-});
-
 describe("the facts of a chip, cut down to what the code uses", () => {
   const facts = {
     part: "STM32G431RB", device: "STM32G431RBTx", peripherals: ["TIM2", "TIM3", "USART2", "ADC1"],
@@ -560,7 +534,7 @@ describe("what the person is asked, and what the tools say of themselves", () =>
     expect(actions(full)).toEqual(["build", "test", "clean"]);
     for (const name of ["verify", "build"]) {
       const t = lean.find((x) => x.name === name)!;
-      expect(t.description, name).toMatch(/runs the project's own build scripts and its program on this computer, with the person's rights/);
+      expect(t.description, name).toMatch(/runs the project's own build scripts and program on this computer, with the person's rights/);
       expect(t.description, name).toMatch(/downloads Zephyr \(about 750 MB on the disk\) from github\.com and pypi\.org/);
       expect(t.annotations?.readOnlyHint, name).toBe(false);
       expect(t.annotations?.openWorldHint, name).toBe(true);

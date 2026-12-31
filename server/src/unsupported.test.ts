@@ -15,7 +15,7 @@ import { readTarget } from "./target.js";
  * turned into a result. No Zephyr build is made here.
  */
 
-const base = (root: string, mount: string): BridgeOptions => ({ host: "127.0.0.1", port: 0, token: "test-token-123456", origins: [], workspaceDir: path.join(root, ".home", "workspaces"), instruments: [], allowFlash: false, allowScpiWrite: false, mounts: { default: mount }, defaultProject: "default", connector: true, lean: true, noSync: true });
+const base = (root: string, mount: string): BridgeOptions => ({ workspaceDir: path.join(root, ".home", "workspaces"), instruments: [], allowFlash: false, allowScpiWrite: false, mounts: { default: mount }, defaultProject: "default", lean: true });
 
 async function bench() {
   const root = await mkdtemp(path.join(os.tmpdir(), "unsupported-"));

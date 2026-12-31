@@ -7,7 +7,7 @@ import { Engine } from "./engine.js";
 import { BOARD_PACKS, packCheck, type BoardPack } from "./packs.js";
 
 /**
- * Proves this machine can do what the bridge promises, on real firmware: every board pack
+ * Proves this machine can do what Deployable promises, on real firmware: every board pack
  * is cross-compiled, analysed, and run on each emulator it is mapped to, and its UART
  * output is checked. Run with `deployable-bridge --self-test`.
  *
@@ -146,7 +146,7 @@ export async function selfTest(log: (line: string) => void = console.log, opts: 
   const mark = { pass: "PASS", fail: "FAIL", skip: "skip" } as const;
   const width = Math.max(...checks.map((c) => c.name.length));
   log("");
-  log("  Deployable bench self-test");
+  log("  Deployable self-test");
   log("");
   for (const c of checks) log(`  ${mark[c.result]}  ${c.name.padEnd(width)}  ${c.detail}`);
   const failed = checks.filter((c) => c.result === "fail").length;

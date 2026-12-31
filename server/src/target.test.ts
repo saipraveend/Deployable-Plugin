@@ -343,6 +343,6 @@ describe("the account of a register trace", () => {
     expect(t).toContain("Waits on RCC.CR were taken to end");
   });
   it("says why when nothing was traced", () => {
-    expect(traceText("b", { ran: false, reason: "the emulator (Renode) is not installed on this bench" })).toContain("Not traced: the emulator");
+    expect(traceText("b", { ran: false, reason: "the emulator (Renode) is not installed on this computer" })).toContain("Not traced: the emulator");
   });
 });

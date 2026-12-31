@@ -1,4 +1,4 @@
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -45,70 +45,19 @@ describe("a file named inside a project", () => {
 });
 
 describe("the bench's own project folders", () => {
-  it("write a synced file beside its name and move it into place: a link there is replaced, never written or read through", async () => {
-    const top = await fresh();
-    const store = new WorkspaceStore(path.join(top, "ws"));
-    await store.sync("p", [{ path: "src/main.c", content: "int main(void) { return 0; }\n" }], true);
-    const dir = store.projectDir("p");
-    await writeFile(path.join(top, "victim"), "keep\n");
-    await rm(path.join(dir, "src", "main.c"));
-    await symlink(path.join(top, "victim"), path.join(dir, "src", "main.c"));
-    // The manifest too: a build can leave a link where it goes.
-    await rm(path.join(dir, ".deployable-manifest.json"));
-    await symlink(path.join(top, "victim"), path.join(dir, ".deployable-manifest.json"));
-    const r = await store.sync("p", [{ path: "src/main.c", content: "keep\n" }], true);
-    // The link's target has the same text as the new file: it is still written, since a link is not the file.
-    expect(r.written).toBe(1);
-    expect((await lstat(path.join(dir, "src", "main.c"))).isSymbolicLink()).toBe(false);
-    expect((await lstat(path.join(dir, ".deployable-manifest.json"))).isSymbolicLink()).toBe(false);
-    expect(await readFile(path.join(top, "victim"), "utf8")).toBe("keep\n");
-    // Unchanged files are left alone, so a build stays incremental.
-    expect((await store.sync("p", [{ path: "src/main.c", content: "keep\n" }], true)).written).toBe(0);
-  });
-
-  it("refuse a folder that leads out of the project before anything is made in it", async () => {
-    const top = await fresh();
-    const outside = path.join(top, "outside");
-    await mkdir(outside);
-    const store = new WorkspaceStore(path.join(top, "ws"));
-    await store.sync("p", [{ path: "a.c", content: "a" }], true);
-    const dir = store.projectDir("p");
-    await symlink(outside, path.join(dir, "lib"));
-    await symlink(path.join(top, "nowhere"), path.join(dir, "gone"));
-    await expect(store.sync("p", [{ path: "lib/deep/x.c", content: "x" }], true)).rejects.toThrow("Path leaves the project through a link: lib/deep/x.c");
-    await expect(store.sync("p", [{ path: "gone/x.c", content: "x" }], true)).rejects.toThrow("Path leaves the project through a link: gone/x.c");
-    expect(await readdir(outside)).toEqual([]);
-    await expect(lstat(path.join(top, "nowhere"))).rejects.toThrow();
-    await expect(store.sync("p", [{ path: "../q/x.c", content: "x" }], true)).rejects.toThrow(/escapes the project directory/);
-  });
-
-  it("refuse a project whose folder is a link out of the workspace, and never sweep through one", async () => {
+  it("refuse a project whose folder is a link out of the workspace", async () => {
     const top = await fresh();
     const root = path.join(top, "ws");
     const outside = path.join(top, "outside");
     await mkdir(path.join(outside, "build"), { recursive: true });
     await writeFile(path.join(outside, "build", "keep.o"), "o");
-    await writeFile(path.join(outside, ".deployable-manifest.json"), "{}");
-    const old = new Date(Date.now() - 90 * 24 * 3600_000);
-    await utimes(path.join(outside, ".deployable-manifest.json"), old, old);
     await mkdir(root);
     await symlink(outside, path.join(root, "evil"));
     const store = new WorkspaceStore(root);
-    expect(() => store.projectDir("evil")).toThrow(/is a link that leads out of the bench's workspace/);
+    expect(() => store.projectDir("evil")).toThrow(/is a link that leads out of Deployable's workspace/);
     expect(await store.exists("evil")).toBe(false);
-    await expect(store.sync("evil", [{ path: "a.c", content: "a" }], true)).rejects.toThrow(/leads out of the bench's workspace/);
-    expect(await store.sweep(30)).toEqual([]);
-    expect(await readFile(path.join(outside, "build", "keep.o"), "utf8")).toBe("o");
-    expect((await readdir(outside)).sort()).toEqual([".deployable-manifest.json", "build"]);
-
-    // A real project idle that long is swept; a link named build inside it is removed, not followed.
-    await store.sync("real", [{ path: "a.c", content: "a" }], true);
-    const dir = store.projectDir("real");
-    await symlink(path.join(outside, "build"), path.join(dir, "build"));
-    await utimes(path.join(dir, ".deployable-manifest.json"), old, old);
-    expect(await store.sweep(30)).toEqual(["real"]);
-    await expect(lstat(path.join(dir, "build"))).rejects.toThrow();
-    expect(await readFile(path.join(outside, "build", "keep.o"), "utf8")).toBe("o");
+    const dir = path.join(root, "real");
+    await mkdir(dir);
     // A link that stays inside the workspace names another of its projects.
     await symlink(dir, path.join(root, "alias"));
     expect(store.projectDir("alias")).toBe(path.join(root, "alias"));

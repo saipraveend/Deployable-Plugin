@@ -69,7 +69,7 @@ export async function recordExamples(workspaceDir, owner, input) {
     const file = fileOf(workspaceDir, owner);
     return serial(file, async () => {
         const all = await loadForUpdate(file);
-        // A bound on how many libraries a bench keeps, so that made-up owner keys cannot fill its disk.
+        // A bound on how many libraries a computer keeps, so that made-up owner keys cannot fill its disk.
         if (!all.length && (await readdir(path.dirname(file)).catch(() => [])).filter((n) => n.endsWith(".json")).length >= MAX_LIBRARIES)
             return { kept: 0 };
         const byPath = new Map(input.files.map((f) => [f.path, f.content]));

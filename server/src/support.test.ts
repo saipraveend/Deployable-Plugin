@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { noSerialPortText, traceLimitText } from "./support.js";
-import { contextAsks, hostLimits, installLimit, milliseconds, nearBoards, noResultFor, notSupportedText, outsideRun, reachOf, requirementReach, saysNotSupported, saysUnknownBoard, simBuildLimit, simBuildLimitText, unknownBoard, unmodelledInputs, unmodelledInputsText, unmodelledNames, unseenSettings, unseenSettingsText, zephyrInstallLimit } from "./support.js";
+import { contextAsks, hostLimits, milliseconds, nearBoards, noResultFor, notSupportedText, outsideRun, reachOf, requirementReach, saysNotSupported, simBuildLimit, simBuildLimitText, unknownBoard, unmodelledInputs, unmodelledInputsText, unmodelledNames, unseenSettings, unseenSettingsText, zephyrInstallLimit } from "./support.js";
 
 describe("the one form of a NOT SUPPORTED reply", () => {
   it("has the prefix, what there is instead, and a CARRY ON line that ends the same way every time", () => {
@@ -20,11 +20,6 @@ describe("the one form of a NOT SUPPORTED reply", () => {
 
 describe("a board Zephyr does not know", () => {
   const boards = ["arduino_uno_r4", "arduino_nano_33_ble", "arduino_zero", "arduino_due", "arduino_mkrzero", "arduino_giga_r1", "nucleo_g431rb", "stm32_min_dev", "nrf52840dk", "rpi_pico", "blackpill_f411ce", "esp32_devkitc"];
-  it("is told from the build's own words", () => {
-    expect(saysUnknownBoard("No board named 'bluepill' found.\n\nPlease choose one of the following boards:\n")).toBe(true);
-    expect(saysUnknownBoard("CMake Error at cmake/modules/boards.cmake:196 (message):\n  Invalid BOARD; see above.")).toBe(true);
-    expect(saysUnknownBoard("src/main.c:3:1: error: expected ';'")).toBe(false);
-  });
   it("suggests up to five names that share most with it", () => {
     const near = nearBoards("arduino_uno", boards);
     expect(near[0]).toBe("arduino_uno_r4");
@@ -94,27 +89,14 @@ describe("this computer", () => {
   });
   it("Windows without WSL", () => expect(notSupportedText(hostLimits("win32", "x64")[0]!)).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE: Windows without WSL/));
   it("Linux on arm64 lacks only the register trace", () => expect(hostLimits("linux", "arm64").map((l) => l.what)).toEqual(["the register trace"]));
-  it("an install with no network is 'yet', and names the host", () => {
-    const l = installLimit("Cloning into 'zephyr'...\nfatal: unable to access 'https://github.com/zephyrproject-rtos/zephyr/': Could not resolve host: github.com\n");
-    const t = notSupportedText(l!);
-    expect(t).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET: /);
-    expect(t).toContain("Could not resolve host: github.com");
-    expect(t).toMatch(/Once this computer can reach github\.com, call verify again/);
-  });
-  it("a missing tool is named", () => {
-    const t = notSupportedText(installLimit("Missing: ninja. Install it and run this again.")!);
-    expect(t).toMatch(/lacks ninja/);
-    expect(t).toMatch(/ninja must be installed/);
-  });
   it("everything missing is named, with the command that installs it, which the person agrees to first", () => {
     const line = "Missing: cmake, ninja, gcc. Install it and run this again. The command: sudo apt-get install -y cmake ninja-build gcc";
-    for (const l of [installLimit(line), zephyrInstallLimit(`Zephyr could not be installed: ${line}.`)]) {
-      const t = notSupportedText(l!);
+    {
+      const t = notSupportedText(zephyrInstallLimit(`Zephyr could not be installed: ${line}.`)!);
       expect(t).toMatch(/cmake, ninja, gcc must be installed/);
       expect(t).toContain("`sudo apt-get install -y cmake ninja-build gcc` (show them the command and run it only if they agree");
     }
   });
-  it("other installer output is no such limit", () => expect(installLimit("Installed Zephyr 4.1.0")).toBeUndefined());
   it("what ensureZephyr reports is put in the same form", () => {
     const l = zephyrInstallLimit("Zephyr could not be installed: github.com could not be reached: its name was not resolved (no network, or a DNS or proxy problem).\n\nZephyr is not installed on this machine. Run: bash install-zephyr.sh");
     expect(notSupportedText(l!)).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET: the first simulated run on this computer \(.*github\.com could not be reached/);

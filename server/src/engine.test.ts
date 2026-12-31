@@ -45,7 +45,7 @@ describe("what a board sent over its serial port", () => {
     sent.text = "";
     const none = await engine().serial(dir, { port: "/dev/ttyACM0", seconds: 1 });
     expect(await readProgramOutput(dir, none.evidence!.id)).toBe("");
-    const web = await engine().serialReceived(dir, { text: "baud 115200\n", source: "the studio" });
+    const web = await engine().serialReceived(dir, { text: "baud 115200\n", source: "a browser" });
     expect(web.report).toContain("  | baud 115200");
     expect(await readProgramOutput(dir, web.evidence!.id)).toBe("baud 115200\n");
   });

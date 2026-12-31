@@ -8,7 +8,7 @@
  *   memory            the CMSIS pack description (.pdsc) for the part; else the sizes in the vendor's pin data
  *   core and FPU      the SVD's <cpu> block
  *   console pins      the vendor's pin data (that the pin can carry the UART's TX or RX)
- *   reserved pins     the board facts the bench has (the vendor's board support code and board file)
+ *   reserved pins     the board facts Deployable has (the vendor's board support code and board file)
  *   clocks            the SVD's clock-enable bits, against the bits board.c really sets
  *
  * Every comparison gives one row, and a row has one of three results: the two agree, they do not, or there is
@@ -358,7 +358,7 @@ export function checkConsolePins(pack: BoardPack, data: VendorData): Row[] {
   return rows;
 }
 
-/** Each reserved pin (the LED among them) against the board facts the bench has for the board. */
+/** Each reserved pin (the LED among them) against the board facts Deployable has for the board. */
 export function checkReserved(pack: BoardPack, data: VendorData): Row[] {
   const c = packConsole(pack);
   const rows: Row[] = [];

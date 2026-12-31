@@ -1,4 +1,4 @@
-/** Small parts of the tools' replies that need no bench: which lines of a log matter, what a reply leaves out, how a file is opened. */
+/** Small parts of the tools' replies that need no server: which lines of a log matter, what a reply leaves out, how a file is opened. */
 import path from "node:path";
 import {} from "./device.mjs";
 import {} from "./signals.mjs";
@@ -8,7 +8,7 @@ import { placeOf, windowsPath } from "./place.mjs";
 import { DATA_MARK, DATA_NOTE, plainLine, unmarked } from "./clean.mjs";
 /**
  * Work that outlives the tool call that started it, and what this process told the agent about the page, by project
- * folder. Module-wide, so a bench that builds a server per request (HTTP) still finds them.
+ * folder. Module-wide, so a computer that builds a server per request (HTTP) still finds them.
  */
 export const building = new Map();
 /** How long one call of result_page waits for a board's file, and after how long it is told to the person that it is still being built. */
