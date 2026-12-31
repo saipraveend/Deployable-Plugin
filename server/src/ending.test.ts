@@ -14,7 +14,8 @@ vi.mock("./serial.js", async (original) => ({
   ...(await original<typeof import("./serial.js")>()),
   captureSerial: async (o: { onData?: (ms: number, d: Buffer) => void }) => { sent.text.split("\n").filter(Boolean).forEach((l, i) => o.onData?.(i * 1000, Buffer.from(`${l}\n`))); return sent.text; },
 }));
-const { buildMcp, briefLog, briefRun, openerFor, TURN_TOOL } = await import("./server.js");
+const { buildMcp, TURN_TOOL } = await import("./server.js");
+const { briefLog, briefRun, openerFor } = await import("./replies.js");
 const { fingerprint, recordEvidence } = await import("./canvas.js");
 const { readAtBoard, writeLight } = await import("./light.js");
 

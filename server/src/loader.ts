@@ -2,8 +2,8 @@
 // Edge can load two kinds of board themselves: over USB DFU (WebUSB; STM32 and Arduino's STM32 boards) and over a serial
 // port (Web Serial; every ESP32). For a board that shows up as a USB drive the page saves the file to copy onto it, and
 // for one that needs a tool of its own it says which.
-import { deflateSync, inflateSync } from "node:zlib";
-import { ESP_JS } from "./espjs.js";
+import { deflateSync } from "node:zlib";
+import { espScript } from "./espjs.js";
 
 /** What the page needs to load a board through a DfuSe bootloader (ST's extension of USB DFU, which Arduino's STM32 boards use too). */
 export interface DfuTarget { vendor: number; product: number; start: number }
@@ -276,7 +276,7 @@ if(phone){const n=document.createElement("p");n.className="openfile";n.id="ld-ph
 for(const b of document.querySelectorAll("[data-sys]"))b.addEventListener("click",()=>pick(b.dataset.sys));`;
   if (!p.image) return { html, script: `<script>{${choose}if(location.protocol==="file:")document.getElementById("ld-open").hidden=false}</script>` };
   const data = { way, n: p.image.length, file: p.file, fw: deflateSync(p.image, { level: 9 }).toString("base64") };
-  const script = `${way.kind === "esp" ? `<script>class LoadError extends Error {}globalThis.LoadError=LoadError;</script><script>${inflateSync(Buffer.from(ESP_JS, "base64")).toString("utf8").replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "<\\!--")}</script>` : ""}<script>{
+  const script = `${way.kind === "esp" ? `<script>class LoadError extends Error {}globalThis.LoadError=LoadError;</script><script>${espScript().replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "<\\!--")}</script>` : ""}<script>{
 const D=${JSON.stringify(data).replace(/</g, "\\u003c")};
 ${way.kind === "usb" ? LOADER_JS : ""}
 ${choose}

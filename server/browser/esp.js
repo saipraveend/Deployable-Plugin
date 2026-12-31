@@ -1,5 +1,5 @@
 // Loads an ESP32 from the browser over its serial port (Web Serial), by Espressif's own esptool-js. `npm run load-esp`
-// bundles it into server/src/espjs.ts; server/src/loader.ts puts it in the page of an ESP32 board.
+// writes it into server/src/esp/; server/src/loader.ts puts it in the page of an ESP32 board.
 import { ESPLoader, Transport } from "esptool-js";
 
 const plain = (s) => String(s).toLowerCase().replace(/[^a-z0-9]/g, "");

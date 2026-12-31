@@ -10,7 +10,7 @@
     "test": "vitest run",
     "e2e": "node tests/e2e.mjs",
     "boards": "node scripts/boards.mjs",
-    "bundle": "esbuild server/src/cli.ts --bundle --platform=node --format=cjs --target=node20 --minify --legal-comments=none --external:serialport --outfile=plugin/deployable-connector.cjs --metafile=node_modules/.bundle-meta.json && node scripts/notices.mjs node_modules/.bundle-meta.json",
+    "bundle": "node scripts/bundle.mjs && node scripts/notices.mjs node_modules/.bundle-meta.json",
     "check": "npm run typecheck && npm test && npm run bundle && npm run skill && claude plugin validate .",
     "skill": "node -e \"const f=require('fs');f.rmSync('.claude/skills/firmware',{recursive:true,force:true});f.cpSync('plugin/skills/firmware','.claude/skills/firmware',{recursive:true})\"",
     "load-esp": "node server/browser/build.mjs",

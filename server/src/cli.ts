@@ -9,7 +9,8 @@ import { privateDir, readRegular, writePrivate } from "./safefs.js";
 import { Knowledge } from "./knowledge.js";
 import { parseInstrument, type Instrument } from "./scpi.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { BRIDGE_VERSION, buildMcp, createBridge } from "./server.js";
+import { createBridge } from "./bridge.js";
+import { BRIDGE_VERSION, buildMcp } from "./server.js";
 import { selfTest } from "./selftest.js";
 import { startSimulatedBench } from "./sim.js";
 

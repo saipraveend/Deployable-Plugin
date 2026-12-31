@@ -1,5 +1,5 @@
-// Writes plugin/THIRD_PARTY_NOTICES.md: the licence of every package esbuild put into plugin/deployable-connector.cjs.
-// The bundle is minified without legal comments, so the notices travel beside it instead.
+// Writes plugin/THIRD_PARTY_NOTICES.md: the licence of every npm package in plugin/server/vendor and plugin/server/esp.
+// The packages are put together without their legal comments, so the notices travel beside them.
 // Usage: node scripts/notices.mjs <esbuild metafile>
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -15,13 +15,13 @@ for (const input of Object.keys(meta.inputs)) {
   packages.set(name, path.join(input.slice(0, at), "node_modules", name));
 }
 
-// The page that loads an ESP32 carries these, packed into server/src/espjs.ts by `npm run load-esp`.
+// The page that loads an ESP32 carries these, written into server/src/esp by `npm run load-esp`.
 for (const name of JSON.parse(readFileSync(path.join(root, "server", "browser", "packages.json"), "utf8"))) packages.set(name, path.join("node_modules", name));
 
 const out = [
   "# Third-party notices",
   "",
-  "`deployable-connector.cjs` is built with esbuild and includes the packages below, each under its own licence.",
+  "`server/vendor/` and `server/esp/` are put together with esbuild, not minified, and hold the packages below, each under its own licence.",
   "This file is written by `npm run bundle`; do not edit it by hand.",
   "",
 ];

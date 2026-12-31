@@ -1,6 +1,6 @@
 # Third-party notices
 
-`deployable-connector.cjs` is built with esbuild and includes the packages below, each under its own licence.
+`server/vendor/` and `server/esp/` are put together with esbuild, not minified, and hold the packages below, each under its own licence.
 This file is written by `npm run bundle`; do not edit it by hand.
 
 ## @hono/node-server 2.1.11 (MIT)

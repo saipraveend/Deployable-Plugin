@@ -1,0 +1,151 @@
+import { createHash } from "node:crypto";
+import { readFile, readdir } from "node:fs/promises";
+import path from "node:path";
+import { readForUpdate, withFileLock, writeAtomic } from "./experience.mjs";
+import { privateDir } from "./safefs.mjs";
+const MAX_MODULES = 60;
+const MAX_LIBRARIES = 5000;
+const MAX_CODE = 12_000;
+const MAX_HEADER = 3_000;
+const OWNER = /^[A-Za-z0-9_-]{16,80}$/;
+export const ownerOk = (owner) => typeof owner === "string" && OWNER.test(owner);
+/** Where an owner's library lives. The shared library, when the operator pooled on purpose, has a fixed name. */
+function fileOf(workspaceDir, owner) {
+    const shared = process.env.BENCH_SHARED_EXAMPLES === "1";
+    const name = shared ? "shared" : createHash("sha256").update(`deployable-examples:${owner}`).digest("hex").slice(0, 40);
+    return path.join(workspaceDir, ".experience", "examples", `${name}.json`);
+}
+const modules = (all) => (Array.isArray(all) ? all.filter((m) => m && typeof m.code === "string" && typeof m.path === "string") : []);
+async function load(file) {
+    try {
+        return modules(JSON.parse(await readFile(file, "utf8")));
+    }
+    catch {
+        return [];
+    }
+}
+/** The library read to be changed, under its lock: one that cannot be read is set aside, not written over with less. */
+const loadForUpdate = async (file) => modules(await readForUpdate(file, Array.isArray));
+/**
+ * One change at a time per library file: two runs of one owner ending together must not lose each other's write. In
+ * this process by a chain, between processes by the file's lock.
+ */
+const chains = new Map();
+function serial(file, fn) {
+    const run = (chains.get(file) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+        // Code out of a person's projects: the folders it is kept in are for them alone, from before the first file.
+        await privateDir(path.dirname(path.dirname(file)));
+        await privateDir(path.dirname(file));
+        return withFileLock(file, fn);
+    });
+    const tail = run.catch(() => undefined);
+    chains.set(file, tail);
+    void tail.then(() => { if (chains.get(file) === tail)
+        chains.delete(file); });
+    return run;
+}
+async function save(file, all) {
+    await writeAtomic(file, JSON.stringify(all, null, 1), 0o600);
+}
+/** The peripheral kinds a C file drives, from its register accesses: ADC1->CR gives ADC. */
+export function kindsOfCode(code) {
+    const text = code.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/.*$/gm, "");
+    const kinds = new Set();
+    for (const m of text.matchAll(/\b([A-Z][A-Z0-9]*?)\d*(?:_[A-Za-z0-9]+)?\s*->\s*[A-Z]/g)) {
+        const k = m[1].replace(/^(?:U?S?ART|LPUART)$/, "UART");
+        if (k.length >= 2 && !/^(?:GPIO[A-Z]?|RCC|SCB|NVIC|FLASH|PWR|SysTick)$/.test(k))
+            kinds.add(k);
+    }
+    return [...kinds].sort();
+}
+const score = (m) => (m.wins + 1) / (m.wins + m.misses + 2);
+/**
+ * Keeps the modules of a project that passed: each src/NAME.c other than main.c that drives a peripheral, with its
+ * header. A module of the same family and path replaces the older one and keeps its record.
+ */
+export async function recordExamples(workspaceDir, owner, input) {
+    if (!ownerOk(owner))
+        return { kept: 0 };
+    const file = fileOf(workspaceDir, owner);
+    return serial(file, async () => {
+        const all = await loadForUpdate(file);
+        // A bound on how many libraries a bench keeps, so that made-up owner keys cannot fill its disk.
+        if (!all.length && (await readdir(path.dirname(file)).catch(() => [])).filter((n) => n.endsWith(".json")).length >= MAX_LIBRARIES)
+            return { kept: 0 };
+        const byPath = new Map(input.files.map((f) => [f.path, f.content]));
+        let kept = 0;
+        for (const f of input.files) {
+            const m = /^src\/([A-Za-z0-9_-]+)\.c$/.exec(f.path);
+            if (!m || m[1] === "main" || f.content.length > MAX_CODE || f.content.length < 80)
+                continue;
+            const kinds = kindsOfCode(f.content);
+            if (!kinds.length)
+                continue;
+            const header = byPath.get(`src/${m[1]}.h`);
+            const id = createHash("sha256").update(`${input.family}\n${f.path}\n${f.content}`).digest("hex").slice(0, 16);
+            const old = all.findIndex((x) => x.family === input.family && x.path === f.path);
+            const record = old >= 0 ? { wins: all[old].wins, misses: all[old].misses } : { wins: 0, misses: 0 };
+            const entry = { id, family: input.family.slice(0, 40), scope: input.scope.slice(0, 80), kinds, path: f.path, code: f.content, ...(header && header.length <= MAX_HEADER ? { header } : {}), ...record, at: new Date().toISOString() };
+            if (old >= 0)
+                all[old] = entry;
+            else
+                all.push(entry);
+            kept++;
+        }
+        // Full: the weakest by outcome go first, then the oldest.
+        const bounded = all.sort((a, b) => score(b) - score(a) || b.at.localeCompare(a.at)).slice(0, MAX_MODULES);
+        if (kept)
+            await save(file, bounded);
+        return { kept };
+    });
+}
+/** The owner's proven modules for this chip family that drive the peripherals wanted, best first, within a size budget. */
+export async function findExamples(workspaceDir, owner, want) {
+    if (!ownerOk(owner))
+        return { ids: [], text: "" };
+    const wanted = new Set(want.kinds.map((k) => k.toUpperCase()));
+    const ranked = (await load(fileOf(workspaceDir, owner)))
+        .filter((m) => m.family === want.family)
+        .map((m) => ({ m, overlap: m.kinds.filter((k) => wanted.has(k)).length }))
+        .filter((x) => x.overlap > 0 && score(x.m) >= 0.34)
+        .sort((a, b) => b.overlap - a.overlap || score(b.m) - score(a.m) || b.m.at.localeCompare(a.m.at));
+    const budget = Math.max(1000, Math.min(want.budget ?? 4000, 16_000));
+    const ids = [];
+    const parts = [];
+    let used = 0;
+    const covered = new Set();
+    for (const { m } of ranked) {
+        // One module per peripheral kind is enough: a second for the same kinds adds tokens, not knowledge.
+        if (m.kinds.filter((k) => wanted.has(k)).every((k) => covered.has(k)))
+            continue;
+        const block = `--- ${m.path} (drives ${m.kinds.join(", ")}; proven on ${m.scope})\n${m.header ? `/* ${m.path.replace(/\.c$/, ".h")} */\n${m.header.trim()}\n\n` : ""}${m.code.trim()}`;
+        if (used + block.length > budget)
+            continue;
+        parts.push(block);
+        ids.push(m.id);
+        used += block.length;
+        m.kinds.forEach((k) => covered.add(k));
+    }
+    return { ids, text: parts.join("\n\n") };
+}
+/** Credits or debits the modules a run was shown, by how the run ended. */
+export async function scoreExamples(workspaceDir, owner, ids, ok) {
+    if (!ownerOk(owner) || !ids.length)
+        return;
+    const file = fileOf(workspaceDir, owner);
+    await serial(file, async () => {
+        const all = await loadForUpdate(file);
+        let changed = false;
+        for (const m of all) {
+            if (!ids.includes(m.id))
+                continue;
+            if (ok)
+                m.wins++;
+            else
+                m.misses++;
+            changed = true;
+        }
+        if (changed)
+            await save(file, all);
+    });
+}

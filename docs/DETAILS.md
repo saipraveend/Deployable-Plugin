@@ -226,10 +226,10 @@ npm run check
 bare-metal program must keep time in Renode and QEMU. It needs the tools above, `gcc-arm-none-eabi` and
 `qemu-system-arm`.
 
-`npm run bundle` rebuilds `plugin/deployable-connector.cjs` from `server/src`; the plugin is installed straight
-from this repository, so that file is what people run. A change to `server/src` is committed together with the
-rebuilt bundle, and CI builds the bundle again from the source and fails if the committed file differs, so the
-bundle can never hold anything the source does not. [CONTRIBUTING.md](../CONTRIBUTING.md) has the short version.
+`npm run bundle` writes `plugin/server/` from `server/src`: readable code, one file for each source file, with the npm
+packages it uses in `vendor/`. The plugin is installed straight from this repository, so those files are what people run. A change to `server/src` is committed together with the
+files it writes, and CI writes them again from the source and fails if the committed ones differ, so they
+can never hold anything the source does not. [CONTRIBUTING.md](../CONTRIBUTING.md) has the short version.
 `.claude/skills/firmware/` is a copy of the plugin's skill, kept in step by `npm run skill`, so that a
 session opened on this repository has the skill too. Opening this repository in Claude Code asks before starting
 its own copy of the server (`.mcp.json`).
