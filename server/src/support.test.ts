@@ -259,7 +259,7 @@ describe("what a simulated run needs of this computer", () => {
     expect(missingToolsLimit([])).toBeUndefined();
     const t = notSupportedText(missingToolsLimit(["gcc", "ninja"])!);
     expect(t).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE YET: simulated runs \(gcc, ninja are not installed on this computer, and a simulated run needs them\)\./);
-    expect(t).toMatch(/\nCARRY ON: .*ask before installing anything; call verify once they are there/);
+    expect(t).toMatch(/\nCARRY ON: .*ask before installing anything on this computer; call verify once they are there/);
     expect(notSupportedText(missingToolsLimit(["git"])!)).toContain("git is not installed on this computer, and a simulated run needs it");
   });
 

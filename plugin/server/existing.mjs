@@ -131,7 +131,7 @@ export function existingText(e) {
         `FRAMEWORK: ${e.framework ? `${e.framework.name} (${plainLine(e.framework.from, 120)})` : "none that Deployable recognises from the files"}`,
         `CODE: ${e.sources.length} source file${e.sources.length === 1 ? "" : "s"}, ${total} lines: ${list(e.sources.map((s) => `${plainLine(s.file, 100)} (${s.lines})`), 10) || "none"}`,
         e.settings.length ? `SETTINGS: ${list(e.settings.map((s) => plainLine(s, 100)), 12)}` : "",
-        `BOARD: ${e.boards.length ? e.boards.slice(0, 6).map((b) => `${b.name} (${plainLine(b.from, 80)})`).join(", ") : "none named in its files: ask the person"}`,
+        `BOARD: ${e.boards.length ? e.boards.slice(0, 6).map((b) => `${b.name} (${plainLine(b.from, 80)})`).join(", ") : "none named in its files"}`,
         e.uses.length ? `USES: ${list(e.uses.map((u) => plainLine(u, 60)), 24)}` : "",
         e.tests.length ? `TESTS: ${list(e.tests, 6)}` : "",
         e.git ? `GIT: on ${e.git.branch}${e.git.last ? `, last commit "${e.git.last}"` : ""}${e.git.changed ? `. ${e.git.changed} file${e.git.changed === 1 ? " has" : "s have"} changes that are not committed: they are the person's. Do not discard or commit them without being asked.` : ", nothing uncommitted"}` : "GIT: not a git repository, so there is no way back to the code as it was: offer to keep a copy, or to start one, before you change anything.",

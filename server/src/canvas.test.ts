@@ -179,7 +179,7 @@ describe("a canvas that came with the folder", () => {
     expect(r1.notCounted).toHaveLength(1);
     expect(r1.notCounted![0]!.foreign).toBe(true);
     expect(r1.note).toContain(ELSEWHERE);
-    expect(r1.note).toMatch(/Run verify again on this computer, and ask the person again/);
+    expect(r1.note).toMatch(/Run verify again on this computer; what they see on the board/);
     expect(state.evidence.map((e) => [e.id, e.foreign])).toEqual([["E1", true]]);
     expect(state.stages.every((s) => s.state === "idle")).toBe(true);
     expect(state.notCounted).toEqual({ evidence: 1, results: 1 });

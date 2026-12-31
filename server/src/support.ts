@@ -1,3 +1,4 @@
+import { beforeInstalling } from "./agree.js";
 import { kindsIn } from "./parts.js";
 
 /**
@@ -531,7 +532,7 @@ export function noEmulatorText(program: string, reason: string): string {
     evidence: `${program} could not be started here: ${reason.replace(/\s+/g, " ").replace(/\.$/, "").slice(0, 160)}`,
     limit: "machine", scope: "machine",
     instead: `${qemu ? "QEMU is installed with this computer's package manager (on Debian or Ubuntu: apt install qemu-system-arm), which is the person's to decide" : "Deployable installs Renode itself on Linux x86-64 only; elsewhere it is installed by hand and put on the PATH"}. Nothing was run or recorded.`,
-    carryOn: "tell the person the emulator is not on this computer, and ask before installing anything; what the program prints can still be read from the real board with serial_capture",
+    carryOn: `the emulator is not on this computer: ${beforeInstalling()}; what the program prints can still be read from the real board with serial_capture`,
   });
 }
 
@@ -593,6 +594,6 @@ export function missingToolsLimit(missing: string[], command?: string): Unsuppor
     what: "simulated runs", evidence: `${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} not installed on this computer, and a simulated run needs ${missing.length === 1 ? "it" : "them"}`,
     limit: "yet", scope: "machine",
     instead: "Nothing in the request or the code is at fault. The requirements are still held to the person's words, and the page is written.",
-    carryOn: `write the code as planned; tell the person that ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} missing${command ? ` and that \`${command}\` installs ${missing.length === 1 ? "it" : "them"} (run it only if they agree; where it asks for a password, they run it themselves)` : " and ask before installing anything"}; call verify once ${missing.length === 1 ? "it is" : "they are"} there`,
+    carryOn: `write the code as planned; tell the person that ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} missing${command ? ` and that \`${command}\` installs ${missing.length === 1 ? "it" : "them"} (run it only if they agree; where it asks for a password, they run it themselves)` : `, and ${beforeInstalling()}`}; call verify once ${missing.length === 1 ? "it is" : "they are"} there`,
   };
 }

@@ -12,7 +12,7 @@ describe("what is in the plugin folder", () => {
   it("has one version everywhere", () => {
     const lock = json("package-lock.json");
     const all = { source: BRIDGE_VERSION, package: json("package.json").version, lock: lock.version, lockRoot: lock.packages[""]!.version, plugin: json("plugin/.claude-plugin/plugin.json").version, marketplace: json(".claude-plugin/marketplace.json").plugins.find((p) => p.name === "deployable")!.version, readme: /Beta (\d+\.\d+\.\d+)/.exec(read("README.md"))?.[1], changelog: /^## (\d+\.\d+\.\d+) \(\d{4}-\d\d-\d\d\)$/m.exec(read("CHANGELOG.md"))?.[1], server: /BRIDGE_VERSION = "([^"]+)"/.exec(read("plugin/server/server.mjs"))?.[1] };
-    expect(new Set(Object.values(all)), JSON.stringify(all)).toEqual(new Set(["0.11.0"]));
+    expect(new Set(Object.values(all)), JSON.stringify(all)).toEqual(new Set(["0.11.1"]));
   });
   it("has no bench over HTTP, no model relay and no pages shared from it", () => {
     for (const f of ["bridge", "llm", "session", "share"]) expect(existsSync(`plugin/server/${f}.mjs`), f).toBe(false);

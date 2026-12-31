@@ -139,7 +139,7 @@ its folder or one above:
 ```
 
 Say "change settings" to choose between three ways: build freely (light), strict, or "decide for me" (light, and Claude asks
-nothing about design; it names the main choices it made). The setting is kept with the project.
+nothing about design; it names the main choices as it works). The setting is kept with the project.
 
 You can switch either way at any time. The code, the runs and the list stay, and the reply says which mode is on. A project that
 already has a requirement list from an earlier version stays strict until you say otherwise. What counts as a pass is the same in
@@ -147,8 +147,9 @@ both: arithmetic on a run's own figures, never a judgement, and never a simulate
 
 ### How a report ends
 
-A report on firmware ends with a block that Deployable writes from its record and the files that exist: the version, one of six
-statuses, the files, the checks and the next step. "Confirmed on your board" is given only when everything you asked
+A report on firmware is one short block that Deployable writes from its record and the files that exist: the version, one of six
+statuses, the page to load the board from (or the next step where there is nothing to load), the checks, at most two things to know before
+loading, and the zip to keep. "Confirmed on your board" is given only when everything you asked
 for that needs the board was shown there, for that exact version: by lines it printed after Deployable loaded it, or by your own
 confirmed word. Until then the heading says how much is, such as "1 of 4 confirmed on your board". The version goes up when the code changes
 after you were given one, and is kept in `.deployable/project.json` for the next chat.
@@ -175,7 +176,7 @@ documentation. Each is a small extra plugin here that holds nothing but the make
 Then `/mcp` signs you in where an account is wanted. ST and Texas Instruments install theirs their own way:
 [makers/README.md](../makers/README.md) has the links and terms. We found none by Infineon, Analog Devices, Raspberry Pi,
 GigaDevice, Nuvoton, Ambiq or Realtek. What you ask goes to the company that runs the server, and nothing goes to any
-of them before you add it. Claude says once which one fits your chip.
+of them before you add it. 
 
 Renesas and Microchip need no account, and Claude can ask them from the start once you agree: Renesas gives documents by
 name and address and the corrections published for your exact chip, Microchip gives the text of its support answers and
@@ -211,7 +212,7 @@ overrules a failed check.
 |---|---|
 | `plugin/` | What Claude Code installs: the skill, the server as one file, the Zephyr and Renode installers |
 | `server/src/` | The server's source: the request rules, the simulated run and its checks, the workbench page, builds |
-| `plugin/evals/` | Cases for `claude plugin eval`: Claude builds without a plan in light mode and with one in strict, says what was not checked, never reports a failed check as passed |
+| `tests/evals/` | Cases for `claude plugin eval`, run with `npm run evals` (it uses your own Claude account), and not part of the plugin: Claude builds without a plan in light mode and with one in strict, says what was not checked, never reports a failed check as passed |
 | `compare/` | The comparison of no plugin, light and strict on the same tasks: [how to run it](../compare/README.md) |
 | `makers/` | The chip makers' own servers, one small plugin each |
 | `.claude-plugin/` | The list that lets `claude plugin install` find the plugins |

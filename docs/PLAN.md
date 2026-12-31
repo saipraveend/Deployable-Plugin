@@ -10,7 +10,8 @@ owner's message, word for word. Do not edit it; agreed changes go under "Changes
 | 0: look and plan | Approved | [PHASE-0.md](PHASE-0.md) |
 | 1: the chat, and where Claude is running | Approved | [PHASE-1.md](PHASE-1.md) |
 | 1B: ready for the plugin directory | Approved | [PHASE-1B.md](PHASE-1B.md) |
-| 2: the page and every board | Not started | |
+| 1C: a shorter, clearer chat (0.11.1) | Built, waiting for approval | [PHASE-1C.md](PHASE-1C.md) |
+| 2: the page and every board | Paused until 0.11.1 is approved | |
 | 3: schematics, custom boards, existing code | Not started | |
 | 4: phones and tablets | Not started | |
 | 5: prove it and trim it | Not started | |
@@ -25,6 +26,14 @@ owner's message, word for word. Do not edit it; agreed changes go under "Changes
 - One lean skill, few hooks, nothing added to every prompt, no telemetry. Never collect user data without clear consent.
 - Keep the core separate from anything specific to Claude.
 - Never make an existing free feature paid.
+
+**Version 0.11.1** (it replaces what Phase 1 says about the chat, where they differ)
+
+- Opening: one or two sentences. No settings line. Final message: the END block and nothing else.
+- END block: "Load it", "Checks", "Good to know" and "Keep" for one page and a zip; a table only for three or more files.
+- Questions only when the answer changes what is built, or an action could be unsafe, permanent, public or costly.
+- No question about tool downloads in a Claude cloud session. Everywhere else, once.
+- Nothing made for our own testing goes into the released plugin.
 
 **Phase 1**
 

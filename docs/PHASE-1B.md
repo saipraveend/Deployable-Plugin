@@ -80,8 +80,10 @@ submission, so they are not part of this one.
 > come from Zephyr, an open-source operating system for small devices. Zephyr is about 700 MB, so it cannot be shipped inside a plugin.
 > The compiler for a person's board is fetched the same way, only when they name a board.
 >
-> **The user is asked first.** Before the first large download, Claude Code shows the user a question (the `setup` tool, marked as
-> needing the user). Until they say yes (or set
+> **On the user's own computer, the user is asked first.** Before the first large download, Claude Code shows the user a question (the
+> `download_tools` tool, marked as needing the user), with the size and the folder in it. This also holds over SSH and whenever the plugin
+> is unsure. In a Claude cloud session it does not ask, because the tools go to a temporary machine and not to the user's computer; Claude
+> says so in one line. Elsewhere: until they say yes (or set
 > `DEPLOYABLE_DOWNLOADS=yes` themselves), the plugin's server does not start an installer. Everything goes into `~/.deployable`, with no
 > administrator rights, and deleting that folder removes it.
 >

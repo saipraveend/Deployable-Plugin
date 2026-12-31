@@ -56,7 +56,7 @@ export function settingAt(dir) {
 }
 /** One line that says which mode is on, for a reply. */
 export const modeLine = (mode, why, decide = false) => mode === "light"
-    ? decide ? "MODE: light, decide for me. Ask nothing about design or trade-offs; name the most important choices just before the END BLOCK. Still stop before anything unsafe, permanent, public or costly, or to drop something asked for." : "MODE: light."
+    ? decide ? "MODE: light, decide for me. Ask nothing about design or trade-offs; give them in choices. Still stop before anything unsafe, permanent, public or costly, or to drop something asked for." : "MODE: light."
     : `MODE: strict${why === "setting" ? ` (the project's ${SETTING_FILE} asks for it)` : ""}. The person can ask for light at any time; nothing done so far is lost.`;
 const line = (s, max) => cleanOutput(s).replace(/\s+/g, " ").trim().slice(0, max);
 /** The caller's words, as one line each. */

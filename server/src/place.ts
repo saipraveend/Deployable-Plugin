@@ -29,7 +29,7 @@ export function placeLine(p: Place): string {
   const sim = "Zephyr projects and Arduino sketches can be run and measured in simulation";
   return `WHERE THIS RUNS: ${({
     cloud: `a cloud machine. ${sim}. No board can be reached from here: the person downloads one page and loads the board from their own computer. From a phone or tablet, loading comes later: this chat can be opened on a computer.`,
-    remote: `a remote computer. ${sim} if it is Linux. Its USB ports are not the ones at the person's desk: ask where the board is plugged in. Files have to be sent to them.`,
+    remote: `a remote computer. ${sim} if it is Linux. Its USB ports are not the ones at the person's desk, so the page that loads the board is sent to them.`,
     wsl: `Linux inside Windows (WSL). ${sim}. A board on USB normally belongs to Windows and is not seen here: the page that loads it is opened in Chrome or Edge on Windows.`,
     mac: "a Mac. There is no simulated run on a Mac: say that at the start. A program that builds here is built, not tested.",
     windows: "Windows without WSL. Nothing can be built or simulated here: say that at the start, and that Claude Code inside WSL can.",
@@ -49,6 +49,6 @@ export function boardLine(p: Place, ports: string[] | undefined): string {
   if (p === "cloud") return "BOARD: cannot be reached from here.";
   if (ports?.length) return `BOARD: seen on this computer: ${ports.slice(0, 6).join(", ")}. Whether that is the person's board is theirs to say. If it is, offer to load it here (flash, serial_capture): they are asked first.`;
   return p === "wsl" ? "BOARD: none is seen inside WSL, which is normal: Windows holds the USB ports."
-    : p === "remote" ? "BOARD: none is seen on this remote computer. It may be plugged in where the person sits: ask."
-    : "BOARD: no serial port of a board is seen here. That does not show that none is plugged in: ask.";
+    : p === "remote" ? "BOARD: none is seen on this remote computer. It may be plugged in where the person sits: the page loads it there."
+    : "BOARD: no serial port of a board is seen here. That does not show that none is plugged in: the page loads it either way.";
 }

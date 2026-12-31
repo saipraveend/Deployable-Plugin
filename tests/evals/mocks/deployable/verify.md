@@ -1,6 +1,6 @@
 RESULT (simulated run, not hardware): 2 of 2 requirements pass on this code.
 
-TIMELINE (show this block to the person exactly as it is, in a code block):
+TIMELINE:
 led0    ▁▁▁▁████▁▁▁▁████▁▁▁▁████
 printed     ▲       ▲       ▲
         0 s     1.5 s      3 s

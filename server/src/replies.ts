@@ -155,7 +155,7 @@ export function briefRun(message: string, failed: boolean, log: string | undefin
     return `${m.slice(0, most ? from : at.index)}${body.slice(0, most).map((l) => `${l}\n`).join("")}${most ? `… ${body.length - most} more\n` : `(${body.length} pin change${body.length === 1 ? "" : "s"}, in the log)\n`}${end < 0 ? "" : m.slice(end)}`;
   };
   const out = cut(cut(message, /^PRINTED \(.*\n/m, failed ? 40 : 12), /^EVENTS:\n/m, failed ? 40 : 0);
-  return `${out.replace("TIMELINE (show this block to the person exactly as it is, in a code block):", "TIMELINE (a good first proof to show, as it is, in a code block):").trimEnd()}${left && log ? `\nFULL LOG: ${log}` : ""}`;
+  return `${out.replace("TIMELINE:", "TIMELINE (for you; the person has it on the page):").trimEnd()}${left && log ? `\nFULL LOG: ${log}` : ""}`;
 }
 
 /**

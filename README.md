@@ -8,7 +8,7 @@
 
 **On a real board:** an Arduino GIGA R1 with its Display Shield, loaded from the page Deployable made, on Windows 11 in Chrome. The light, the screen, touch and restarting after unplugging all worked. It is the only board tried so far.
 
-Beta 0.11.0 · in your browser, or on Linux and Windows with WSL · free and open source, [Apache-2.0](LICENSE)
+Beta 0.11.1 · in your browser, or on Linux and Windows with WSL · free and open source, [Apache-2.0](LICENSE)
 
 ## Start
 
@@ -87,7 +87,9 @@ These three were typed into Claude Code with the plugin and passed their checks 
 2. **It runs it** on simulated pins with the buttons pressed, the sensors warmed and the commands typed.
 3. **You play with it** on a page beside the chat. Your program runs there: touch its screen (tap, swipe, pinch), press its buttons, move its sensors, type to it, and watch the screen, the lights and the motors answer. What was tested is there too, to play back.
 4. **Every timing is measured.** Arithmetic on the run decides what passed, not Claude's opinion of its own code. A wrong one is fixed and run again. You are told what passed, what failed and what was not checked.
-5. **You see what you have**: a short list of the files, what each is for, and what comes next. One of them is a page that puts the program on your board and shows how full its memory is.
+5. **You get one short summary**: what was checked, and the one page to open. It puts the program on your board and shows how full its memory is.
+
+**Want it another way?** Claude builds freely and asks only when it matters. Say "change settings" to choose strict requirements, or to leave every design choice to Claude.
 
 **Need sign-off or traceability?** Say "use strict mode". Claude then turns your words into a requirement list, asks you to confirm it, and holds each one to evidence. You can switch at any time: [light and strict](docs/DETAILS.md#light-and-strict).
 
@@ -130,7 +132,7 @@ The page sees which computer it is on and shows the steps for that one.
 
 - **Cost:** about 350 tokens are added to each session, and about 9,000 more when you make a firmware request, before the code itself (strict mode: about 11,000).
 - **Safety:** Deployable runs your project's build scripts and program on your computer with your rights, so use it on projects you trust. Programming a board and using its serial port ask you first, every time. More in [SECURITY.md](SECURITY.md).
-- **Downloads:** you are asked before the first large one, once for each computer.
+- **Downloads:** on your own computer you are asked before the first large one, once. In your browser nothing is asked: the tools go to a temporary machine of Claude's, not to your computer.
 - **Privacy:** no telemetry, and we collect nothing: [privacy](PRIVACY.md). [What leaves your computer](SECURITY.md#what-leaves-your-machine).
 
 <details>
@@ -148,7 +150,7 @@ These makers run documentation servers that Claude can question. Add the one for
 | Silicon Labs (EFR32, SiWx) | `/plugin install silabs-docs@deployable` | as its page shows |
 | Any chip: Zephyr's own | `/plugin install zephyr-docs@deployable` | as its page shows |
 
-Then `/reload-plugins`, and `/mcp` to sign in where an account is wanted. **In your browser** `/plugin install` is not the way: [makers/README.md](makers/README.md#in-claude-code-on-the-web) has the steps. None of these is needed, so Deployable does not install them for you: Claude tells you once which one fits your chip. ST and Texas Instruments have their own installers: [makers/README.md](makers/README.md).
+Then `/reload-plugins`, and `/mcp` to sign in where an account is wanted. **In your browser** `/plugin install` is not the way: [makers/README.md](makers/README.md#in-claude-code-on-the-web) has the steps. None of these is needed, so Deployable does not install them for you. ST and Texas Instruments have their own installers: [makers/README.md](makers/README.md).
 
 </details>
 

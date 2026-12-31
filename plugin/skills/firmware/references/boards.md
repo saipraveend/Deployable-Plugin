@@ -20,16 +20,10 @@ other chips and boards.
 
 ## Putting it on the board
 
-When every check has passed and the board's file is built, `verify` gives **FIRMWARE FOR THE PERSON**: one page, `<project>.html`, with the program to
-try, the firmware and the button that loads it. Send that file as an attachment, also where you published the page: inside Claude a
-page cannot reach a USB port.
+The page `verify` and `result_page` name holds the program and guides the person through loading it: do not repeat its steps. If they tried
+and are stuck, call `result_page` with `stuck`, and answer with the one next step.
 
-- Give the person the reply's line for the computer the board is plugged into (Windows, Mac or Linux), and only that one. If
-  you do not know which, ask in one line as you send the file.
-- If loading stops, ask them to press "Copy the details for Claude" on the page and go by what it says. A board that was found and then
-  does not answer on Windows is waiting for its driver: the steps for Windows are the cure. Never tell them to turn a
-  protection of Windows off.
-- Where the board is plugged into this machine, `flash` programs it. The person is asked each time.
+Where the board is plugged into this machine, `flash` programs it. The person is asked each time.
 
 ## Reading the board
 

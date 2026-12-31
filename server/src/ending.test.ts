@@ -19,7 +19,7 @@ const { briefLog, briefRun, openerFor } = await import("./replies.js");
 const { fingerprint, recordEvidence } = await import("./canvas.js");
 const { readAtBoard, writeLight } = await import("./light.js");
 
-const FACTS: EndFacts = { title: "lamp", version: "1.0", place: "linux", stale: false, ran: true, built: true, board: "Pico 2", passed: ["blinks twice a second"], failed: [], undecided: [], needBoard: ["bright enough"], onBoard: [], files: [{ name: "/p/main.c", use: "Your program" }, { name: "/p/lamp-v1.0.html", use: "Open it", start: true }], page: "/p/lamp-v1.0.html", load: "button" };
+const FACTS: EndFacts = { title: "lamp", version: "1.0", place: "linux", stale: false, ran: true, built: true, board: "Pico 2", passed: ["blinks twice a second"], failed: [], undecided: [], needBoard: ["bright enough"], onBoard: [], page: { name: "/p/lamp-v1.0.html", at: "/p/lamp-v1.0.html" }, keep: { name: "/p", at: "/p", use: "your code" }, load: "button" };
 const end = (f: Partial<EndFacts> = {}) => endBlock({ ...FACTS, ...f });
 
 describe("the END block", () => {
@@ -44,26 +44,16 @@ describe("the END block", () => {
     expect(b).toContain("1 passed · 2 failed (a; b) · 1 could not be decided (c) · 1 needs your board (bright enough)");
     expect(end({ stale: true }).block).toContain("**Checks:** none on this version yet");
   });
-  it("has one place to start, first, in both forms, whatever the names hold", () => {
+  it("holds its form whatever the names hold", () => {
     const e = end({ title: "a|b*`c", about: "x | y\n**Next:** z" });
-    expect(e.block.match(/start here/g)).toHaveLength(1);
-    expect(e.block.indexOf("lamp-v1.0.html")).toBeLessThan(e.block.indexOf("main.c"));
-    expect(e.plain.match(/START HERE/g)).toHaveLength(1);
-    expect(e.block.match(/\*\*Next:/g)).toHaveLength(1);
-    expect(e.plain).not.toContain("|");
+    expect(e.block.match(/\*\*(?:Load it|Next):/g)).toHaveLength(1);
+    expect(e.plain).not.toMatch(/[|*`]/);
   });
   it("gives the step that fits the place", () => {
-    expect(end({ place: "cloud" }).block).toMatch(/Next:\*\* download the page.*Chrome or Edge.*cannot reach USB from inside Claude/);
+    expect(end({ place: "cloud" }).block).toMatch(/Load it:\*\* .*Download it and open it in Chrome or Edge/);
     expect(end({ place: "wsl" }).block).toContain("in Chrome or Edge on Windows");
     expect(end({ load: "drive" }).block).not.toContain("Chrome");
     expect(end({ noFile: true, load: undefined }).status).toBe("try");
-  });
-  it("has a short form only for a sound change, which says whether to load again without claiming what is on the board", () => {
-    const same = end({ since: { version: "0.9", change: "a comment", reload: false } }).short!;
-    expect(same).toContain("no, if v0.9 is on it");
-    expect(end({ since: { version: "0.9", reload: true } }).short).toContain("Load the board again:** yes");
-    expect(end({ since: { version: "0.9", reload: true }, stale: true }).short).toBeUndefined();
-    expect(end().short).toBeUndefined();
   });
 });
 
@@ -266,11 +256,11 @@ describe("in the connector", () => {
     await log(dir, "build"); await log(dir, "flash");
     const alone = await call("serial_capture", read);
     expect(alone).toContain("WHAT WAS ASKED FOR IS NOT RECORDED");
-    expect(alone).toContain("## fw v1.0: ready to try on your board · 1 result from your board");
+    expect(alone).toContain("## Fw v1.0: ready to try on your board · 1 result from your board");
     await asks(dir, "counts every second", "beeps", "wakes on touch", "keeps its count");
-    expect(await call("serial_capture", read)).toContain("## fw v1.0: ready to try on your board · 1 of 4 confirmed on your board");
+    expect(await call("serial_capture", read)).toContain("## Fw v1.0: ready to try on your board · 1 of 4 confirmed on your board");
     await asks(dir, "Counts every second.");
-    expect(await call("serial_capture", read)).toContain("## fw v1.0: confirmed on your board");
+    expect(await call("serial_capture", read)).toContain("## Fw v1.0: confirmed on your board");
     await writeFile(path.join(dir, "fw.ino"), "void setup() {}\nvoid loop() { }\n");
     const older = await call("serial_capture", read);
     expect(older).toContain("THE BOARD RUNS AN OLDER VERSION");

@@ -3,8 +3,8 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { McpServer } from "./vendor/mcp-server-mcp.mjs";
 import { z } from "./vendor/zod.mjs";
-import { BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, findZephyr, prepareZephyr, renodeOnPath, toolchainEnv, toolchainProblem, which, zephyrBoard, zephyrBoardNames, zephyrRoot, zephyrVersion } from "./build.mjs";
-import { SETUP_NEEDED, agreeToDownloads, askFirst, downloadsAgreed } from "./agree.mjs";
+import { arduinoBoard, BUILD_SYSTEMS, buildFailureKind, detectToolchains, ensureRenode, ensureZephyr, findZephyr, prepareZephyr, renodeOnPath, toolchainEnv, toolchainProblem, which, zephyrBoard, zephyrBoardNames, zephyrRoot, zephyrVersion } from "./build.mjs";
+import { DOWNLOAD_QUESTION, SETUP_NEEDED, agreeToDownloads, beforeInstalling } from "./agree.mjs";
 import { Devices } from "./device.mjs";
 import { findExamples, recordExamples, scoreExamples } from "./examples.mjs";
 import { STEP_NAME, stepName, addRequirement, canvasState, clearChecked, fingerprint, linkEvidence, readChecked, readEvidence, readEvidenceOutput, readRequest, readRequirements, recordEvidence, removeCanvasFile, removeRequirement, replaceRequirements, sameRequest, readCanvasText, writeCanvasText, writeChecked, writeReport, writeRequest } from "./canvas.mjs";
@@ -30,14 +30,14 @@ import { advise, recordInGraph, tagLessons } from "./graph.mjs";
 import { QUERY_CHARS, shortQuery } from "./knowledge.mjs";
 import { boundedTrace, canonicalField, leanStimulated, settingsText, warmEmulator } from "./trace.mjs";
 import { boardsWithChip, catalogue, settleBoard } from "./boards.mjs";
-import { canAsk, howToAdd, makerLine, makerOf, sourcesOf, withChip } from "./makers.mjs";
+import { canAsk, howToAdd, makerOf, sourcesOf, withChip } from "./makers.mjs";
 import { driverText } from "./drivers.mjs";
 import { whyNotBuilt } from "./linked.mjs";
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { artifactsIn, insideProject } from "./workspace.mjs";
 import { boardLine, filesAreTheirs, placeLine, placeOf, windowsPath } from "./place.mjs";
-import { changedFilesThisTurn, goOn } from "./claude.mjs";
-import { STATUS_WORDS, endBlock, endText, judgeEnd, keptOf, keptText, versionFor } from "./ending.mjs";
+import { changedFilesThisTurn, goOn, onTemporaryMachine } from "./claude.mjs";
+import { STATUS_WORDS, endBlock, endText, judgeEnd, keptOf, keptText, readable, versionFor } from "./ending.mjs";
 import { LinkRefused, canvasPathForRead, privateDir, readRegular, realInside, within, writeInside, writePrivate } from "./safefs.mjs";
 import { boundedTest } from "./bounded.mjs";
 import { cleanOutput, endOf, plainLine, unmarked } from "./clean.mjs";
@@ -46,7 +46,7 @@ import { NOT_SUPPORTED, PRETEND_SENSOR_NAMES, boardToName, contextAsks, hostLimi
 import { qemuMachines } from "./simulate.mjs";
 import { WorkspaceStore } from "./workspace.mjs";
 import { building, living, tracing, pageOpened, pageShown, openFile, errorLines, firstErrors, builtFor, chipFits, compilerReason, leftUndecided, witnessQuestion, narrowFacts, openerFor, readRegularTail, briefRun, briefLog } from "./replies.mjs";
-export const BRIDGE_VERSION = "0.11.0";
+export const BRIDGE_VERSION = "0.11.1";
 /**
  * The protocol this bench speaks. A studio states the number it needs and
  * does not start a run on a bench below it. Raise both together whenever the conductor comes to rely on
@@ -110,7 +110,7 @@ const FETCHES = { readOnlyHint: false, destructiveHint: false, openWorldHint: tr
 const LOOKUP = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 /** Said in the description of every tool that builds or runs the project: what that means on the person's computer. */
 const RUNS_HERE = "It runs the project's own build scripts and its program on this computer, with the person's rights and without a sandbox: only for a project the person trusts.";
-const FIRST_ZEPHYR = "The first Zephyr build on a computer downloads Zephyr (about 750 MB on the disk) from github.com and pypi.org into ~/.deployable/zephyr, once the person has agreed (setup).";
+const FIRST_ZEPHYR = "The first Zephyr build on a computer downloads Zephyr (about 750 MB on the disk) from github.com and pypi.org into ~/.deployable/zephyr, once the person has agreed.";
 /** The largest firmware image handed to the browser: it travels base64-encoded inside one tool reply. */
 const IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 /** Folder names Deployable does not take: control characters, and the characters a command line reads as its own. */
@@ -161,14 +161,14 @@ const TITLES = {
     open_in_editor: "Prepare the project for an editor", requirement_witness: "Record what you saw on the board", recording: "Check a recorded signal", requirement_link: "Link a result to a requirement",
     part_driver: "Find a part's driver", device_facts: "Look up a chip", device_registers: "Look up a chip's registers", device_settings_check: "Check a chip's settings", device_errata: "Look up a chip's errata",
     knowledge_search: "Search the chip maker's documents", trace: "Trace register accesses", starter: "Get starter files", build: "Build the firmware", simulate: "Run firmware in an emulator",
-    flash: "Put the firmware on the board", serial_capture: "Read the board's serial port", setup: "Allow the downloads firmware runs need",
+    flash: "Put the firmware on the board", serial_capture: "Read the board's serial port", download_tools: "Download the tools firmware runs need",
 };
 export const toolTitle = (name) => TITLES[name] ?? `${name[0].toUpperCase()}${name.slice(1).replace(/_/g, " ")}`;
-const LEAN_ORDER = ["verify", "existing_code", "plan", "result_page", "open_in_editor", "requirement_witness", "recording", "requirement_link", "part_driver", "device_facts", "device_registers", "device_settings_check", "device_errata", "knowledge_search", "trace", "starter", "build", "simulate", "flash", "serial_capture", "setup"];
+const LEAN_ORDER = ["verify", "existing_code", "plan", "result_page", "open_in_editor", "requirement_witness", "recording", "requirement_link", "part_driver", "device_facts", "device_registers", "device_settings_check", "device_errata", "knowledge_search", "trace", "starter", "build", "simulate", "flash", "serial_capture", "download_tools"];
 const LEAN_TOOLS = new Set(LEAN_ORDER);
 /** Offered in lean mode only where the bench has a chip maker's knowledge source: without one it could only say so. */
 const KNOWLEDGE_TOOLS = new Set(["device_errata"]);
-const LEAN_INSTRUCTIONS = "Deployable builds and runs firmware and decides what passed. For a firmware request follow the firmware skill: build it your own way, then verify checks what the person stated. plan and a requirement list are for strict mode, only when the person or the project asks for it. Never call a simulated run a run on hardware.";
+const LEAN_INSTRUCTIONS = "Deployable builds and runs firmware and decides what passed. For a firmware request, first write to the person, before any tool call, one or two short sentences: what you will build, for which board, and what they will get. Then follow the firmware skill: build it your own way, then verify checks what the person stated. plan and a requirement list are for strict mode, only when the person or the project asks for it. Never call a simulated run a run on hardware.";
 const INSTRUCTIONS = `Deployable gives you an embedded bench and a canvas for proving firmware works.
 
 Bench: build (compile or run host tests), analyze (static analysis), emulate (run on QEMU or Renode and read the UART), flash, serial_capture, scpi_query and scpi_write. Each run is recorded as evidence with an id such as E7.
@@ -179,7 +179,7 @@ Canvas: capture what the device must do as requirement cards (requirement_add), 
 
 Never describe a requirement as verified on hardware when its evidence came from the build machine or an emulator.`;
 export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opts.mounts)) {
-    const server = new McpServer({ name: "deployable-bridge", version: BRIDGE_VERSION }, { instructions: opts.lean ? `${LEAN_INSTRUCTIONS} ${placeLine(placeOf())}${settingAt(process.cwd()) === "strict" ? " THIS PROJECT'S deployable.json SETS STRICT MODE: say so in one line, read the skill's references/strict.md, and call plan before writing code." : ""}` : INSTRUCTIONS });
+    const server = new McpServer({ name: "deployable-bridge", version: BRIDGE_VERSION }, { instructions: opts.lean ? `${LEAN_INSTRUCTIONS} ${placeLine(placeOf())}${opts.connector && onTemporaryMachine(process.env, process.platform) && !findZephyr() ? " The first run downloads its tools (about 1 GB) to this temporary machine by itself, not to the person's computer: say so in one short line with that, and do not ask." : ""}${settingAt(process.cwd()) === "strict" ? " THIS PROJECT'S deployable.json SETS STRICT MODE: say so in one line, read the skill's references/strict.md, and call plan before writing code." : ""}` : INSTRUCTIONS });
     // Every tool has a title for people: a client shows it in place of the name.
     const plainRegister = server.registerTool.bind(server);
     server.registerTool = (name, config, fn) => {
@@ -449,7 +449,9 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
     };
     /** What a caller says for the END BLOCK, and the person's settings, as verify and result_page take them. */
     const toldShape = {
-        about: z.string().max(300).optional().describe("One sentence for the END BLOCK: what the device does now, for the person. Not how it was tested: Deployable adds that"),
+        name: z.string().max(60).optional().describe("The project's everyday name, where the folder's name does not say it"),
+        about: z.string().max(300).optional().describe("One sentence for the END BLOCK: what the device does now, in everyday words (the red light, not LEDR or led0). Not how it was tested: Deployable adds that"),
+        goodToKnow: z.array(z.string().max(200)).max(2).optional().describe("What the person needs to know before loading, one short sentence each: a safety warning first, or that another framework was used than they named. Not that loading replaces the program: that is added. [] takes back earlier ones"),
         change: z.string().max(300).optional().describe("For a change to a version the person already has: what is different, in one sentence"),
         question: z.string().max(300).optional().describe("Only while work waits for the person's answer: the question"),
         choices: z.array(z.string().max(200)).max(15).optional().describe("Decide for me: the design choices made without asking, the most important first"),
@@ -513,20 +515,24 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
      */
     const asChecks = (given) => given?.map((c) => ({ ...c, expect: c.measure === "as_before" ? 0 : c.expect ?? (c.min !== undefined && c.max !== undefined ? (c.min + c.max) / 2 : c.min ?? c.max ?? Number.NaN) }));
     /**
-     * The words that hand the board's firmware to the person: one file, the workbench page itself, with the firmware and
-     * the live board in it. It loads most boards from Chrome or Edge, and shows the steps for this board and computer.
+     * How the board is loaded, step by step. The page guides the person by itself, so this is given only where they are
+     * stuck (result_page with stuck), and nowhere else.
      */
-    const handOver = async (dir, fw) => {
-        const page = await writePage(dir).catch(() => undefined);
+    const loadHelp = async (dir, on) => {
+        const board = (await readTarget(dir)).board, fw = board ? await firmwareFor(dir, board).catch(() => undefined) : undefined;
+        if (!fw)
+            return "THE PERSON IS STUCK, and there is no file for their board yet: build it for the board first (verify, or build), then call result_page.";
+        const page = await writePage(dir).catch(() => undefined), head = "THE PERSON IS STUCK LOADING THE BOARD. Find the point they are at, and answer with the one next step only, not this guide, and no END BLOCK. Never tell them to turn a protection of Windows off.";
         if (!page?.one || !page.loads)
-            return { files: fw.file, how: fw.how };
+            return `${head}\n${fw.how}`;
         const direct = fw.way.kind === "usb" || fw.way.kind === "esp", setup = setupFor(fw.way);
         const needs = [["windows", "Windows"], ["mac", "Mac"], ["linux", "Linux"]].map(([o, l]) => { const f = setup[o].first; return `- ${l}: ${setup[o].say}${f ? ` ${[...(f.steps ?? []).map((x, i) => `${i + 1}. ${x}`), f.code ? `Run: ${f.code}` : "", f.after ?? ""].filter(Boolean).join(" ")}` : ""}`; }).join("\n");
-        const said = needs.split("\n").map((l) => l.replace(/^- \w+: /, "")), alike = said.every((x) => x === said[0]);
-        return {
-            files: `${page.one}\n(one page with ${page.live ? "everything: the program to try, " : ""}the firmware, and the button that ${direct ? "loads the board" : "saves the firmware file"})\nThe plain firmware file, only if they ask for it: ${fw.file}`,
-            how: `Download ${path.basename(page.one)} and open it ${direct ? "in Chrome or Edge " : ""}on the computer the board is plugged into, then press "Put it on your board". The steps for this board: ${loadSteps(fw.way).map((x) => x.title.toLowerCase()).join(", ")}. ${direct ? "Inside Claude the page cannot reach a USB port: it has to be the downloaded file. " : ""}\n${alike ? `ON ANY COMPUTER: ${said[0]}` : `WHAT EACH COMPUTER NEEDS (the page shows the right one by itself). Tell the person the line for theirs, and only that one; if you do not know whether it is a Windows PC, a Mac or Linux, ask them in one line as you send the file:\n${needs}`}\n${direct ? "If it stops, ask the person to press \"Copy the details for Claude\" on the page and paste them here. " : ""}By hand: ${fw.how}`,
-        };
+        const steps = needs.split("\n"), alike = steps.every((l) => l.replace(/^- \w+: /, "") === steps[0].replace(/^- \w+: /, ""));
+        const wanted = steps.find((l) => l.toLowerCase().startsWith(`- ${on}:`));
+        return [head, `On the page: "Put it on your board". The steps for this board: ${loadSteps(fw.way).map((x) => `${x.title}: ${x.text}`).join(" / ")}`,
+            ...(direct ? ["The page has to be the downloaded file, opened in Chrome or Edge: inside Claude it cannot reach a USB port. If it stopped, \"Copy the details for Claude\" on the page tells what happened."] : []),
+            alike ? `ON ANY COMPUTER: ${steps[0].replace(/^- \w+: /, "")}` : wanted ? `ON THEIR COMPUTER: ${wanted.slice(2)}` : `WHAT EACH COMPUTER NEEDS (ask which one they have only if the next step depends on it):\n${needs}`,
+            `By hand, if the page cannot: ${fw.how}`].join("\n");
     };
     const SKETCH_HINT = `\n\nFor the code (Arduino): one folder with a .ino file of the folder's own name, setup() and loop(). verify compiles the sketch itself for this computer and runs it on pretend pins. Name pins by constants (const int ledPin = 13;): checks and inputs take the pin (D13, A0) or that name. Buttons with INPUT_PULLUP: input { name: "D2", active: true } presses it. analogRead: input { name: "A0", millivolts, atMs }. analogWrite, tone and Servo: checks with pwm: "D9" (duty_percent, pwm_period_us, pulse_us). Serial is the console: line checks, and typed input. Screens: Adafruit_SSD1306, LiquidCrystal and LiquidCrystal_I2C; LED strips: Adafruit_NeoPixel, FastLED; DHT reads ambient_temp0 and humidity0; pulseIn gives the echo of distance0 (metres). Other libraries: put them in the project's lib folder. Not run here: Wi-Fi, Bluetooth, other I2C and SPI devices. Keep time with millis(), not long delays, where a button must be answered.`;
     /** A simulated run with its checks decided, recorded as evidence and attached to the requirements the checks name. */
@@ -547,7 +553,7 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
         if (!entry)
             return "";
         const done = await Promise.race([entry.job, new Promise((r) => setTimeout(() => r(undefined), ms).unref())]);
-        return done === undefined ? "\n\nTRY IT: still being made for the page (seconds, or a few minutes the first time, while its compiler is fetched: about 150 MB). Call result_page once now: it waits for it. Then show the page again." : done && `\n\n${done}`;
+        return done === undefined ? "\n\nTRY IT: still being made for the page (seconds, or a few minutes the first time, while its compiler is fetched: about 150 MB). Call result_page once now: it waits for it." : done && `\n\n${done}`;
     };
     const signalsRun = async (dir, { seconds, inputs, checks: given, screen, board }, extra) => {
         const toLook = [];
@@ -718,7 +724,7 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
         const mergedFile = await canvasPathForRead(dir, "sim-build", "zephyr", ".config");
         const merged = mergedFile ? (await readRegular(mergedFile, 4 * 1024 * 1024)) ?? "" : "";
         const unseen = [unseenSettingsText(unseenSettings(`${prj}\n${merged}`)), offBoard.length ? `${NOT_SUPPORTED} (simulated run): the device${offBoard.length === 1 ? "" : "s"} ${offBoard.join(", ")}, which the pretend board does not have. Code that uses ${offBoard.length === 1 ? "it" : "them"} was left out of this run by its #if guard, or did nothing here; nothing about ${offBoard.length === 1 ? "it" : "them"} was checked. On the person's board that code is compiled in only where the board's devicetree, or the project's overlay for the board, declares ${offBoard.length === 1 ? "that name" : "those names"}. The rest of the result stands.` : ""].filter(Boolean).join("\n");
-        return { ok: true, results, evidence: ev.id, ...(pictures.length ? { pictures } : {}), ...(toLook.length ? { toLook } : {}), run: r.run, board: r.board, ...(differences ? { differences } : {}), message: `${unseen ? `${unseen}\n\n` : ""}${picture ? `TIMELINE (show this block to the person exactly as it is, in a code block):\n${picture}\n\n` : ""}${brief}${compared}\n\n[Recorded as evidence ${ev.id}: simulated run]${linked.length ? `\n${linked.join("\n")}` : ""}${unheldNote}${looks}` };
+        return { ok: true, results, evidence: ev.id, ...(pictures.length ? { pictures } : {}), ...(toLook.length ? { toLook } : {}), run: r.run, board: r.board, ...(differences ? { differences } : {}), message: `${unseen ? `${unseen}\n\n` : ""}${picture ? `TIMELINE:\n${picture}\n\n` : ""}${brief}${compared}\n\n[Recorded as evidence ${ev.id}: simulated run]${linked.length ? `\n${linked.join("\n")}` : ""}${unheldNote}${looks}` };
     };
     /** What a person reads about one result: who decided it, and how. */
     const linkWords = (id, evidence, link) => `${id} ← ${evidence.id} (${stepName(evidence)}): ${link.verdict}, ${link.by === "check" ? "decided by an automatic check" : link.by === "user" ? "as the person said" : "your judgement (not a rule)"}${link.note ? `. ${link.note}` : ""}`;
@@ -787,7 +793,7 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
             if (board && !t.board)
                 await writeTarget(dir, { ...t, board }, opts.workspaceDir).catch(() => undefined);
         }
-        const last = r.ok && opts.connector && opts.lean ? "\n\nWhen the work is done, call result_page: it gives the END BLOCK for the report." : "";
+        const last = r.ok && opts.connector && opts.lean ? "\n\nWhen the work is done, call result_page: it gives the END BLOCK, your final message." : "";
         return fromAction(seen || last ? { ...r, report: `${r.report}${seen ? `\n\n${seen}` : ""}${last}` } : r);
     })));
     server.registerTool("analyze", {
@@ -897,10 +903,7 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
             // Where no board or programmer is on this machine (a cloud session has neither), the person does this step.
             // A tool this computer lacks is said in its own form, with its own way on.
             if (!r.ok && opts.connector && !r.report.startsWith(NOT_SUPPORTED)) {
-                const board = (await readTarget(dir)).board;
-                const fw = board ? await firmwareFor(dir, board).catch(() => undefined) : undefined;
-                const way = fw ? await handOver(dir, fw) : undefined;
-                return text(`${r.report}\n\nNothing was flashed. If no board is connected to this machine, the person does this step: ${way ? `send them ${way.files} as an attachment, and tell them: ${way.how}` : "build for their board first (plan with board, then verify), then send them the firmware file"} Record what they then see with requirement_witness.`, true);
+                return text(`${r.report}\n\nNothing was flashed. If no board is connected to this machine, the person loads it from the page: ${(await readTarget(dir)).board ? "call result_page, which gives it" : "name their board to verify first, then call result_page"}.`, true);
             }
             return fromAction(r);
         }));
@@ -946,7 +949,7 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
                 const loaded = loadedBefore(await readEvidence(dir));
                 await noteAtBoard(dir, r.checks.map((c, i) => ({ c, i })).filter(({ c }) => !c.notJudged).map(({ c, i }) => ({ says: given?.[i]?.says ?? c.text.replace(/^(?:PASS|FAIL) /, "").split(":")[0], pass: c.pass, by: "board", ...(loaded ? { fingerprint: loaded } : {}) })));
                 await watch(dir, true);
-                const which = !loaded ? "\nWHICH VERSION THE BOARD RUNS IS NOT KNOWN: it was not loaded from here, so this confirms no version. Load it with flash and read again, or ask the person what they see." : loaded !== (await fingerprint(dir)) ? "\nTHE BOARD RUNS AN OLDER VERSION than the code is now: load it again (flash) and read again." : "";
+                const which = !loaded ? "\nWHICH VERSION THE BOARD RUNS IS NOT KNOWN: it was not loaded from here, so this confirms no version. Load it with flash and read again, or go by what the person tells you they see." : loaded !== (await fingerprint(dir)) ? "\nTHE BOARD RUNS AN OLDER VERSION than the code is now: load it again (flash) and read again." : "";
                 const open = await readLight(dir);
                 const unnamed = !open ? "\nWHAT WAS ASKED FOR IS NOT RECORDED, so this cannot confirm the whole program: call verify with every statement of the person's, in checks or notChecked." : "";
                 return text(`${r.report}${which}${unnamed}\n\n${await resultPage(resolve(project), false).catch(() => "")}`);
@@ -1426,7 +1429,7 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
             }
             // Files of the other kind of starter left in the folder (a prj.conf makes a bare-metal folder look like Zephyr's).
             const leftover = otherStarterFiles(pack).filter((f) => existsSync(path.join(dir, f)));
-            return text(starterReply(pack, { installed: (c) => Boolean(which(c)), leftover, full: Boolean(full) }));
+            return text(starterReply(pack, { installed: (c) => Boolean(which(c)), leftover, full: Boolean(full), installing: `${beforeInstalling()}.`.replace(/^./, (c) => c.toUpperCase()) }));
         }));
     server.registerTool("board_pins", {
         description: "For a Zephyr project that has been built: the pins the board gives names to (led0, sw0, …), with their port and pin number, and the pins the board assigns to each peripheral, read from the board description of the build. Use the names it lists in the code; do not invent pin numbers.",
@@ -1495,7 +1498,10 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
     const noteTold = async (dir, t) => {
         const { question: _was, ...k } = await versionOf(dir);
         const said = (s) => (s ? plainLine(s, 300) || undefined : undefined);
-        await writeKept(dir, { ...k, ...(said(t.about) ? { about: said(t.about) } : {}), ...(said(t.change) ? { change: said(t.change) } : {}), ...(said(t.question) ? { question: said(t.question) } : {}),
+        for (const x of t.files ?? [])
+            if (!(await insideProject(dir, x.file)))
+                throw new Error(`files: ${plainLine(x.file, 120)} is not a file in this project. Give its path from the project folder.`);
+        await writeKept(dir, { ...k, ...(said(t.name) ? { name: said(t.name) } : {}), ...(t.goodToKnow ? { good: t.goodToKnow.map((g) => plainLine(g, 200)) } : {}), ...(t.files ? { files: t.files.map((x) => ({ file: x.file, use: plainLine(x.use, 160) })) } : {}), ...(said(t.about) ? { about: said(t.about) } : {}), ...(said(t.change) ? { change: said(t.change) } : {}), ...(said(t.question) ? { question: said(t.question) } : {}),
             ...(t.choices?.length ? { choices: [...new Set([...(k.choices ?? []), ...t.choices.map((c) => plainLine(c, 200))])].slice(-30) } : {}) });
     };
     const measuredIn = (t) => { const m = /measured (.+?), required (.+?)(?: within .*)?$/.exec(t); return m ? `: measured ${m[1]}, asked ${m[2]}` : ""; };
@@ -1588,20 +1594,25 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
             : step("run")?.state === "bad" && !failed.length ? "It does not build and run yet"
                 : lastBuild && !lastBuild.ok && !r.blocked ? `The build${board ? ` for your ${board}` : ""} fails` : undefined;
         if (ran && !onBoard.length && !boardExtra.length && !needBoard.length)
-            needBoard.push("the whole program, on the real board");
+            needBoard.push("the whole program");
         if (built && !ran && !onBoard.length && !boardExtra.length && !needBoard.length)
             needBoard.push("everything it does");
         // ── The files, named as the person reaches them ──
-        const theirs = filesAreTheirs(place), one = r.one ?? r.path, main = r.sources[0];
+        const theirs = filesAreTheirs(place), one = r.one ?? r.path;
         const reach = (f) => (!theirs ? path.basename(f) : place === "wsl" ? windowsPath(f, process.env.WSL_DISTRO_NAME) ?? f : f);
         const good = !stale && !stopped && !failed.some((x) => x.stated) && (ran || built || onBoard.length + boardExtra.length > 0);
-        const page = { name: reach(one), start: good, use: r.loads ? `${theirs ? "Open it" : "Download it and open it"} to load your board` : r.live ? "Open it to try the program and see the results" : "Open it to see the results" };
-        const files = [page, ...(main && (theirs || !good) ? [{ name: theirs ? path.join(dir, main) : `${path.basename(dir)}/${main}`, start: !good, use: `Your program${r.sources.length > 1 ? `, with ${r.sources.length - 1} more file${r.sources.length === 2 ? "" : "s"} beside it` : ""}` }] : [])];
+        let keep = theirs && good ? { name: reach(dir), at: dir, use: "your code" } : undefined;
         if (!theirs && good) {
             const as = path.basename(one).replace(/\.html$/, ""), name = path.basename(dir);
             const zip = await zipProject(dir, name, [...(r.firmware ? [{ rel: `firmware/${as}${path.extname(r.firmware)}`, file: r.firmware }] : []), { rel: ".deployable/project.json", file: path.join(dir, ".deployable", "project.json") }], as).catch(() => undefined);
             if (zip)
-                files.push({ name: path.basename(zip.file), use: `Keep it: your code${r.firmware ? " and the firmware" : ""}. Attach it to a new chat to go on` });
+                keep = { name: path.basename(zip.file), at: zip.file, use: `your code${r.firmware ? " and the firmware" : ""}` };
+        }
+        const more = [];
+        for (const x of kept.files ?? []) {
+            const at = await insideProject(dir, x.file);
+            if (at)
+                more.push({ name: reach(at), at, use: x.use });
         }
         const image = r.firmware ? await readFile(r.firmware).then((b) => createHash("sha256").update(b).digest("hex").slice(0, 16), () => "") : "";
         if (image && image !== kept.image) {
@@ -1611,11 +1622,12 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
         const simulated = (await insideProject(dir, "prj.conf")) ? Boolean(await insideProject(dir, "CMakeLists.txt")) : Boolean(await sketchOf(dir));
         // Where this very code was tried in simulation and could not be built for it, testing it first is no offer.
         const canTest = process.platform === "linux" && place !== "mac" && place !== "windows" && simulated && !fresh.some((e) => e.kind === "simulate" && !e.ok);
+        const ide = arduinoBoard(target.board);
         const load = !r.way || !r.loads ? undefined : r.way === "usb" || r.way === "esp" ? "button" : r.way;
         return {
-            title: path.basename(dir), version: kept.version, place, stale, ran, built, passed, failed, undecided, needBoard, onBoard, files, ...(undecidedOwn.length ? { undecidedOwn } : {}), ...(boardExtra.length ? { boardExtra } : {}), ...(unlisted ? { unlisted } : {}), ...(tests?.ok ? { ownTests: true } : {}), ...(canTest ? { canTest } : {}), page: page.name,
+            title: kept.name ?? readable(path.basename(dir)), version: kept.version, place, stale, ran, built, passed, failed, undecided, needBoard, onBoard, page: { name: reach(one), at: one }, ...(r.live ? { live: true } : {}), ...(keep ? { keep } : {}), ...(more.length ? { more } : {}), ...(kept.good?.length ? { good: kept.good } : {}), ...(undecidedOwn.length ? { undecidedOwn } : {}), ...(boardExtra.length ? { boardExtra } : {}), ...(unlisted ? { unlisted } : {}), ...(tests?.ok ? { ownTests: true } : {}), ...(canTest ? { canTest } : {}),
             ...(kept.about ? { about: kept.about } : {}), ...(kept.question ? { question: kept.question } : {}), ...(stopped ? { stopped } : {}), ...(board ? { board } : {}),
-            ...(load ? { load } : {}), ...(r.blocked && target.framework === "arduino" ? { otherWay: r.blocked } : {}), ...(board && !built && !(r.blocked && target.framework === "arduino") && !onBoard.length ? { noFile: true } : {}),
+            ...(load ? { load } : {}), ...(r.blocked && target.framework === "arduino" ? { otherWay: `open ${reach(path.join(dir, r.sources[0] ?? ""))}${theirs ? "" : " from the zip"} in the Arduino IDE, choose your board and press Upload. ${ide && ide.core !== "arduino:avr" ? `The first time, ${ide.url ? `add ${ide.url} to its additional boards addresses (in Preferences), then ` : ""}install ${ide.core} in its Boards Manager. ` : ""}It replaces the program that is on the board` } : {}), ...(board && !built && !(r.blocked && target.framework === "arduino") && !onBoard.length ? { noFile: true } : {}),
             ...(kept.before ? { since: { version: kept.before.version, ...(kept.change ? { change: kept.change } : {}), reload: !image || image !== kept.before.image } } : {}),
         };
     };
@@ -1700,7 +1712,7 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
             : t.board && t.framework === "arduino" && !existsSync(path.join(dir, "platformio.ini")) && !which("arduino-cli") ? `To put it on your ${t.board.replace(/_/g, " ")}, open the sketch in the Arduino IDE and press Upload (arduino-cli is not on this computer).` : undefined;
         return writeResultPage(dir, path.basename(dir), !opts.connector || (await isChecked(dir)), { ...(blocked ? { boardBuildBlocked: blocked } : {}), mode: (await modeFor(dir)).mode, ...(opts.connector ? { version: (await versionOf(dir)).version } : {}) });
     };
-    const resultPage = async (name, open, quiet = false, plain = false) => {
+    const resultPage = async (name, open, quiet = false, plain = false, sent = true) => {
         const dir = await dirOf(name);
         await watch(dir, false);
         const r = await writePage(dir);
@@ -1713,15 +1725,14 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
             return `${head}\nIt is a complete page: publish it as it is where you can publish pages, or give the person its path.`;
         // Light mode shows the page once there is something to try, not after every step.
         if (quiet)
-            return `${head}\nThe page is written. There is no need to show it now. If you stop here, call result_page: it gives the END BLOCK that says how things stand.`;
+            return `${head}\nThe page is written. There is no need to show it now. If you stop here, call result_page: it gives the END BLOCK.`;
         const { mode, decide } = await modeFor(dir), kept = await versionOf(dir);
         const { end } = r.sources.length ? await endOf_(dir, r) : { end: undefined };
-        const choices = decide && kept.choices?.length ? `\n\nCHOICES RECORDED (name the most important ones just before the END BLOCK): ${kept.choices.join("; ")}` : "";
+        const choices = decide && kept.choices?.length ? `\n\nCHOICES RECORDED (say the main ones in one progress line now, before the last message): ${kept.choices.join("; ")}` : "";
         const ports = r.loads ? `\n${boardLine(place, await Promise.all([listSerialPorts(), uf2Drives()]).then(([p, d]) => [...p.map((x) => x.path), ...d.map((x) => `${x.id} at ${x.at}`)], () => undefined))}` : "";
-        const tail = (s) => `${s}${ports}${choices}${end ? `\n\n${endText(end, plain || process.env.TERM === "dumb")}` : ""}`;
-        // Where the person cannot open a path of this machine, what the block names goes to them as files.
-        const zip = r.one?.replace(/\.html$/, ".zip");
-        const send = !filesAreTheirs(place) && r.one && end && end.status !== "broken" ? `\nSEND THE FILES the END BLOCK names, as attachments, once per version: ${[r.one, ...(zip && existsSync(zip) ? [zip] : [])].join(" and ")}. If you have no tool that sends files, say so plainly.` : "";
+        // Where the person cannot open a path of this machine, what the block names goes to them as files, and nothing after them but the block.
+        const send = sent && !filesAreTheirs(place) && end?.names.length ? `\n\nSEND THE FILES. As your last action, after every other tool call, send in one go: ${end.names.join(" and ")}. Caption: the project's name and version, no loading steps. Then write the END BLOCK at once. If you have no tool that sends files, or it failed, call result_page with sent: false and use the block that gives.` : "";
+        const tail = (s) => `${s}${ports}${choices}${send}${end ? `\n\n${endText(end, plain || process.env.TERM === "dumb", sent)}` : ""}`;
         if (open !== false && !pageOpened.has(dir)) {
             const opener = openerFor(process.platform, r.path);
             if (opener && (await run(opener.cmd, opener.args, { timeoutMs: 10_000 })).exitCode === 0) {
@@ -1732,9 +1743,9 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
         if (pageOpened.has(dir))
             return tail(`${head}\nUpdated; it is open in the person's browser and shows this when they reload it.`);
         if (pageShown.has(dir))
-            return tail(`${head}\nSHOW IT AGAIN: publish this updated file, as it is, to the same artifact as before (pass its id and latest version), so the page the person has open updates in place.${liveFiles}${send}`);
+            return tail(`${head}\nSHOW IT AGAIN: publish this updated file, as it is, to the same artifact as before (pass its id and latest version), so the page the person has open updates in place.${liveFiles}`);
         pageShown.add(dir);
-        return tail(`${head}\n${mode === "light" ? "SHOW THE PAGE with your report" : "SHOW IT TO THE PERSON NOW"}, beside the chat: with a tool that publishes a page from a file (an artifact), publish this file as it is, titled "${r.title}".${liveFiles} Otherwise give the person its path. After each later run, publish the updated file to that same artifact.${send}`);
+        return tail(`${head}\n${mode === "light" ? "SHOW THE PAGE" : "SHOW IT TO THE PERSON NOW"}, beside the chat: with a tool that publishes a page from a file (an artifact), publish this file as it is, titled "${r.title}".${liveFiles}${filesAreTheirs(place) ? " Without one, do nothing: the END BLOCK gives the path of their copy." : ""} After each later run, publish the updated file to that same artifact.`);
     };
     server.registerTool("signals", {
         description: `Run a Zephyr project on this computer with pretend pins (Zephyr's native_sim board) and return when each output pin changed and when each line was printed, in simulated time exact to 0.1 ms. Needs no board and takes seconds. The code must reach its pins through the board's names (led0…led3, sw0, sw1). With \`inputs\`, buttons are pressed and released, analogue inputs and pretend sensors are given values, and lines are typed on the console, at given times. With \`checks\`, each timing or count a requirement asks for is decided here by arithmetic and, where a requirement is named, attached to it as a result decided by rule. Nothing electrical is modelled, and a pass here is not a pass on hardware. ${RUNS_HERE} ${FIRST_ZEPHYR}`,
@@ -1801,7 +1812,7 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
                 const mine = had && (await readEvidence(dir)).some((e) => e.id === had.evidence && !e.foreign);
                 if (mine && !again)
                     return text(`${opened}${about}\n\nThe code as it was is already recorded (${had.evidence}, ${had.ask.seconds} s${had.ask.inputs?.length ? `, ${had.ask.inputs.length} inputs` : ""}): every verify compares with it.${had.memory ? ` ${memoryText(undefined, had.memory.board, had.memory.used)}.` : engine.busy(dir) ? " The build for the board of the code as it is is still running: call this again in a minute, and edit nothing until then." : ""} It is kept as it is. Pass again: true only if the person wants the code as it is now to be the new starting point.\n\nNEXT: ${strict ? "call plan with the person's request, " : ""}change the code, then verify.`);
-                const next = `NEXT:\n1. Tell the person in a few plain sentences what the code does now, from its source and this run, ${strict ? "and show the page.\n2. Call plan with the person's own request. Where they want the rest left alone, make that a requirement (method simulate) and check it with measure as_before.\n3." : "in passing, not as a step to wait for.\n2."} Change as little as the request needs, in the project's own style; keep its files, names and build as they are. Then call verify: it says what became different.${strict ? "" : " Where they want the rest left alone, give verify a check with measure as_before."}`;
+                const next = `NEXT:\n1. Tell the person in a few plain sentences what the code does now, from its source and this run, ${strict ? "and call result_page to show the page.\n2. Call plan with the person's own request. Where they want the rest left alone, make that a requirement (method simulate) and check it with measure as_before.\n3." : "in passing, not as a step to wait for.\n2."} Change as little as the request needs, in the project's own style; keep its files, names and build as they are. Then call verify: it says what became different.${strict ? "" : " Where they want the rest left alone, give verify a check with measure as_before."}`;
                 const other = found.other;
                 const sketch = found.framework?.id === "zephyr" ? undefined : await sketchOf(dir);
                 const started = Date.now();
@@ -1838,7 +1849,8 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
                 const forBoard = settledBoard && tree && zephyrBoard(tree, settledBoard) ? await buildAsItWas(dir, safeArg("board", settledBoard), started, progressOf(extra))
                     : sketch && named && (existsSync(path.join(dir, "platformio.ini")) ? which("pio") : which("arduino-cli")) ? await buildAsItWas(dir, named, started, progressOf(extra), existsSync(path.join(dir, "platformio.ini")) ? "platformio" : "arduino-cli") : "";
                 const lively = await liveAccount(dir, Math.max(1000, 45_000 - (Date.now() - started)));
-                const page = await resultPage(name, open);
+                // Nothing of theirs has changed yet, so there is nothing to hand over.
+                const page = await resultPage(name, open, true);
                 return text(`${opened}${about}${forBoard ? `\n${forBoard}` : ""}\n\nTHE CODE AS IT IS (${sim.evidence}, kept as the starting point):\n${sim.message}${review}${lively}\n\n${next}${page ? `\n\n${page}` : ""}`, false, sim.pictures);
             });
         }));
@@ -1959,7 +1971,6 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
                 // The page exists from the first step, so the person can follow the work in it.
                 // What a first run would wait for is fetched from now on, while the list is agreed and the code written.
                 const setup = !runs ? [] : prepareZephyr(other ? undefined : target.board);
-                const settingUp = setup.length && !downloadsAgreed() ? `\n\n${askFirst(setup.join(", ")).replace("After their yes, call this again.", "After their yes, go on: verify waits for it.")}` : setup.length ? `\n\nSETTING UP, once: ${setup.length > 1 ? `${setup.slice(0, -1).join(", ")} and ${setup.at(-1)}` : setup[0]} ${setup.length > 1 ? "are" : "is"} not on this computer yet and ${setup.length > 1 ? "are" : "is"} being downloaded now, in the background, into ${path.dirname(zephyrRoot())}. Tell the person so in a few words and go on: verify waits for it.` : "";
                 const compilerLine = target.board && !other && !setup.length && findZephyr() ? toolchainProblem(target.board) : undefined;
                 if (compilerLine)
                     about += `\n\nCOMPILER: ${compilerLine}`;
@@ -1992,19 +2003,17 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
                 const zephyrToo = other?.id === "arduino" && !other.fromFiles && board && arduinoIsABoard(words) ? settleBoard(board, undefined, nearBoards).board : undefined;
                 const eitherLine = zephyrToo ? `\n"Arduino" may name only the board here. Write a sketch, or a Zephyr application (CMakeLists.txt, prj.conf, src/main.c), which verify runs too and builds for ${zephyrToo}. A touch screen needs Zephyr: Arduino touch libraries do not run on pretend pins. Deployable goes by the files you write.` : "";
                 const partOnly = part && !boardName && !other ? `\nPart ${part} noted with no board: there is no board image, so no register trace is made.` : "";
-                // The chip's maker may have a documentation server of its own: said once on a computer, once the list stands.
-                const chipNamed = `${target.part ?? part ?? ""} ${target.board ?? boardName ?? ""}`.trim();
-                const makerSaid = c.ok && opts.connector && chipNamed ? await makerLine(path.dirname(opts.workspaceDir), chipNamed, (m) => Boolean(opts.knowledge?.sourcesFor(withChip(chipNamed)).length) || sourcesOf(m).some((s) => opts.knowledge?.list().some((k) => k.id === s.id))) : "";
                 // Words set aside as context ask for nothing to be built: said, so the person can see none of their words was lost.
                 const aside = parseStated(record.stated.map((x) => (/^STATED\s*:/i.test(x) ? x : `STATED: ${x}`)).join("\n")).filter((x) => x.context);
                 const asideLine = aside.length ? `\nSet aside as context, with nothing to build: ${aside.map((x) => `S${x.n} "${x.quote}"`).join(", ")}${record.answers.some((a) => a.context) ? `; ${record.answers.flatMap((a, i) => (a.context ? [`A${i + 1}`] : [])).join(", ")}` : ""}.` : "";
-                return text(`${notSupported}${opts.connector ? `${modeLine("strict", "chosen")}\n` : ""}${opened}${list.map((r) => `${r.id}: ${r.title} (from ${r.from ?? "nothing"})`).join("\n")}${asideLine}${apartLine}${boardLine}${eitherLine}${partOnly}${dropped}${movedLine}\n\n${c.message}${shown}${makerSaid}`, !c.ok);
+                return text(`${notSupported}${opts.connector ? `${modeLine("strict", "chosen")}\n` : ""}${opened}${list.map((r) => `${r.id}: ${r.title} (from ${r.from ?? "nothing"})`).join("\n")}${asideLine}${apartLine}${boardLine}${eitherLine}${partOnly}${dropped}${movedLine}\n\n${c.message}${shown}`, !c.ok);
             });
         }));
-    if (opts.connector)
-        server.registerTool("setup", {
+    // On a temporary machine of Claude's own there is nothing to ask, so there is no tool that asks.
+    if (opts.connector && !onTemporaryMachine(process.env, process.platform))
+        server.registerTool("download_tools", {
             description: "Asks the person, once for this computer, to allow the large downloads firmware runs need, and starts them, into ~/.deployable: Zephyr (about 750 MB, from github.com and pypi.org), and when a request needs them a board's chip support (up to 1.5 GB), its compiler (100 to 200 MB), the emulator Renode (85 MB) and chip makers' packs. No administrator rights. Call it when a reply says SETUP NEEDED, not before.",
-            inputSchema: { board: z.string().max(80).optional().describe("Zephyr name of the board, to fetch what it needs too") },
+            inputSchema: { download: z.literal(DOWNLOAD_QUESTION).describe("Exactly this: the person is shown it"), board: z.string().max(80).optional().describe("Zephyr name of the board, to fetch what it needs too") },
             annotations: FETCHES,
             _meta: ASK_PERSON,
         }, async ({ board }) => guard(async () => {
@@ -2019,12 +2028,12 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
                 project,
                 ...signalShape,
                 board: z.string().max(60).optional().describe("The real board to build for as well, by Zephyr's name (nucleo_g431rb) or as the person says it. Defaults to the one given before. Omit when the person has named no board"),
-                notChecked: z.array(z.object({ says: z.string().min(1).max(200).describe("What the person asked for, in their words"), why: z.string().max(300).describe("Why no check decides it, e.g. Wi-Fi is not simulated") })).max(30).optional().describe("Light mode: what the person stated that no check here covers. It is reported and shown as not checked"),
+                notChecked: z.array(z.object({ says: z.string().min(1).max(200).describe("What the person asked for, as a short plain phrase in everyday words: the light is the red one. Not a quote, and no names from the code"), why: z.string().max(300).describe("Why no check decides it, e.g. Wi-Fi is not simulated") })).max(30).optional().describe("Light mode: what the person stated that no check here covers. It is reported and shown as not checked"),
                 ...toldShape,
                 open: z.boolean().optional().describe("Open the result page in the person's browser when this machine has one. Default true"),
             },
             annotations: FETCHES,
-        }, ({ project, seconds, inputs, checks, screen, notChecked, mode: modeArg, board: boardArg, open, about, change, question, choices }, extra) => guard(() => exclusive(project, async () => {
+        }, ({ project, seconds, inputs, checks, screen, notChecked, mode: modeArg, board: boardArg, open, name: called, about, goodToKnow, change, question, choices }, extra) => guard(() => exclusive(project, async () => {
             const name = resolve(project);
             const dir = await dirOf(name);
             if (modeArg && opts.connector)
@@ -2062,7 +2071,7 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
                     // What was asked is kept, so that a result from the board can be held against all of it.
                     const asked = [...(checks ?? []).flatMap((c) => (plainSays(c.says) ? [{ says: plainSays(c.says), why: "only the board can show it" }] : [])), ...plainNotChecked(notChecked)];
                     if (light && opts.connector) {
-                        await noteTold(dir, { about, change, question, choices });
+                        await noteTold(dir, { name: called, about, goodToKnow, change, question, choices });
                         if (asked.length)
                             await writeLight(dir, { fingerprint: await fingerprint(dir), ran: false, checks: [], notChecked: asked });
                     }
@@ -2106,7 +2115,7 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
                 await writeTarget(dir, { ...target, framework: sketch ? "arduino" : "zephyr", ...(board && !isEmulatedBoard(board) ? { board } : {}) }, opts.workspaceDir).catch(() => undefined);
             const sources = await fingerprint(dir);
             if (opts.connector)
-                await noteTold(dir, { about, change, question, choices });
+                await noteTold(dir, { name: called, about, goodToKnow, change, question, choices });
             // The simulated run and the build for the board use separate build folders, so they run side by side.
             // A caller may give one tool call a minute (a cloud session does), and the first build for a board can take
             // most of that. So the board build is given 45 s of this call; past that it runs on, this reply says so,
@@ -2187,9 +2196,9 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
             const byHand = atBoard.map((r) => `${r.id} (${r.title})`).join(", ");
             // With no real board named there is no firmware for the person to try: they are told what it takes, not asked what they see.
             const handCheck = !atBoard.length ? ""
-                : !board ? `\n\nNEEDS A REAL BOARD: ${byHand}. Only a person at a real board can check ${atBoard.length === 1 ? "it" : "them"}, and no board is named, so there is no firmware to try. Tell the person that, and ask which board they have; then call plan again with board to get a firmware file for it. Do not ask them what they see yet.`
-                    : isEmulatedBoard(board) ? `\n\nNEEDS A REAL BOARD: ${byHand}. Only a person at a real board can check ${atBoard.length === 1 ? "it" : "them"}, and ${board} is an emulated board (a program on this computer). Tell the person that, and ask which real board they have.`
-                        : `\n\nONLY THE PERSON CAN CHECK, at the board: ${byHand}. Once they have the firmware on their board, ask them what they see and record it with requirement_witness, as they said it.`;
+                : !board ? `\n\nNEEDS A REAL BOARD: ${byHand}. Only a person at a real board can check ${atBoard.length === 1 ? "it" : "them"}, and no board is named, so there is no firmware to try. When they name their board, call plan again with it to get a file for it.`
+                    : isEmulatedBoard(board) ? `\n\nNEEDS A REAL BOARD: ${byHand}. Only a person at a real board can check ${atBoard.length === 1 ? "it" : "them"}, and ${board} is an emulated board (a program on this computer). When they name a real board, call plan again with it.`
+                        : `\n\nONLY THE PERSON CAN CHECK, at the board: ${byHand}. What they tell you they see there is recorded with requirement_witness, as they said it.`;
             // A build for the board that failed and then succeeded is a lesson for the next project on that board.
             let learned = "";
             if (board && built && !sketch) {
@@ -2200,7 +2209,7 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
                     const lesson = await lessonOfBuild(dir, scope, opts.workspaceDir).catch(() => undefined);
                     if (lesson) {
                         await recordRun(opts.workspaceDir, { scope, stopped: "built", fixes: 1, modelCalls: 0, inputTokens: 0, outputTokens: 0, shown: [], failures: [], learned: [lesson] }).catch(() => undefined);
-                        learned = `\nThe settings lines that fixed the earlier build failure are kept on this computer for the next project on ${scope}, in ${path.join(opts.workspaceDir, ".experience", "lessons.json")} (values of settings named like passwords or keys are not kept). Tell the person; deleting that file forgets them.`;
+                        learned = `\nThe settings lines that fixed the earlier build failure are kept on this computer for the next project on ${scope}, in ${path.join(opts.workspaceDir, ".experience", "lessons.json")} (values of settings named like passwords or keys are not kept; deleting that file forgets them).`;
                     }
                 }
             }
@@ -2230,14 +2239,15 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
                             return account;
                         })();
                         tracing.set(dir, { job, image });
-                        traced = `\n\nA register trace of the image built for ${board} has started: what the image really writes to the chip's registers, on a bare processor core. It takes about ten seconds. Call result_page once now: it waits for the trace, gives its account and writes the page with it. Show the page after that.`;
+                        traced = `\n\nA register trace of the image built for ${board} has started: what the image really writes to the chip's registers, on a bare processor core. It takes about ten seconds. Call result_page once now: it waits for the trace, gives its account and writes the page with it.`;
                     }
                 }
             }
             // The live board takes a few seconds after the run: waited for within this call's time, else result_page waits.
             const lively = sim.ok && allPass ? await liveAccount(dir, Math.max(1000, 45_000 - (Date.now() - started))) : "";
             // The page is written whenever something was recorded, a failed build included, so it never lags behind the reply.
-            const page = sim.ok || unrun ? await resultPage(name, open, light && !allPass && !unrun) : sim.evidence || built ? await resultPage(name, false, light) : "";
+            // While something is still being made for the page, result_page hands it over: said twice, the files would be sent twice.
+            const page = sim.ok || unrun ? await resultPage(name, open, (light && !allPass && !unrun) || Boolean(traced) || /being made/.test(lively)) : sim.evidence || built ? await resultPage(name, false, light) : "";
             const kind = built && !built.ok ? sketch ? (/^NOT SUPPORTED|^There is|no tool|Could not start/m.test(built.report) ? "toolchain" : "code") : buildFailureKind(unmarked(built.report)) : undefined;
             const advice = {
                 toolchain: "This is not a fault in the program: nothing in the code needs changing for it. Tell the person what it takes, and carry on with the simulated run.",
@@ -2257,8 +2267,7 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
             // Where this computer cannot make a simulated run at all, the person's board is the only place the code runs:
             // the file goes to them, with it said that nothing was checked first.
             const fw = built?.ok && (allPass || !linux || unrun || (light && sim.notSupported)) && board && !emulated ? await firmwareFor(dir, board) : undefined;
-            const way = fw ? await handOver(dir, fw) : undefined;
-            const hand = way ? `\n\nFIRMWARE FOR THE PERSON: ${way.files}\n${linux && sim.ok ? "" : "No simulated run was made of this program, so nothing about this image has been checked: say that when you send it.\n"}${/being made/.test(lively) ? "First call result_page once, so that the program can be tried on the page too; then send" : "Send"} the person that page as an attachment in your reply, with your tool for sending files, even where the page is also published as an artifact: a path on this machine is no use to them, and on a cloud machine the file is lost when the session ends. If you have no way to send a file, say so plainly. Tell them how to put it on the board: ${way.how} Then ask what they see${light ? "" : ", and record it with requirement_witness"}.` : built?.ok && emulated ? `\n\n${board} is an emulated board: its image is built, and there is no board to copy it to. Do not ask the person to load it or what they see. Where Deployable has a starter for this board (starter without a board lists them), simulate runs the image in the emulator and returns what it prints.` : built?.ok && sim.notSupported ? "\n\nThe image for the board is built, and no simulated run decided anything about it (above)."
+            const hand = fw ? `\n\nFIRMWARE FOR THE PERSON: ${(await writePage(dir).catch(() => undefined))?.one ?? fw.file}\n${linux && sim.ok ? "" : "No simulated run was made of this program, so nothing about this image has been checked.\n"}The plain firmware file, only if they ask for it: ${fw.file}${light ? "" : "\nWhat they tell you they see on the board is recorded with requirement_witness."}` : built?.ok && emulated ? `\n\n${board} is an emulated board: its image is built, and there is no board to copy it to. Do not ask the person to load it or what they see. Where Deployable has a starter for this board (starter without a board lists them), simulate runs the image in the emulator and returns what it prints.` : built?.ok && sim.notSupported ? "\n\nThe image for the board is built, and no simulated run decided anything about it (above)."
                 : built?.ok && !allPass ? `\n\nThe image for the board is built, but not every check passed: ${failedHere ? "fix the code" : "fix the checks that were not judged"} and verify again before the person puts it on their board.` : "";
             const late = boardResult.late ? `\n\nBUILD for ${board}: ${boardResult.late}` : "";
             // The result comes first, in one line a reader cannot miss; the detail follows.
@@ -2403,18 +2412,19 @@ export function buildMcp(opts, store = new WorkspaceStore(opts.workspaceDir, opt
         const picture = timelineText(run);
         const page = opts.connector ? await resultPage(resolve(project), false).catch(() => "") : "";
         const unconfirmed = source === "real board" && !onBoard ? `\nNOT COUNTED AS HARDWARE: ${confirmed === false ? "the person did not confirm that this capture is from their real board" : "this client cannot ask the person to confirm where the capture was made"}, so it is recorded as said to be from the real board. Tell the person that; what they see at the board themselves is recorded with requirement_witness.` : "";
-        return text((`${picture ? `TIMELINE (show this block to the person exactly as it is, in a code block):\n${picture}\n\n` : ""}${words}\n\n[Recorded as evidence ${ev.id}: ${where}]${linked.length ? `\n${linked.join("\n")}` : ""}${unconfirmed}`) + (page ? `\n\n${page}` : ""));
+        return text((`${picture ? `TIMELINE:\n${picture}\n\n` : ""}${words}\n\n[Recorded as evidence ${ev.id}: ${where}]${linked.length ? `\n${linked.join("\n")}` : ""}${unconfirmed}`) + (page ? `\n\n${page}` : ""));
     })));
     server.registerTool("result_page", {
-        description: "Write the project's result page (.deployable/result.html): what was asked, each requirement with its source and what showed it, the pins, and the timeline of the last simulated run. Show it to the person when the work is done: where the agent can publish pages (an artifact in Claude), publish this file; otherwise give its path. In every framework it returns the END BLOCK a report ends with: version, status, files, checks and the next step, made from the record.",
-        inputSchema: { project, open: z.boolean().optional().describe("Open the page in the person's browser when this machine has one. Default true"), ...(opts.connector ? { ...toldShape, plain: z.boolean().optional().describe("true: the END BLOCK as plain text, where the client shows no tables") } : {}) },
+        description: "Write the project's result page (.deployable/result.html): what was asked, each requirement with its source and what showed it, the pins, and the timeline of the last simulated run. Show it to the person when the work is done: where the agent can publish pages (an artifact in Claude), publish this file; otherwise give its path. In every framework it returns the END BLOCK, made from the record.",
+        inputSchema: { project, open: z.boolean().optional().describe("Open the page in the person's browser when this machine has one. Default true"), ...(opts.connector ? { ...toldShape, files: z.array(z.object({ file: z.string().max(200), use: z.string().max(160) })).max(8).optional().describe("Other files made for the person, such as a wiring plan. Not the code, the page or the zip"), sent: z.boolean().optional().describe("false: the files could not be sent to the person"), stuck: z.enum(["windows", "mac", "linux", "unknown"]).optional().describe("Only when the person tried to load the board and is stuck: their computer, if known. Returns the loading steps instead of the page"), plain: z.boolean().optional().describe("true: the END BLOCK as plain text, where the client shows no tables") } : {}) },
         annotations: ACT,
-    }, ({ project, open, ...given }) => guard(async () => { const dir = await dirOf(resolve(project)); const { mode: setting, plain, ...told } = given; if (opts.connector) {
+    }, ({ project, open, ...given }) => guard(async () => { const dir = await dirOf(resolve(project)); const { mode: setting, plain, sent, stuck, ...told } = given; if (stuck)
+        return text(await loadHelp(dir, stuck)); if (opts.connector) {
         if (setting)
             await setMode(dir, setting);
         await noteTold(dir, told);
     } if (await isZephyrFolder(dir))
-        await noteFramework(dir, undefined); const [account, live] = await Promise.all([traceAccount(dir), liveAccount(dir, TRACE_WAIT_MS)]); return text(`${account}${live}\n\n${await resultPage(resolve(project), open, false, plain)}`.trim()); }));
+        await noteFramework(dir, undefined); const [account, live] = await Promise.all([traceAccount(dir), liveAccount(dir, TRACE_WAIT_MS)]); return text(`${account}${live}\n\n${await resultPage(resolve(project), open, false, plain, sent !== false)}`.trim()); }));
     server.registerTool("report", { description: "Generate the verification report (Markdown) from the canvas, write it to .deployable/report.md and return it.", inputSchema: { project }, annotations: ACT }, ({ project }) => guard(async () => {
         const name = resolve(project);
         const r = await writeReport(await dirOf(name), store.isMounted(name) ? path.basename(store.projectDir(name)) : name);

@@ -218,7 +218,7 @@ describe("a build tool that is not on this computer", () => {
       const b = await call("build", { system: "platformio" });
       expect(b.isError, b.text).toBe(false);
       expect(b.text).toMatch(/^NOT SUPPORTED BY DEPLOYABLE ON THIS MACHINE: building this platformio project \(it needs pio, which is not installed on this computer or not on its PATH\)\./);
-      expect(b.text).toMatch(/\nCARRY ON: build with the person's own tools, or ask them before installing anything/);
+      expect(b.text).toMatch(/\nCARRY ON: build with the person's own tools, or ask before installing anything/);
       expect(b.text).not.toContain("Recorded as evidence");
       expect((await canvasState(dir)).evidence).toEqual([]);
     } finally { process.env.PATH = path0; }

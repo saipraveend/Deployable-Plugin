@@ -3,7 +3,7 @@ RESULT (simulated run, not hardware): 1 of 1 checkable requirement pass on this 
 NOT SUPPORTED BY DEPLOYABLE (simulated run): CAN (CONFIG_CAN). The code was built and run, but nothing it does with those is seen or checked here. The rest of the result stands.
 NOT SUPPORTED BY DEPLOYABLE (simulated run): the device zephyr_canbus, which the pretend board does not have. Code that uses it was left out of this run by its #if guard, or did nothing here; nothing about it was checked. On the person's board that code is compiled in only where the board's devicetree, or the project's overlay for the board, declares that name. The rest of the result stands.
 
-TIMELINE (show this block to the person exactly as it is, in a code block):
+TIMELINE:
 led0    ██▁▁██▁▁██
         0 s    5 s
 

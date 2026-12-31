@@ -781,7 +781,7 @@ export function viewRequirement(req, ledger, current) {
         ...req,
         links: linked.map((x) => x.l),
         ...(told.length ? { unconfirmed: told } : {}),
-        ...(n ? { notCounted: apart, note: `${n} earlier result${n === 1 ? "" : "s"} of ${req.id} ${n === 1 ? "was" : "were"} ${ELSEWHERE}. Run verify again on this computer${req.method === "manual" ? ", and ask the person again what they see on the board" : ""}.` } : {}),
+        ...(n ? { notCounted: apart, note: `${n} earlier result${n === 1 ? "" : "s"} of ${req.id} ${n === 1 ? "was" : "were"} ${ELSEWHERE}. Run verify again on this computer${req.method === "manual" ? "; what they see on the board has to be told again" : ""}.` } : {}),
     };
     if (!linked.length)
         return { ...base, status: "open" };

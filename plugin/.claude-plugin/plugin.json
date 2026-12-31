@@ -1,7 +1,7 @@
 {
   "name": "deployable",
   "displayName": "Deployable",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "Tell Claude what your device should do, and see it run before you touch a board. Deployable runs Zephyr projects and Arduino sketches on simulated pins, measures the timings you named, and says what passed, what failed and what was not checked. You get a page to try the program on, and a firmware file for your board when you name one.",
   "author": {
     "name": "Saipraveen (Deployable)"

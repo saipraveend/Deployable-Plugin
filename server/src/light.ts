@@ -48,7 +48,7 @@ export function settingAt(dir: string): Setting | undefined {
 
 /** One line that says which mode is on, for a reply. */
 export const modeLine = (mode: Mode, why: string, decide = false): string => mode === "light"
-  ? decide ? "MODE: light, decide for me. Ask nothing about design or trade-offs; name the most important choices just before the END BLOCK. Still stop before anything unsafe, permanent, public or costly, or to drop something asked for." : "MODE: light."
+  ? decide ? "MODE: light, decide for me. Ask nothing about design or trade-offs; give them in choices. Still stop before anything unsafe, permanent, public or costly, or to drop something asked for." : "MODE: light."
   : `MODE: strict${why === "setting" ? ` (the project's ${SETTING_FILE} asks for it)` : ""}. The person can ask for light at any time; nothing done so far is lost.`;
 
 /** One thing that was asked, with what a check of it gave. */

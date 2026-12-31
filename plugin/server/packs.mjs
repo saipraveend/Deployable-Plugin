@@ -1677,7 +1677,7 @@ export function starterReply(p, opts = {}) {
         `Wrote ${Object.keys(p.files).join(", ")}.`,
         leanBrief(p),
         bareMetalChecks(p),
-        missing.length ? `Not installed on this computer: ${missing.map((t) => `${t.command} (${t.why})`).join(", ")}. On macOS: ${uniq(missing.map((t) => t.mac)).join("; ")}. On Debian or Ubuntu: sudo apt install ${uniq(missing.map((t) => t.apt)).join(" ")}. Ask the person before installing anything.` : "",
+        missing.length ? `Not installed on this computer: ${missing.map((t) => `${t.command} (${t.why})`).join(", ")}. On macOS: ${uniq(missing.map((t) => t.mac)).join("; ")}. On Debian or Ubuntu: sudo apt install ${uniq(missing.map((t) => t.apt)).join(" ")}. ${opts.installing ?? "Ask the person before installing anything."}` : "",
         opts.leftover?.length ? `The folder also holds ${opts.leftover.join(", ")}, from the other kind of starter, which this one does not use${opts.leftover.includes("prj.conf") ? ": with prj.conf there, a build that does not name system make takes the project for a Zephyr one" : ""}. Delete ${opts.leftover.length === 1 ? "it" : "them"} if the person agrees.` : "",
         opts.full ? `\n${p.brief}` : "",
     ].filter(Boolean).join("\n");

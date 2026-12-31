@@ -12,16 +12,11 @@ NOT CHECKED (1)
 
 2 of 2 checks passed.
 WORKBENCH PAGE: firmware/tick/.deployable/result.html
-THERE IS SOMETHING TO TRY: show the page to the person with your report. Give the person the path.
 
-END BLOCK (end your report with it, unchanged; a short explanation may go before it):
-## tick v1.0: ready to try
+END BLOCK (this is your whole final message, unchanged, with nothing before or after it; no version of your own. What else the person needs before loading goes in through goodToKnow; the rest belongs in a progress line):
+## Tick v1.0: ready to try
 Tested in simulation, not on a real board.
 
-| File | What to do with it |
-|---|---|
-| **`tick-v1.0.html`** (start here) | Open it to try the program and see the results |
-| `tick-v1.0.zip` | Keep it: your code. Attach it to a new chat to go on |
-
+**Next:** open `firmware/tick/.deployable/tick-v1.0.html`, and try it. To put it on a board, tell me which one you have.  
 **Checks:** 2 passed · 0 failed · 1 needs a real board (advertise over Bluetooth as "tick-tock")  
-**Next:** tell me which board you have, to get a file for it.
+**Keep:** `firmware/tick`: your code.

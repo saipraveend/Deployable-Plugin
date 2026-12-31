@@ -15,7 +15,7 @@ is sandboxed.
   `make`, PlatformIO, ESP-IDF and `cargo` builds run whatever those projects say. A project is therefore as trusted
   as anything you would run `make` in. For a repository you do not trust, use a container or a virtual machine.
 - **Tools that act on a device, or record your word, are marked so that Claude Code asks you each time**, whatever
-  permission mode the agent is in: `flash`, `serial_capture`, `requirement_witness`, `setup`. The asking is done by Claude Code, not by Deployable: another client that
+  permission mode the agent is in: `flash`, `serial_capture`, `requirement_witness`, `download_tools`. The asking is done by Claude Code, not by Deployable: another client that
   ignores the mark would not ask. The plugin's `build` tool has no test action, so a build cannot program a board.
 - The emulators (QEMU, Renode) run firmware images inside the emulator, not as programs of this computer.
 
@@ -61,10 +61,13 @@ is sandboxed.
 
 ## What leaves your machine
 
-**Nothing large is downloaded before your yes.** The first reply that needs a large download says so, and Claude calls
-`setup`, which Claude Code puts to you whatever its permission mode. Your yes is kept for this computer in
+**On your own computer nothing large is downloaded before your yes.** The first reply that needs a large download says so, and Claude calls
+`download_tools`, which Claude Code puts to you whatever its permission mode, with the size and the folder in the question. Your yes is kept for this computer in
 `~/.deployable/downloads-agreed`; delete it to be asked again. `DEPLOYABLE_DOWNLOADS=yes` in the environment says it beforehand.
-The server refuses to start an installer without one of the two. The asking itself is done by Claude Code: another client that
+**In a Claude cloud session you are not asked**: the tools go to a temporary machine that goes with the session. The server takes a machine
+for one only when it is Linux and Claude Code's environment says all three: `CLAUDE_CODE_REMOTE=true`,
+`CLAUDE_CODE_REMOTE_ENVIRONMENT_TYPE=cloud_default` and a `CLAUDE_CODE_CONTAINER_ID`, with no sign of SSH, WSL or a hosted workspace.
+Anywhere else, or when unsure, it asks. The server refuses to start an installer without one of these three. The asking itself is done by Claude Code: another client that
 ignores the mark on the tool would not ask. The small downloads below (chip data, Adafruit's libraries) are not asked about.
 
 - **The first Zephyr run** downloads Zephyr and its modules from github.com (the clone is checked against the commit
