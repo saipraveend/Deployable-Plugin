@@ -97,6 +97,12 @@ describe("the END block for one page and a zip", () => {
 describe("the reply", () => {
   const before = { ...process.env };
   afterEach(() => { for (const k of Object.keys(process.env)) if (!(k in before)) delete process.env[k]; Object.assign(process.env, before); });
+  /** What a run of the code as it is leaves behind. */
+  const light = async (dir: string) => {
+    const { recordEvidence } = await import("./canvas.js"), { writeLight } = await import("./light.js"), { fingerprint } = await import("./canvas.js");
+    await recordEvidence(dir, { kind: "simulate", level: "simulated", ok: true, summary: "run", command: "run", actor: "agent", detail: {} } as unknown as Parameters<typeof recordEvidence>[1], "ok");
+    await writeLight(dir, { fingerprint: await fingerprint(dir), ran: true, checks: [{ says: "blinks twice a second", text: "PASS pin D13 period_ms: measured 500, required 500", result: "pass" }], notChecked: [] });
+  };
   const start = async (cloud: boolean) => {
     if (cloud) Object.assign(process.env, CLOUD);
     const root = mkdtempSync(path.join(tmpdir(), "shorter-")), dir = path.join(root, "red_blink");
@@ -106,9 +112,7 @@ describe("the reply", () => {
     const client = new Client({ name: "t", version: "1" }), [a, b] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(a), client.connect(b)]);
     const call = async (name: string, args: Record<string, unknown>) => ((await client.callTool({ name, arguments: args })).content as { text: string }[]).map((c) => c.text).join("\n");
-    const { recordEvidence } = await import("./canvas.js"), { writeLight } = await import("./light.js"), { fingerprint } = await import("./canvas.js");
-    await recordEvidence(dir, { kind: "simulate", level: "simulated", ok: true, summary: "run", command: "run", actor: "agent", detail: {} } as unknown as Parameters<typeof recordEvidence>[1], "ok");
-    await writeLight(dir, { fingerprint: await fingerprint(dir), ran: true, checks: [{ says: "blinks twice a second", text: "PASS pin D13 period_ms: measured 500, required 500", result: "pass" }], notChecked: [] });
+    await light(dir);
     return { dir, client, call };
   };
   it("in the browser: the page, then the files as the last action, then the block, which is the whole message", async () => {
@@ -130,6 +134,50 @@ describe("the reply", () => {
     const source = readFileSync("server/src/server.ts", "utf8");
     expect(source.match(/WHAT EACH COMPUTER NEEDS/g)).toHaveLength(1);
     expect(source).toMatch(/one next step/);
+  });
+  it("waits for a board file that is still being built, and never says that it is not working", async () => {
+    const { call, dir } = await start(false);
+    const { building, BUILD_WAIT } = await import("./replies.js"), { fingerprint } = await import("./canvas.js"), { writeTarget } = await import("./target.js");
+    await writeTarget(dir, { framework: "arduino", board: "arduino_giga_r1" } as Parameters<typeof writeTarget>[1], path.dirname(dir));
+    const was = { ...BUILD_WAIT };
+    let done!: (r: { ok: boolean; report: string }) => void;
+    const begin = async (since = Date.now()) => {
+      const e = { job: new Promise((r) => { done = r; }), board: "arduino_giga_r1", fingerprint: await fingerprint(dir), since } as unknown as NonNullable<ReturnType<typeof building.get>>;
+      void e.job.then((r) => { e.result = r; });
+      building.set(dir, e);
+    };
+    try {
+      // Finished within the call: the call waited for it.
+      await begin();
+      const page = call("result_page", { project: "red_blink", open: false });
+      setTimeout(() => done({ ok: true, report: "" }), 400);
+      expect(await page).toMatch(/END BLOCK[^]*## Red blink v1\.0: ready/);
+      // Not within the call: the agent asks again by itself, and has nothing yet to end with.
+      BUILD_WAIT.call = 50;
+      await begin();
+      const more = await call("result_page", { project: "red_blink", open: false });
+      expect(more).toMatch(/call result_page again now/i);
+      expect(more).not.toMatch(/END BLOCK \(|not working|carry on/);
+      // A turn that ends all the same is sent on to wait, once.
+      writeFileSync(path.join(dir, "red_blink.ino"), "void setup() {}\nvoid loop() { }\n");
+      await light(dir);
+      const back = await call(TURN_TOOL, { event: "end", said: "All done.", again: "false", tasks: "[]" });
+      expect(back).toMatch(/call result_page/i);
+      expect(back).not.toMatch(/not working|carry on/);
+      expect(await call(TURN_TOOL, { event: "end", said: "All done.", again: "true", tasks: "[]" })).toBe("");
+      // Really too long: said as it is.
+      await begin(Date.now() - BUILD_WAIT.whole - 1);
+      const long = await call("result_page", { project: "red_blink", open: false });
+      expect(long).toMatch(/## Red blink v1\.0: still being built/);
+      expect(long).not.toMatch(/not working yet|carry on/);
+      // Failed: the agent is told to fix it, not the person to ask.
+      BUILD_WAIT.call = was.call;
+      await begin();
+      const failed = call("result_page", { project: "red_blink", open: false });
+      setTimeout(() => done({ ok: false, report: "error" }), 200);
+      expect(await failed).toMatch(/FAILED\. Call verify/);
+      expect(await call("result_page", { project: "red_blink", open: false })).toMatch(/END BLOCK \(/);
+    } finally { Object.assign(BUILD_WAIT, was); building.delete(dir); }
   });
   it("on the person's own computer names paths and sends nothing", async () => {
     const { call, dir } = await start(false);

@@ -7,6 +7,7 @@ import { cleanOutput } from "./clean.mjs";
 export const STATUS_WORDS = {
     question: "needs your answer",
     broken: "not working yet",
+    building: "still being built",
     known: "works, with known problems",
     confirmed: "confirmed on your board",
     ready: "ready to try on your board",
@@ -33,8 +34,10 @@ function howFar(f, status) {
 export function statusOf(f) {
     if (f.question)
         return "question";
-    if (f.stale || f.stopped || f.failed.some((x) => x.stated) || (!f.ran && !f.built && !fromBoard(f)))
+    if (f.stale || f.stopped || f.failed.some((x) => x.stated) || (!f.ran && !f.built && !f.building && !fromBoard(f)))
         return "broken";
+    if (f.building)
+        return "building";
     if (f.failed.length)
         return "known";
     // Everything asked for that needs the board was shown there, and nothing asked for is open.
@@ -52,7 +55,9 @@ export function shownHow(f) {
     if (shown.length)
         return `Shown on the real board: ${shown.slice(0, 3).map((x) => words(x, 80)).join("; ")}${shown.length > 3 ? `; and ${shown.length - 3} more` : ""}.${f.unlisted ? " What else you asked for is not recorded, so this does not confirm the whole program." : measured(f) ? ` ${f.passed.length} more ${f.passed.length === 1 ? "check" : "checks"} passed in simulation only.` : ""}`;
     if (f.ran)
-        return `${measured(f) ? "Tested in simulation, not on a real board." : "It ran in simulation, and nothing was measured."}${f.board && !f.built ? ` Not built for your ${words(f.board, 60)} here.` : ""}`;
+        return `${measured(f) ? "Tested in simulation, not on a real board." : "It ran in simulation, and nothing was measured."}${f.board && !f.built && !f.building ? ` Not built for your ${words(f.board, 60)} here.` : ""}`;
+    if (f.building)
+        return "Nothing is shown about it yet.";
     if (f.built && f.ownTests)
         return "Only built. The project's own tests passed; the program itself was not run.";
     if (f.built)
@@ -78,6 +83,8 @@ function nextStep(f, status, sent) {
         return `answer this: ${words(f.question, 300)}`;
     if (status === "broken")
         return f.stale ? "say \"check it\" and I test this version." : "say \"carry on\" and I keep working on it.";
+    if (status === "building")
+        return `the file for your ${board} is taking long to build, and nothing is wrong so far. Ask me for it in a few minutes.`;
     if (status === "confirmed")
         return "use it, or ask for the next change.";
     if (fromBoard(f))
@@ -115,7 +122,7 @@ export function endBlock(f) {
     const make = (sent) => {
         const load = loadIt(f, status, sent), next = load ? undefined : nextStep(f, status, sent);
         // A version that is not in order is not one to keep.
-        const kept = status === "broken" || status === "question" ? [] : [...(f.more ?? []), ...(f.keep ? [f.keep] : [])];
+        const kept = status === "broken" || status === "building" || status === "question" ? [] : [...(f.more ?? []), ...(f.keep ? [f.keep] : [])];
         const page = f.page && (load ?? next).includes(code(f.page.name)) ? f.page : undefined;
         const good = [...(f.good ?? []).map((x) => sentence(words(x, 200))), ...(load && !f.since ? ["Loading replaces the program that is on the board."] : [])].slice(0, 2);
         const files = [...(page ? [{ ...page, use: load ? "Open it to load your board" : "Open it to try the program and see the results" }] : []), ...kept], table = files.length > 2;
@@ -254,6 +261,9 @@ export function judgeEnd(t, ends, m) {
     if (!missing.length || m.sentBack || t.again || t.busy)
         return undefined;
     m.sentBack = true;
+    // Its file is still being made: the agent waits for it, and the person has nothing to do.
+    if (missing.some((e) => e.end.status === "building"))
+        return "The file for the board is still being built. Call result_page: it waits for it, and gives the END BLOCK to end with. Say nothing to the person meanwhile.";
     const stale = missing.some((e) => e.stale);
     return `${stale ? "The firmware changed after it was last checked. If you can, call verify (build, for a framework that is not simulated) and end with the block in its reply. If not, reply" : "Your report lacks the current END BLOCK, or changed it. The person still sees what you wrote, so do not repeat it. Reply"} with only this, exactly as it is${missing.some((e) => e.end.unsent) ? " (first send the files it names, if you have not)" : ""}:\n\n${missing.map((e) => e.end.block).join("\n\n")}${asked(t.said) ? "\n\nOnly if the work cannot go on without the person's answer: call result_page with it as question instead, and end with the block that gives." : ""}`;
 }
